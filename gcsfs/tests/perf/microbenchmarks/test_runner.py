@@ -564,3 +564,51 @@ def test_run_multi_process_workers_set_rcu_rapid_write_by_bucket_type(
     if expected_rcu_rapid_write is not None:
         expected_kwargs["rcu_rapid_write"] = expected_rcu_rapid_write
     assert extended_gcs_factory.call_args_list == [mock.call(**expected_kwargs)] * 2
+
+
+@pytest.mark.parametrize(
+    "bucket_type, parallel_upload, expected_kwargs",
+    [
+        ("regional", None, {}),
+        ("regional", False, {"parallel_upload": False}),
+        ("regional", True, {"parallel_upload": True}),
+        ("zonal", False, {"parallel_upload": False}),
+        ("zonal", True, {"parallel_upload": True, "finalize_on_close": True}),
+    ],
+)
+@mock.patch("gcsfs.tests.perf.microbenchmarks.runner.multiprocessing")
+def test_run_multi_process_workers_get_the_parallel_upload_option_of_the_case(
+    mock_mp, mock_benchmark, mock_monitor, bucket_type, parallel_upload, expected_kwargs
+):
+    """Worker filesystems get the same option as the case's own filesystem."""
+    params = MockParams(processes=2, rounds=1)
+    params.bucket_type = bucket_type
+    params.parallel_upload = parallel_upload
+    extended_gcs_factory = mock.Mock(return_value="gcs_instance")
+
+    mock_ctx = mock.Mock()
+    mock_mp.get_context.return_value = mock_ctx
+    mock_ctx.Process.return_value = mock.Mock(exitcode=0)
+
+    class MockArray:
+        def __setitem__(self, idx, val):
+            pass
+
+        def __getitem__(self, idx):
+            if isinstance(idx, slice):
+                return [1.0, 1.0]
+            return 1.0
+
+    mock_ctx.Array.return_value = MockArray()
+
+    runner.run_multi_process(
+        mock_benchmark,
+        mock_monitor,
+        params,
+        extended_gcs_factory,
+        mock.Mock(),
+        mock.Mock(return_value=("arg1",)),
+        "put",
+    )
+
+    assert extended_gcs_factory.call_args_list == [mock.call(**expected_kwargs)] * 2

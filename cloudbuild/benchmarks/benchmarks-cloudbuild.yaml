@@ -6,6 +6,8 @@ substitutions:
   _BENCHMARK_CONFIG: ""
   # Format: "hns regional zonal standard_rcu_z standard_rcu_warm standard_rcu_cold hns_rcu_z hns_rcu_warm hns_rcu_cold"
   _BUCKET_TYPES: ""
+  # Set to "true" to run each pipe and put case with parallel uploads off and then on.
+  _PARALLEL_UPLOAD: ""
   # Target benchmark workload (e.g., "IO" or "METADATA")
   _BENCHMARK_TYPE: ""
   _IO_VM_TYPE: "c4-standard-192"
@@ -401,6 +403,11 @@ steps:
             BUCKET_ARGS="$${BUCKET_ARGS} --bucket-types $${BUCKET_TYPES_ARRAY[*]}"
           fi
 
+          PARALLEL_UPLOAD_ARG=""
+          if [ "${_PARALLEL_UPLOAD}" = "true" ]; then
+            PARALLEL_UPLOAD_ARG="--parallel-upload"
+          fi
+
           RUN_SCRIPT="
             set -e
             cd gcsfs
@@ -408,8 +415,8 @@ steps:
             export GCSFS_BENCHMARK_CPU_AFFINITY=true
             export TMPDIR=/mnt/ramdisk
 
-            echo \"Running Command: python gcsfs/tests/perf/microbenchmarks/run.py --group=$$group $$CONFIG_ARG $$BUCKET_ARGS --log=true --log-level=INFO\"
-            python gcsfs/tests/perf/microbenchmarks/run.py --group=$$group $$CONFIG_ARG $$BUCKET_ARGS --log=true --log-level=INFO
+            echo \"Running Command: python gcsfs/tests/perf/microbenchmarks/run.py --group=$$group $$CONFIG_ARG $$BUCKET_ARGS $$PARALLEL_UPLOAD_ARG --log=true --log-level=INFO\"
+            python gcsfs/tests/perf/microbenchmarks/run.py --group=$$group $$CONFIG_ARG $$BUCKET_ARGS $$PARALLEL_UPLOAD_ARG --log=true --log-level=INFO
           "
 
           if gcloud compute ssh "$$VM_NAME" \

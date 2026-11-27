@@ -5,6 +5,7 @@ import re
 import stat
 import subprocess
 
+import pytest
 import yaml
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[4]
@@ -283,7 +284,8 @@ sys.exit(0)
     assert "create-buckets" in failed_steps
 
 
-def test_run_benchmarks_passes_rcu_buckets_and_bucket_types_to_run_py(tmp_path):
+def _run_py_invocations(tmp_path, overrides):
+    """Run the ``run-benchmarks`` step on stubs and return the argv of each run.py call."""
     doc = _load_cloudbuild()
     workspace_dir = tmp_path / "workspace"
     workspace_dir.mkdir()
@@ -338,13 +340,6 @@ sys.exit(0)
 """,
     )
 
-    overrides = {
-        "_INFRA_PREFIX": "test-pfx",
-        "_ZONE": "us-central1-c",
-        "_BENCHMARK_TYPE": "IO",
-        "_BUCKET_TYPES": "standard_rcu_z hns_rcu_cold",
-        "_BENCHMARK_CONFIG": "cat:cat_file_whole",
-    }
     assert (
         _run_step(doc, "init-variables", workspace_dir, bin_dir, overrides).returncode
         == 0
@@ -353,10 +348,23 @@ sys.exit(0)
     res = _run_step(doc, "run-benchmarks", workspace_dir, bin_dir, overrides)
     assert res.returncode == 0, f"stdout={res.stdout}\nstderr={res.stderr}"
 
-    invocations = [
+    return [
         json.loads(line)
         for line in run_py_calls.read_text(encoding="utf-8").splitlines()
     ]
+
+
+def test_run_benchmarks_passes_rcu_buckets_and_bucket_types_to_run_py(tmp_path):
+    invocations = _run_py_invocations(
+        tmp_path,
+        {
+            "_INFRA_PREFIX": "test-pfx",
+            "_ZONE": "us-central1-c",
+            "_BENCHMARK_TYPE": "IO",
+            "_BUCKET_TYPES": "standard_rcu_z hns_rcu_cold",
+            "_BENCHMARK_CONFIG": "cat:cat_file_whole",
+        },
+    )
     assert len(invocations) == 1
     argv = invocations[0]
     assert argv[0] == "gcsfs/tests/perf/microbenchmarks/run.py"
@@ -367,6 +375,28 @@ sys.exit(0)
 
     bt_idx = argv.index("--bucket-types")
     assert argv[bt_idx + 1 : bt_idx + 3] == ["standard_rcu_z", "hns_rcu_cold"]
+
+
+@pytest.mark.parametrize(
+    "substitution, expected",
+    [({"_PARALLEL_UPLOAD": "true"}, True), ({}, False)],
+)
+def test_run_benchmarks_passes_parallel_upload_only_when_enabled(
+    tmp_path, substitution, expected
+):
+    invocations = _run_py_invocations(
+        tmp_path,
+        {
+            "_INFRA_PREFIX": "test-pfx",
+            "_ZONE": "us-central1-c",
+            "_BENCHMARK_TYPE": "IO",
+            "_BUCKET_TYPES": "regional",
+            "_BENCHMARK_CONFIG": "pipe:",
+            **substitution,
+        },
+    )
+
+    assert ["--parallel-upload" in argv for argv in invocations] == [expected]
 
 
 def test_delete_buckets_and_cleanup_leaked_resources_handle_rcu_buckets(tmp_path):
