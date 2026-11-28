@@ -27,9 +27,10 @@ A group is a `<subsystem>/<implementation>` directory with its own
 `--device` defaults to `cpu`; accelerator launchers (the GKE chart) pass
 `--device=cuda` or `--device=tpu` explicitly. Nothing probes the host.
 Data-loading groups follow `--device` (`accelerator.device_kind()`): with
-`--device=cuda`, each round includes copying batches to the GPU
-(except WebDataset with `decode: false` and Ray Data cases with feature columns,
-where there is nothing to copy), and passing `--device=cpu` keeps them on CPU.
+`--device=cuda` or `--device=tpu`, each round includes copying batches to the
+accelerator (except WebDataset with `decode: false` and Ray Data cases with
+feature columns, where there is nothing to copy), and passing `--device=cpu`
+keeps them on CPU.
 Checkpointing groups run on the `--device` device (`gloo` on CPU,
 `cpu:gloo,cuda:nccl` on CUDA GPU, `cpu:gloo,tpu:tpu_dist` on TPU), placing models,
 optimizer states, and meshes on the active accelerator and synchronizing before
@@ -69,7 +70,7 @@ columns). Such reads turn into hundreds of small range reads per file.
 | `cache_type`, `block_size` | gcsfs `open()` options for every file Ray opens, for any `ray_data` case. pyarrow's `FSSpecHandler` passes none, so the driver applies them as filesystem defaults. Unset keeps gcsfs's defaults. |
 
 With feature columns, batches stay pyarrow tables (binary columns have no tensor
-form), so these cases do not copy batches to the GPU.
+form), so these cases do not copy batches to the accelerator.
 
 With a projection, `dataset_read_throughput_mean_bytes_per_second` and
 `dataset_read_amplification_ratio` are still relative to the whole stored table.
@@ -343,7 +344,7 @@ subsystembenchmarks/
 │   ├── bucket.py       # per-case bucket (also used by checkpointing)
 │   ├── amplification.py
 │   ├── datagen.py      # synthetic Parquet/JSONL corpus, optional feature columns
-│   ├── device.py       # GPU batch delivery
+│   ├── device.py       # GPU/TPU batch delivery
 │   ├── huggingface_datasets/
 │   ├── ray_data/
 │   └── webdataset/     # also gcsfs_opener.py, imagegen.py
