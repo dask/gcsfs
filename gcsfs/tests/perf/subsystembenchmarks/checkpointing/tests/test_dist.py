@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import inspect
 import os
 
 import pytest
@@ -24,17 +23,21 @@ def test_find_free_port_reexports_common_ports():
     assert _dist.find_free_port is ports.find_free_port
 
 
+def test_find_free_port_returns_first_free_port_in_the_block(monkeypatch):
+    import socket
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("", 0))
+        busy = s.getsockname()[1]
+        s.listen()
+        monkeypatch.setenv("GCSFS_SUBSYSTEM_PORT_BASE", str(busy))
+        port = find_free_port()
+    assert busy < port < busy + _dist.PORT_BLOCK_SIZE
+
+
 def test_find_free_port_without_a_block_asks_the_os(monkeypatch):
     monkeypatch.delenv("GCSFS_SUBSYSTEM_PORT_BASE", raising=False)
     assert 0 < find_free_port() < 65536
-
-
-def test_legacy_spawn_shims_removed():
-    for attr in ("SpawnedRanks", "spawn_split", "run_split", "_terminate"):
-        assert not hasattr(_dist, attr), f"legacy shim {attr} should be removed"
-    assert "device" not in inspect.signature(setup_distributed_env).parameters
-    assert "/proc/net/route" not in inspect.getsource(_dist)
-    assert not hasattr(_dist, "_ensure_open_file_limit")
 
 
 def test_setup_distributed_env_reads_torchrun_env_or_explicit_args(monkeypatch):

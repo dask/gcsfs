@@ -13,9 +13,6 @@ from gcsfs.tests.perf.subsystembenchmarks._common.ports import (  # noqa: F401
 if TYPE_CHECKING:
     import torch
 
-# Cap on spawned ranks to prevent OOM on test-c4-highmem.
-MAX_RANKS = accelerator.CPU_MAX_RANKS
-
 
 def _normalize_local_results(local_results, rounds: int):
     """Rebase local monotonic (begin, end) pairs relative to each round's earliest begin."""
@@ -48,9 +45,6 @@ def reduce_durations(
         ends = [results[rank][r][1] for rank in range(n_ranks)]
         durations.append(max(ends) - min(begins))
     return durations
-
-
-_reduce = reduce_durations
 
 
 def setup_distributed_env(
