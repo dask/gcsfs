@@ -30,14 +30,21 @@ Data-loading groups follow `--device` (`accelerator.device_kind()`): with
 `--device=cuda`, each round includes copying batches to the GPU
 (except WebDataset with `decode: false` and Ray Data cases with feature columns,
 where there is nothing to copy), and passing `--device=cpu` keeps them on CPU.
-`checkpointing/pytorch_{save,load,reshard}` run on the `--device` device (`gloo` on CPU, `cpu:gloo,cuda:nccl` on GPU; TPU DCP support is pending);
-`checkpointing/pytorch_lightning` and `checkpointing/ray_pytorch` run on CPU (`gloo`).
+Checkpointing groups run on the `--device` device (`gloo` on CPU,
+`cpu:gloo,cuda:nccl` on CUDA GPU, `cpu:gloo,tpu:tpu_dist` on TPU), placing models,
+optimizer states, and meshes on the active accelerator and synchronizing before
+each round's end timestamp. Cases whose `world_size` exceeds one node (such as
+the 16-rank DCP cases on 8-device nodes) run SPMD across
+`ceil(world_size / devices_per_node)` nodes via `torchrun` when launched with
+`--nodes`.
 
 - **Skip rules:** a CPU run without `--nodes` keeps main's rules: only
   `checkpointing/pytorch_{save,load,reshard}` cases wider than 16 ranks skip.
   Otherwise, without `--nodes`, a case that needs more devices than the host has
   skips (`needs W devices; host has D`); accelerator ranks own one device each
-  (one TensorCore on TPU, where a host runs 1, 2, 4 or 8 ranks). With `--nodes`, multi-node cases must
+  (one TensorCore on TPU, where a host runs 1, 2, 4 or 8 ranks). Only
+  `checkpointing/pytorch_{save,load,reshard}` cases span nodes; every other case
+  needs one node. With `--nodes`, multi-node cases must
   divide evenly across `devices_per_node`, multi-node TPU runs require a full
   slice (`active_nodes == nodes`), and an unmatched `--nodes` exits 2.
   Unsupported framework/accelerator combinations are documented with repros in
@@ -189,14 +196,9 @@ For checkpointing groups:
   `gs://gcs-aiml-huggingface-model-weights/Llama-3.1-8B` for
   `checkpointing/pytorch_{save,load,reshard}`).
 - A `gs://.../<name>` model is staged under `/tmp/<name>` (with
-  `*.safetensors` weights). `checkpointing/pytorch_{save,load,reshard}`
-  download a `gs://.../<name>` model into `/tmp/<name>` during `setup()` if
-  safetensors are missing; `checkpointing/pytorch_lightning` and
-  `checkpointing/ray_pytorch` require copying it there beforehand:
-
-  ```bash
-  gcloud storage cp -r gs://huggingface-model-weights/Llama-3.1-8B /tmp/
-  ```
+  `*.safetensors` weights). All checkpointing groups lazily download a
+  `gs://.../<name>` model into `/tmp/<name>` during `setup()` (via
+  `checkpointing/model_staging.py`) if safetensors are missing.
 
 - For `checkpointing/pytorch_{save,load,reshard}`, `--model-id` accepts a
   `gs://` URI or a local directory containing `*.safetensors`;
@@ -307,14 +309,15 @@ subsystembenchmarks/
 │   ├── checkpoint_case.py  # shared write/read case lifecycle
 │   ├── driver.py           # checkpoint-driver interface
 │   ├── configurator.py     # config loading for checkpoint groups
-│   ├── _dist.py            # shared gloo/nccl spawn and round reduction
+│   ├── _dist.py            # shared distributed env setup and round reduction
 │   ├── _llama_tp.py        # shared LLaMA tensor-parallel plan
-│   ├── pytorch/            # shared DCP library (device, layout, model, parallelize, planners, reference, state, read/, write/)
+│   ├── model_staging.py    # lazy atomic GCS-to-/tmp model weight staging
+│   ├── pytorch/            # shared DCP library (_worker, layout, model, parallelize, planners, reference, state, read/, write/)
 │   ├── pytorch_save/       # runnable DCP save group
 │   ├── pytorch_load/       # runnable same-layout DCP load group
 │   ├── pytorch_reshard/    # runnable cross-layout DCP reshard group
-│   ├── pytorch_lightning/  # also common.py
-│   └── ray_pytorch/        # also common.py
+│   ├── pytorch_lightning/  # also common.py, _worker.py
+│   └── ray_pytorch/        # also common.py, _worker.py
 └── tests/
 ```
 
