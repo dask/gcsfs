@@ -5,6 +5,7 @@ bucket-level grid) accurately partition per case window. Teardown deletes the bu
 """
 
 import contextlib
+import hashlib
 import logging
 import os
 import re
@@ -117,11 +118,16 @@ def bucket_kwargs(spec):
     return body
 
 
-def case_bucket_name(prefix, case_id):
-    """`<prefix>-<case-slug>-<rand>`, preserving ``prefix`` verbatim (<=63 chars)."""
+def case_bucket_name(prefix: str, case_id: str, *, deterministic: bool = False) -> str:
+    """`<prefix>-<case-slug>-<suffix>`, preserving ``prefix`` verbatim (<=63 chars)."""
     validate_bucket_prefix(prefix)
     slug = re.sub(r"[^a-z0-9-]+", "-", case_id.lower()).strip("-")
-    suffix = uuid.uuid4().hex[:_SUFFIX_LEN]
+    if deterministic:
+        suffix = hashlib.sha256(f"{prefix}/{case_id}".encode()).hexdigest()[
+            :_SUFFIX_LEN
+        ]
+    else:
+        suffix = uuid.uuid4().hex[:_SUFFIX_LEN]
     head_budget = _MAX_BUCKET_NAME - _SUFFIX_LEN - 1
     slug_budget = head_budget - len(prefix) - 1
     trimmed_slug = slug[:slug_budget].rstrip("-") if slug and slug_budget > 0 else ""
@@ -149,14 +155,14 @@ def _delete(fs, name, spec=None):
 
 
 @contextlib.contextmanager
-def case_bucket(spec, case_id, *, fs=None):
+def case_bucket(spec, case_id, *, fs=None, deterministic: bool = False):
     """Create this case's bucket, yield its corpus prefix, delete it on the way out."""
     is_rapid_cache = rapid_cache.is_rapid_cache_bucket_type(spec.bucket_type)
     if fs is None:
         import gcsfs
 
         fs = gcsfs.GCSFileSystem(project=spec.project)
-    name = case_bucket_name(spec.prefix, case_id)
+    name = case_bucket_name(spec.prefix, case_id, deterministic=deterministic)
     fs.mkdir(name, location=spec.location, **bucket_kwargs(spec))
     try:
         if is_rapid_cache:
