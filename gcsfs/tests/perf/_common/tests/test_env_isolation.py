@@ -3,6 +3,7 @@
 import os
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -63,15 +64,33 @@ def test_f_sees_cleared_accelerator_cache():
 
 
 def test_perf_conftest_does_not_import_torch_or_accelerator():
+    repo_root = Path(__file__).resolve().parents[5]
+    expected_conftest = (
+        repo_root / "gcsfs" / "tests" / "perf" / "conftest.py"
+    ).resolve()
+    env = dict(os.environ)
+    existing_pypath = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = (
+        f"{repo_root}{os.pathsep}{existing_pypath}"
+        if existing_pypath
+        else str(repo_root)
+    )
     proc = subprocess.run(
         [
             sys.executable,
             "-c",
-            "import sys, gcsfs.tests.perf.conftest; "
+            "import pathlib, sys, gcsfs.tests.perf.conftest as perf_conftest; "
+            "got = pathlib.Path(perf_conftest.__file__).resolve(); "
+            "want = pathlib.Path(sys.argv[1]).resolve(); "
+            "assert got == want, f'imported wrong conftest: {got} != {want}'; "
             "assert 'torch' not in sys.modules, 'perf conftest imported torch'; "
+            "assert 'torch_tpu' not in sys.modules, 'perf conftest imported torch_tpu'; "
             "assert 'gcsfs.tests.perf.subsystembenchmarks._common.accelerator' "
             "not in sys.modules, 'perf conftest eagerly imported accelerator'",
+            str(expected_conftest),
         ],
+        cwd=repo_root,
+        env=env,
         capture_output=True,
         text=True,
         check=False,
