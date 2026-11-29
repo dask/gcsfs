@@ -610,6 +610,46 @@ def test_run_exits_nonzero_when_nodes_selects_nothing_end_to_end(tmp_path, caplo
     assert not (tmp_path / "results.csv").exists()
 
 
+def test_run_exits_2_when_nodes_selects_nothing_for_limited_group_end_to_end(
+    tmp_path, caplog
+):
+    """A4: --nodes filter runs before limitations, so 2-node TPU Lightning exits 2."""
+    pytest.importorskip("lightning")
+    from gcsfs.tests.perf.subsystembenchmarks._common import (
+        accelerator,
+        nodes,
+        placement,
+    )
+
+    with caplog.at_level("ERROR"):
+        with mock.patch.dict(
+            os.environ,
+            {
+                nodes.NODE_RANK_ENV: "0",
+                nodes.LEADER_ADDR_ENV: "127.0.0.1",
+                accelerator._PROBED_ACCELERATOR_ENV: json.dumps(
+                    {"kind": "tpu", "count": 4, "name": "v6e"}
+                ),
+            },
+            clear=False,
+        ):
+            os.environ.pop(placement.COLLECTED_CASES_FILE_ENV, None)
+            with pytest.raises(SystemExit) as exc:
+                run.main(
+                    [
+                        "--group=checkpointing/pytorch_lightning",
+                        "--device=tpu",
+                        "--devices-per-node=4",
+                        "--nodes=2",
+                        f"--results-dir={tmp_path}",
+                    ]
+                    + _REQUIRED
+                )
+    assert exc.value.code == 2
+    assert "no cases need 2 node(s)" in caplog.text
+    assert not (tmp_path / "results.csv").exists()
+
+
 def test_list_node_counts_respects_bucket_type_and_rcu_write_check(capsys):
     with mock.patch.dict(os.environ, {}, clear=False):
         with pytest.raises(SystemExit) as exc:

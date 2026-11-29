@@ -89,6 +89,7 @@ def pytest_collection_finish(session):
     out_path = os.environ.get(placement.COLLECTED_CASES_FILE_ENV)
     if not out_path:
         return
+    accel = None
     per_node = None
     cases_by_id = {}
     for item in session.items:
@@ -99,12 +100,19 @@ def pytest_collection_finish(session):
             continue
         params = callspec.params["params"]
         if hasattr(params, "max_world_size") and hasattr(params, "name"):
-            if per_node is None:
-                per_node = placement.devices_per_node()
-            nodes = placement.case_nodes(params, per_node)
-            if nodes is None:
+            if accel is None:
+                accel = placement.target_accelerator()
+            host_only = getattr(params, "host_only", None)
+            if bool(host_only()) if callable(host_only) else bool(host_only):
+                dpn = 1
+            else:
+                if per_node is None:
+                    per_node = placement.devices_per_node()
+                dpn = per_node
+            result = placement.plan(params, accel, dpn, nodes=None, probe_devices=False)
+            if isinstance(result, placement.Skip):
                 continue
-            cases_by_id[params.name] = {"id": params.name, "nodes": nodes}
+            cases_by_id[params.name] = {"id": params.name, "nodes": result.active_nodes}
     entries = [cases_by_id[k] for k in sorted(cases_by_id)]
     with open(out_path, "w") as f:
         json.dump(entries, f)

@@ -430,30 +430,39 @@ def test_columns_in_schema():
                 assert col in fields_by_name, f"param column {col} missing from schema"
 
 
-def test_placement_skip_reason_cuda_capacity(monkeypatch):
+def test_placement_plan_cuda_capacity(monkeypatch):
     ws16 = make_params(strategy="pp_hsdp_tp", pp=2, dpr=2, dp=2, tp=2, world_size=16)
+    assert placement.plan(
+        ws16, "gpu", 8, None, group="checkpointing/pytorch_load"
+    ) == placement.Placement(active_nodes=2, local_nprocs=8, devices_needed=8)
+    assert placement.plan(
+        ws16, "gpu", 16, None, group="checkpointing/pytorch_load"
+    ) == placement.Placement(active_nodes=1, local_nprocs=16, devices_needed=16)
+    assert placement.plan(
+        ws16, "gpu", 8, 2, group="checkpointing/pytorch_load"
+    ) == placement.Placement(active_nodes=2, local_nprocs=8, devices_needed=8)
+
     monkeypatch.setenv(placement.DEVICES_PER_NODE_ENV, "8")
-    assert placement.skip_reason(ws16, "checkpointing/pytorch_load") == (
-        "needs 16 devices; host has 8"
-    )
-    monkeypatch.setenv(placement.DEVICES_PER_NODE_ENV, "16")
-    assert placement.skip_reason(ws16, "checkpointing/pytorch_load") is None
-    monkeypatch.setenv(placement.DEVICES_PER_NODE_ENV, "8")
-    monkeypatch.setenv(placement.NODES_ENV, "2")
-    assert placement.skip_reason(ws16, "checkpointing/pytorch_load") is None
-    monkeypatch.delenv(placement.NODES_ENV)
+    (ws16_param,) = placement.select([ws16], group="checkpointing/pytorch_load")
+    assert ws16_param.marks[0].mark.kwargs["reason"] == "needs 16 devices; host has 8"
 
     reshard = make_params(
         dp=4,
         world_size=4,
         source={"strategy": "fsdp", "data_parallel_size": 8, "world_size": 8},
     )
+    assert placement.plan(
+        reshard, "gpu", 4, None, group="checkpointing/pytorch_reshard"
+    ) == placement.Placement(active_nodes=2, local_nprocs=4, devices_needed=4)
+    assert placement.plan(
+        reshard, "gpu", 8, None, group="checkpointing/pytorch_reshard"
+    ) == placement.Placement(active_nodes=1, local_nprocs=8, devices_needed=8)
+
     monkeypatch.setenv(placement.DEVICES_PER_NODE_ENV, "4")
-    assert placement.skip_reason(reshard, "checkpointing/pytorch_reshard") == (
-        "needs 8 devices; host has 4"
+    (reshard_param,) = placement.select(
+        [reshard], group="checkpointing/pytorch_reshard"
     )
-    monkeypatch.setenv(placement.DEVICES_PER_NODE_ENV, "8")
-    assert placement.skip_reason(reshard, "checkpointing/pytorch_reshard") is None
+    assert reshard_param.marks[0].mark.kwargs["reason"] == "needs 8 devices; host has 4"
 
 
 def _collect(suite_dir, flag, env):

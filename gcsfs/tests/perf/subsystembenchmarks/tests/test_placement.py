@@ -1,5 +1,6 @@
 import os
 import types
+from unittest import mock
 
 import pytest
 
@@ -8,14 +9,20 @@ from gcsfs.tests.perf.subsystembenchmarks._common import (
     benchmark_publish,
     cli,
     limitations,
+    nodes,
     placement,
 )
+from gcsfs.tests.perf.subsystembenchmarks.checkpointing.configurator import (
+    CheckpointParameters,
+)
+from gcsfs.tests.perf.subsystembenchmarks.dataloading.configurator import ReadParameters
 
 
-def _case(name="c", ws=8, *, multi_node=False, gpu_share=False):
+def _case(name="c", ws=8, *, multi_node=False, gpu_share=False, host_only=False):
     return types.SimpleNamespace(
         name=name,
         max_world_size=lambda: ws,
+        host_only=lambda: host_only,
         strategy="fsdp",
         MULTI_NODE=multi_node,
         GPU_RANKS_SHARE_DEVICES=gpu_share,
@@ -75,20 +82,240 @@ def test_nodes_needed():
         placement.nodes_needed(8, 0)
 
 
-def test_skip_wider_than_host_on_accelerator(on_cuda_8):
-    assert (
-        placement.skip_reason(_case(ws=16), "checkpointing/pytorch_save")
-        == "needs 16 devices; host has 8"
+def test_plan_limitation_applies_after_nodes_filter(monkeypatch):
+    entry = limitations.Limitation(
+        group="checkpointing/pytorch_lightning",
+        accelerator="tpu",
+        applies=lambda p: True,
+        reason="unsupported; see limitations.md#lightning-tpu",
     )
-    assert placement.skip_reason(_case(ws=8), "checkpointing/pytorch_save") is None
+    monkeypatch.setattr(limitations, "KNOWN", (entry,))
+    case = _case("pl", ws=4)
+
+    with mock.patch.object(accelerator, "local_device_count", return_value=4):
+        result_nodes2 = placement.plan(
+            case,
+            "tpu",
+            devices_per_node=4,
+            nodes=2,
+            group="checkpointing/pytorch_lightning",
+        )
+    assert isinstance(result_nodes2, placement.Skip)
+    assert result_nodes2.limitation is False
+    assert "needs 1 node" in result_nodes2.reason
+
+    result_unfiltered = placement.plan(
+        case,
+        "tpu",
+        devices_per_node=4,
+        nodes=None,
+        group="checkpointing/pytorch_lightning",
+    )
+    assert result_unfiltered == placement.Skip(entry.reason, limitation=True)
+
+    result_nodes1 = placement.plan(
+        case,
+        "tpu",
+        devices_per_node=4,
+        nodes=1,
+        group="checkpointing/pytorch_lightning",
+    )
+    assert result_nodes1 == placement.Skip(entry.reason, limitation=True)
+
+
+def test_plan_rejects_indivisible_multi_node():
+    case = _case(ws=8, multi_node=True)
+    result = placement.plan(case, "gpu", devices_per_node=3, nodes=None)
+    assert isinstance(result, placement.Skip)
+    assert result.limitation is False
+    assert "not evenly divisible" in result.reason
+
+
+def test_plan_host_only_needs_zero_devices():
+    case = _case(ws=8, host_only=True)
+    with mock.patch.object(
+        accelerator, "local_device_count", side_effect=AssertionError("must not probe")
+    ):
+        assert placement.plan(
+            case, "tpu", devices_per_node=4, nodes=None
+        ) == placement.Placement(active_nodes=1, local_nprocs=8, devices_needed=0)
+        assert placement.plan(
+            case, "tpu", devices_per_node=4, nodes=2
+        ) == placement.Skip("needs 1 node; job has 2")
+
+
+@pytest.mark.parametrize("ws, dpn, num_nodes", [(12, 8, 2), (16, 8, 3)])
+def test_plan_tpu_partial_slice_skipped(ws, dpn, num_nodes):
+    case = _case(ws=ws, multi_node=True)
+    with mock.patch.object(accelerator, "local_device_count", return_value=dpn):
+        result = placement.plan(case, "tpu", devices_per_node=dpn, nodes=num_nodes)
+    assert result == placement.Skip(
+        "partial multi-host TPU slices are unsupported by TorchTPU"
+    )
+
+
+def test_plan_tpu_devices_per_node_mismatch_is_error():
+    case = _case(ws=8, multi_node=True)
+    with mock.patch.object(accelerator, "local_device_count", return_value=8):
+        with pytest.raises(
+            accelerator.AcceleratorSetupError,
+            match="--devices-per-node=4 but this TPU host exposes 8 devices",
+        ):
+            placement.plan(case, "tpu", devices_per_node=4, nodes=2)
+
+
+def test_plan_skips_device_count_check_when_listing():
+    case = _case(ws=8, multi_node=True)
+    with mock.patch.object(
+        accelerator, "local_device_count", side_effect=AssertionError("must not probe")
+    ) as probe:
+        result = placement.plan(
+            case, "tpu", devices_per_node=4, nodes=2, probe_devices=False
+        )
+    assert result == placement.Placement(
+        active_nodes=2, local_nprocs=4, devices_needed=4
+    )
+    probe.assert_not_called()
+
+
+def test_plan_world_size_cpu_only_never_probes():
+    group = nodes.NodeGroup(
+        node_rank=0, num_nodes=2, leader_addr="leader", rdzv_port=29400
+    )
+    with (
+        mock.patch.object(
+            placement, "devices_per_node", side_effect=AssertionError("must not call")
+        ) as dpn_mock,
+        mock.patch.object(
+            accelerator,
+            "local_device_count",
+            side_effect=AssertionError("must not probe"),
+        ) as probe_mock,
+    ):
+        assert placement.plan_world_size(4, "cpu", 16, None) == placement.Placement(
+            active_nodes=1, local_nprocs=4, devices_needed=4
+        )
+        assert placement.plan_world_size(16, "cpu", 8, group) == placement.Placement(
+            active_nodes=2, local_nprocs=8, devices_needed=8
+        )
+    dpn_mock.assert_not_called()
+    probe_mock.assert_not_called()
+
+
+def test_plan_world_size_asymmetric_and_validation():
+    pod0 = nodes.NodeGroup(
+        node_rank=0, num_nodes=2, leader_addr="leader", rdzv_port=29400
+    )
+    pod1 = nodes.NodeGroup(
+        node_rank=1, num_nodes=2, leader_addr="leader", rdzv_port=29400
+    )
+    # Asymmetric reshard: setup_world_size=8 on 2x8 runs on leader only.
+    assert placement.plan_world_size(8, "cuda", 8, pod0) == placement.Placement(
+        active_nodes=1, local_nprocs=8, devices_needed=8
+    )
+    assert placement.plan_world_size(8, "cuda", 8, pod1) == placement.Placement(
+        active_nodes=1, local_nprocs=0, devices_needed=8
+    )
+    # Single-node CUDA allows sharing GPUs; single-node TPU rejects oversubscription.
+    assert placement.plan_world_size(8, "cuda", 1, None) == placement.Placement(
+        active_nodes=1, local_nprocs=8, devices_needed=1
+    )
+    with mock.patch.object(accelerator, "local_device_count", return_value=4):
+        with pytest.raises(accelerator.AcceleratorSetupError, match="local_nprocs=8"):
+            placement.plan_world_size(8, "tpu", 4, None)
+    # Multi-node TPU mismatch raises AcceleratorSetupError; partial slice raises ValueError.
+    with mock.patch.object(accelerator, "local_device_count", return_value=8):
+        with pytest.raises(
+            accelerator.AcceleratorSetupError,
+            match="--devices-per-node=4 but this TPU host exposes 8 devices",
+        ):
+            placement.plan_world_size(8, "tpu", 4, pod0)
+        with pytest.raises(ValueError, match="partial multi-host TPU slices"):
+            placement.plan_world_size(12, "tpu", 8, pod0)
+    # Indivisible, too many nodes, and multi_node_ok=False raise ValueError.
+    with pytest.raises(ValueError, match="not evenly divisible"):
+        placement.plan_world_size(8, "gpu", 3, pod0)
+    with pytest.raises(ValueError, match="requires 3 nodes"):
+        placement.plan_world_size(24, "gpu", 8, pod0)
+    with pytest.raises(ValueError, match="needs 16 devices; host has 8"):
+        placement.plan_world_size(16, "gpu", 8, pod0, multi_node_ok=False)
+
+
+def test_plan_normalizes_cuda_to_gpu(monkeypatch):
+    entry = limitations.Limitation(
+        group="g",
+        accelerator="gpu",
+        applies=lambda p: True,
+        reason="gpu-only limitation",
+    )
+    monkeypatch.setattr(limitations, "KNOWN", (entry,))
+    shared = _case(ws=8, gpu_share=True)
+    assert placement.plan(shared, "cuda", 1, None) == placement.Placement(
+        active_nodes=1, local_nprocs=8, devices_needed=1
+    )
+    assert placement.plan(shared, "cuda", 1, None, group="g") == placement.Skip(
+        entry.reason, limitation=True
+    )
+
+
+def test_plan_defaults_host_only_false_when_method_absent():
+    bare_case = types.SimpleNamespace(name="bare", max_world_size=lambda: 4)
+    assert placement.plan(bare_case, "gpu", 4, None) == placement.Placement(
+        active_nodes=1, local_nprocs=4, devices_needed=4
+    )
+
+
+def test_base_parameters_default_host_only_false():
+    read_params = ReadParameters(
+        name="r",
+        bucket_name="b",
+        bucket_type="regional",
+        rounds=1,
+        scenario="read",
+        framework="f",
+        fmt="fmt",
+        file_count=1,
+        rows_per_file=1,
+        access="sequential",
+        num_workers=0,
+        batch_size=1,
+    )
+    ckpt_params = CheckpointParameters(
+        name="c",
+        bucket_name="b",
+        bucket_type="regional",
+        rounds=1,
+        scenario="checkpoint_write",
+        framework="f",
+        model_id="m",
+        strategy="single",
+    )
+    assert read_params.host_only() is False
+    assert ckpt_params.host_only() is False
+
+
+def test_legacy_placement_helpers_removed():
+    for removed in ("case_nodes", "skip_reason", "_width_reason"):
+        assert not hasattr(placement, removed), removed
+
+
+def test_skip_wider_than_host_on_accelerator():
+    assert placement.plan(
+        _case(ws=16), "gpu", 8, None, group="checkpointing/pytorch_save"
+    ) == placement.Skip("needs 16 devices; host has 8")
+    assert placement.plan(
+        _case(ws=8), "gpu", 8, None, group="checkpointing/pytorch_save"
+    ) == placement.Placement(active_nodes=1, local_nprocs=8, devices_needed=8)
 
 
 def test_no_width_skip_on_cpu_up_to_16(on_cpu):
-    assert placement.skip_reason(_case(ws=16), "checkpointing/pytorch_save") is None
-    assert (
-        placement.skip_reason(_case(ws=32), "checkpointing/pytorch_save")
-        == "needs 32 devices; host has 16"
-    )
+    dpn = placement.devices_per_node()
+    assert placement.plan(
+        _case(ws=16), "cpu", dpn, None, group="checkpointing/pytorch_save"
+    ) == placement.Placement(active_nodes=1, local_nprocs=16, devices_needed=16)
+    assert placement.plan(
+        _case(ws=32), "cpu", dpn, None, group="checkpointing/pytorch_save"
+    ) == placement.Skip("needs 32 devices; host has 16")
 
 
 def test_select_keeps_only_matching_nodes(on_cpu, monkeypatch):
@@ -103,6 +330,13 @@ def test_select_keeps_only_matching_nodes(on_cpu, monkeypatch):
     selected = placement.select(cases, group="checkpointing/pytorch_save")
     assert [p.id for p in selected] == ["w16a", "w16b"]
     assert all(not p.marks for p in selected)
+
+
+def test_select_drops_limited_cases_that_do_not_match_nodes(on_tpu_4, monkeypatch):
+    monkeypatch.setenv(placement.NODES_ENV, "2")
+    monkeypatch.setenv(placement.DEVICES_PER_NODE_ENV, "4")
+    cases = [_case("pl1", 1), _case("pl8", 8)]
+    assert placement.select(cases, group="checkpointing/pytorch_lightning") == []
 
 
 def test_select_uses_devices_per_node_env_over_probe(on_cuda_4, monkeypatch):
@@ -155,7 +389,7 @@ def test_machine_info_records_nodes(on_cpu, monkeypatch):
     assert info2["nodes"] == 2
 
 
-def test_skip_reason_during_node_count_listing_skips_limitations_not_width(
+def test_select_during_node_count_listing_skips_limitations_not_multi_node_width(
     on_cpu, monkeypatch
 ):
     entry = limitations.Limitation(
@@ -168,48 +402,66 @@ def test_skip_reason_during_node_count_listing_skips_limitations_not_width(
     monkeypatch.setenv(placement.COLLECTED_CASES_FILE_ENV, "/tmp/unused.json")
     monkeypatch.setenv(placement.DEVICES_PER_NODE_ENV, "8")
     monkeypatch.setenv(accelerator.DEVICE_ENV, "tpu")
-    assert placement.skip_reason(_case(ws=16), "checkpointing/pytorch_save") is None
-    assert (
-        placement.skip_reason(_case(ws=8), "checkpointing/pytorch_lightning")
-        == entry.reason
+
+    (dcp_param,) = placement.select(
+        [_case("w16", 16, multi_node=True)], group="checkpointing/pytorch_save"
     )
+    assert dcp_param.marks == ()
+
+    (pl_param,) = placement.select(
+        [_case("pl", 8)], group="checkpointing/pytorch_lightning"
+    )
+    assert pl_param.marks[0].mark.kwargs["reason"] == entry.reason
 
 
 @pytest.mark.parametrize(
     "case, per_node, accel, expected",
     [
-        (_case(ws=8), 8, "gpu", 1),
-        (_case(ws=16), 8, "gpu", None),
-        (_case(ws=16, multi_node=True), 8, "gpu", 2),
-        (_case(ws=16, multi_node=True), 8, "tpu", 2),
-        (_case(ws=8, gpu_share=True), 1, "gpu", 1),
-        (_case(ws=8, gpu_share=True), 4, "tpu", None),
-        (_case(ws=8, gpu_share=True), 4, "cpu", None),
-        (_case(ws=8, gpu_share=True), 16, "cpu", 1),
+        (_case(ws=8), 8, "gpu", placement.Placement(1, 8, 8)),
+        (_case(ws=16), 8, "gpu", placement.Skip("needs 16 devices; host has 8")),
+        (_case(ws=16, multi_node=True), 8, "gpu", placement.Placement(2, 8, 8)),
+        (_case(ws=16, multi_node=True), 8, "tpu", placement.Placement(2, 8, 8)),
+        (_case(ws=8, gpu_share=True), 1, "gpu", placement.Placement(1, 8, 1)),
+        (_case(ws=8, gpu_share=True), 1, "cuda", placement.Placement(1, 8, 1)),
+        (
+            _case(ws=8, gpu_share=True),
+            4,
+            "tpu",
+            placement.Skip("needs 8 devices; host has 4"),
+        ),
+        (
+            _case(ws=8, gpu_share=True),
+            4,
+            "cpu",
+            placement.Skip("needs 8 devices; host has 4"),
+        ),
+        (_case(ws=8, gpu_share=True), 16, "cpu", placement.Placement(1, 8, 8)),
     ],
 )
-def test_case_nodes(case, per_node, accel, expected):
-    assert placement.case_nodes(case, per_node, accel) == expected
+def test_plan_sizing_table(case, per_node, accel, expected):
+    assert (
+        placement.plan(case, accel, per_node, nodes=None, probe_devices=False)
+        == expected
+    )
 
 
-def test_gpu_dataloading_ranks_share_devices(on_cuda_4):
+def test_gpu_dataloading_ranks_share_devices():
     shared = _case(ws=8, gpu_share=True)
-    assert placement.skip_reason(shared, "dataloading/huggingface_datasets") is None
-    assert (
-        placement.skip_reason(_case(ws=8), "checkpointing/ray_pytorch")
-        == "needs 8 devices; host has 4"
-    )
+    assert placement.plan(
+        shared, "gpu", 4, None, group="dataloading/huggingface_datasets"
+    ) == placement.Placement(active_nodes=1, local_nprocs=8, devices_needed=1)
+    assert placement.plan(
+        _case(ws=8), "gpu", 4, None, group="checkpointing/ray_pytorch"
+    ) == placement.Skip("needs 8 devices; host has 4")
 
 
-def test_tpu_dataloading_ranks_stay_exclusive(on_tpu_4):
-    assert (
-        placement.skip_reason(_case(ws=8, gpu_share=True), "dataloading/webdataset")
-        == "needs 8 devices; host has 4"
-    )
-    assert (
-        placement.skip_reason(_case(ws=4, gpu_share=True), "dataloading/webdataset")
-        is None
-    )
+def test_tpu_dataloading_ranks_stay_exclusive():
+    assert placement.plan(
+        _case(ws=8, gpu_share=True), "tpu", 4, None, group="dataloading/webdataset"
+    ) == placement.Skip("needs 8 devices; host has 4")
+    assert placement.plan(
+        _case(ws=4, gpu_share=True), "tpu", 4, None, group="dataloading/webdataset"
+    ) == placement.Placement(active_nodes=1, local_nprocs=4, devices_needed=4)
 
 
 def test_select_multi_node_job_drops_single_node_cases(on_cpu, monkeypatch):
@@ -259,3 +511,17 @@ def test_list_cases_without_devices_per_node_skips_probe_for_limited_group(monke
         "pytorch_lightning",
     )
     assert cli.collect_cases(pl_dir) == []
+
+
+def test_list_cases_off_cluster_tpu_never_probes_and_drops_indivisible(monkeypatch):
+    pytest.importorskip("torch")
+    monkeypatch.setenv(accelerator.DEVICE_ENV, "tpu")
+    save_dir = os.path.join(
+        os.path.dirname(os.path.dirname(__file__)), "checkpointing", "pytorch_save"
+    )
+    monkeypatch.setenv(placement.DEVICES_PER_NODE_ENV, "4")
+    assert cli.collect_node_counts(save_dir) == [2, 4]
+
+    # All pytorch_save cases are ws=8 or ws=16, neither evenly divisible by 3.
+    monkeypatch.setenv(placement.DEVICES_PER_NODE_ENV, "3")
+    assert cli.collect_cases(save_dir) == []

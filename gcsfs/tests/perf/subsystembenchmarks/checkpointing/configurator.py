@@ -83,6 +83,9 @@ class CheckpointParameters:
     def max_world_size(self) -> int:
         return max(self.world_size, self.setup_world_size or self.world_size)
 
+    def host_only(self) -> bool:
+        return False
+
     def extra_columns(self):
         """Loader-specific CSV columns."""
         return {
