@@ -65,19 +65,27 @@ def test_rank_device_is_none_on_cpu(on_cpu):
 @pytest.mark.parametrize("kind", ["cuda", "tpu"])
 def test_rank_device_delegates_to_accelerator_bind_rank(monkeypatch, kind):
     bound = []
+    monkeypatch.setenv(accelerator.CHILD_MARKER_ENV, "1")
     monkeypatch.setattr(accelerator, "device_kind", lambda: kind)
     monkeypatch.setattr(
         accelerator,
         "bind_rank",
-        lambda rank, **kw: bound.append((rank, kw)) or FAKE_GPU,
+        lambda rank: bound.append(rank) or FAKE_GPU,
     )
 
     assert device_lib.rank_device(2) == FAKE_GPU
-    assert device_lib.rank_device(3, world_size=4) == FAKE_GPU
-    assert bound == [
-        (2, {"global_rank": 2, "world_size": None}),
-        (3, {"global_rank": 3, "world_size": 4}),
-    ]
+    assert bound == [2]
+    with pytest.raises(TypeError):
+        device_lib.rank_device(3, world_size=4)
+
+
+@pytest.mark.parametrize("kind", ["cuda", "tpu"])
+def test_rank_device_refuses_non_cpu_binding_in_parent(monkeypatch, kind):
+    monkeypatch.delenv(accelerator.CHILD_MARKER_ENV, raising=False)
+    monkeypatch.setattr(accelerator, "device_kind", lambda: kind)
+
+    with pytest.raises(accelerator.AcceleratorSetupError, match="benchmark parent"):
+        device_lib.rank_device(0)
 
 
 def test_rank_device_respects_device_cpu_on_cuda_host(monkeypatch):
@@ -210,7 +218,8 @@ def test_rounds_stopped_at_a_target_synchronize_before_their_end_timestamp(
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a CUDA GPU")
-def test_feed_delivers_tensors_to_a_real_gpu():
+def test_feed_delivers_tensors_to_a_real_gpu(monkeypatch):
+    monkeypatch.setenv(accelerator.CHILD_MARKER_ENV, "1")
     device = device_lib.rank_device(0)
     batches = list(device_lib.feed([{"label": torch.arange(4)}], device))
     assert batches[0]["label"].device == device

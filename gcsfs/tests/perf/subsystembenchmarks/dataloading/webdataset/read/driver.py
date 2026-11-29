@@ -206,7 +206,8 @@ def run_rank_epochs(
 
 def worker_entry(rank, world_size, prefix, params, barrier, extra):
     """Rank entry point run by ``dataloading._worker``."""
-    _set_distributed_env(rank, world_size)
+    if world_size > 1:
+        _set_distributed_env(rank, world_size)
     extra = extra or {}
     return run_rank_epochs(
         rank,
@@ -221,13 +222,13 @@ def worker_entry(rank, world_size, prefix, params, barrier, extra):
 
 def run_split_epochs(prefix, params, cache_root, sample_count):
     """Runs world_size worker ranks via torchrun and aggregates epoch results."""
-    # Undecoded ranks never touch an accelerator, so they run as CPU ranks.
+    # Host-only (undecoded) ranks never touch an accelerator, so they run on CPU.
     return run_rank_epochs_distributed(
         worker_entry,
         prefix,
         params,
         extra={"cache_root": cache_root, "sample_count": sample_count},
-        cpu_only=not params.decode,
+        cpu_only=params.host_only(),
     )
 
 
@@ -239,17 +240,19 @@ class WebDatasetReadDriver:
     def run_read(self, prefix, params, manifest):
         sample_count = manifest["sample_count"]
         with case_cache_root(params) as cache_root:
-            if params.split_by_node:
+            if params.split_by_node and params.world_size > 1:
                 durations, rows, ttfb, build_seconds = run_split_epochs(
                     prefix, params, cache_root, sample_count
                 )
-            elif params.decode and accelerator.device_kind() == "tpu":
-                # Isolate TPU device init inside a subprocess so pytest parent never locks libtpu.
+            elif accelerator.device_kind() != "cpu":
+                # Isolate non-CPU runs outside the pytest parent; host-only cases
+                # run with cpu_only=True so the child never touches an accelerator.
                 durations, rows, ttfb, build_seconds = run_single_rank_isolated(
                     worker_entry,
                     prefix,
                     dataclasses.replace(params, world_size=1),
                     extra={"cache_root": cache_root, "sample_count": sample_count},
+                    cpu_only=params.host_only(),
                 )
             else:
                 per_epoch, ttfb, build_seconds = run_rank_epochs(

@@ -1,5 +1,11 @@
 """WebDataset read driver wiring for CPU/GPU delivery."""
 
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
 import pytest
 
 torch = pytest.importorskip("torch")
@@ -190,21 +196,32 @@ def test_split_run_launches_undecoded_ranks_on_cpu(prefix, monkeypatch, decode):
     assert result.rows_per_epoch == [_FILES * _ROWS]
 
 
-def test_tpu_single_rank_decoded_isolates_in_subprocess(prefix, monkeypatch):
-    """split_by_node=False decoded on TPU must not bind in parent."""
-    monkeypatch.setattr(accelerator, "device_kind", lambda: "tpu")
+@pytest.mark.parametrize("kind", ["cuda", "tpu"])
+def test_accelerator_single_rank_decoded_isolates_in_subprocess(
+    prefix, monkeypatch, kind
+):
+    """Single-rank decoded on CUDA or TPU must isolate outside pytest parent."""
+    monkeypatch.setattr(accelerator, "device_kind", lambda: kind)
     parent_binds = []
     monkeypatch.setattr(
         driver.device_lib, "rank_device", lambda r: parent_binds.append(r)
     )
+    monkeypatch.setattr(
+        driver,
+        "run_rank_epochs",
+        lambda *a, **kw: pytest.fail(f"{kind} single-rank must not run in-process"),
+    )
     isolated = []
 
-    def fake_isolated(entry, pfx, params, *, extra=None):
-        isolated.append((entry, pfx, params.world_size, params.split_by_node, extra))
+    def fake_isolated(entry, pfx, params, *, extra=None, cpu_only=False):
+        isolated.append(
+            (entry, pfx, params.world_size, params.split_by_node, extra, cpu_only)
+        )
         return ([0.1], [_FILES * _ROWS], 0.05, 0.01)
 
     monkeypatch.setattr(driver, "run_single_rank_isolated", fake_isolated)
     params = _params(split_by_node=False, world_size=4, decode=True, rounds=1)
+    assert params.host_only() is False
     res = driver.WebDatasetReadDriver().run_read(
         prefix, params, {"sample_count": _FILES * _ROWS}
     )
@@ -217,30 +234,151 @@ def test_tpu_single_rank_decoded_isolates_in_subprocess(prefix, monkeypatch):
             1,
             False,
             {"cache_root": None, "sample_count": _FILES * _ROWS},
+            False,
         )
     ]
     assert res.rows_per_epoch == [_FILES * _ROWS]
 
 
-def test_tpu_single_rank_undecoded_stays_host_only(prefix, monkeypatch):
-    monkeypatch.setattr(accelerator, "device_kind", lambda: "tpu")
-    distributed, isolated, binds = [], [], []
-    monkeypatch.setattr(
-        driver, "run_rank_epochs_distributed", lambda *a, **kw: distributed.append(a)
-    )
-    monkeypatch.setattr(
-        driver, "run_single_rank_isolated", lambda *a, **kw: isolated.append(a)
-    )
-    monkeypatch.setattr(driver.device_lib, "rank_device", lambda r: binds.append(r))
+def test_wds_host_only_launches_cpu_only(prefix, monkeypatch):
+    """decode=False declares host_only(), launches cpu_only=True off CPU, and never binds."""
+    assert _params(decode=False).host_only() is True
+    assert _params(decode=True).host_only() is False
 
-    res = driver.WebDatasetReadDriver().run_read(
-        prefix, _params(decode=False, rounds=1), {"sample_count": _FILES * _ROWS}
+    binds = []
+    monkeypatch.setattr(
+        accelerator, "bind_rank", lambda *a, **kw: binds.append(("bind", a, kw))
+    )
+    monkeypatch.setattr(
+        driver.device_lib,
+        "rank_device",
+        lambda *a, **kw: binds.append(("rank_device", a, kw)),
     )
 
-    assert distributed == []
-    assert isolated == []
+    # Non-CPU hosts isolate both single-rank and multi-rank undecoded runs with cpu_only=True.
+    for kind in ("tpu", "cuda"):
+        isolated, distributed = [], []
+
+        def fake_isolated(entry, pfx, params, *, extra=None, cpu_only=False):
+            isolated.append((entry, pfx, params.world_size, extra, cpu_only))
+            return ([0.1], [_FILES * _ROWS], 0.05, 0.01)
+
+        def fake_distributed(entry, pfx, params, *, extra=None, cpu_only=False):
+            distributed.append((entry, pfx, params.world_size, extra, cpu_only))
+            return ([0.1], [_FILES * _ROWS], 0.05, 0.01)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(accelerator, "device_kind", lambda k=kind: k)
+            mp.setattr(
+                driver,
+                "run_rank_epochs",
+                lambda *a, **kw: pytest.fail(
+                    f"{kind} host-only run must not execute in-process"
+                ),
+            )
+            mp.setattr(driver, "run_single_rank_isolated", fake_isolated)
+            mp.setattr(driver, "run_rank_epochs_distributed", fake_distributed)
+
+            single_params = _params(
+                split_by_node=False, world_size=1, decode=False, rounds=1
+            )
+            res_single = driver.WebDatasetReadDriver().run_read(
+                prefix, single_params, {"sample_count": _FILES * _ROWS}
+            )
+            assert res_single.rows_per_epoch == [_FILES * _ROWS]
+            assert isolated == [
+                (
+                    driver.worker_entry,
+                    prefix,
+                    1,
+                    {"cache_root": None, "sample_count": _FILES * _ROWS},
+                    True,
+                )
+            ]
+            assert distributed == []
+
+            multi_params = _params(
+                split_by_node=True, world_size=2, decode=False, rounds=1
+            )
+            res_multi = driver.WebDatasetReadDriver().run_read(
+                prefix, multi_params, {"sample_count": _FILES * _ROWS}
+            )
+            assert res_multi.rows_per_epoch == [_FILES * _ROWS]
+            assert distributed == [
+                (
+                    driver.worker_entry,
+                    prefix,
+                    2,
+                    {"cache_root": None, "sample_count": _FILES * _ROWS},
+                    True,
+                )
+            ]
+
+    # CPU single-rank undecoded stays in-process and never touches bind_rank.
+    monkeypatch.setattr(accelerator, "device_kind", lambda: "cpu")
+    monkeypatch.setattr(
+        driver,
+        "run_single_rank_isolated",
+        lambda *a, **kw: pytest.fail("CPU single-rank must stay in-process"),
+    )
+    monkeypatch.setattr(
+        driver,
+        "run_rank_epochs_distributed",
+        lambda *a, **kw: pytest.fail("CPU single-rank must not launch torchrun"),
+    )
+    res_cpu = driver.WebDatasetReadDriver().run_read(
+        prefix,
+        _params(split_by_node=False, world_size=1, decode=False, rounds=1),
+        {"sample_count": _FILES * _ROWS},
+    )
+    assert res_cpu.rows_per_epoch == [_FILES * _ROWS]
     assert binds == []
-    assert res.rows_per_epoch == [_FILES * _ROWS]
+
+
+def test_wds_host_only_listed_on_4_chip_tpu():
+    """B6: decode=False ws=8 cases need 0 TPU chips and appear on a 4-chip TPU host."""
+    repo_root = Path(__file__).resolve().parents[8]
+    run_script = (
+        repo_root / "gcsfs" / "tests" / "perf" / "subsystembenchmarks" / "run.py"
+    )
+    assert run_script.is_file(), f"unexpected repo_root: {repo_root}"
+
+    env = os.environ.copy()
+    existing_pythonpath = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = (
+        f"{repo_root}{os.pathsep}{existing_pythonpath}"
+        if existing_pythonpath
+        else str(repo_root)
+    )
+    for key in (
+        "GCSFS_SUBSYSTEM_NODES",
+        "GCSFS_SUBSYSTEM_CASES",
+        "GCSFS_SUBSYSTEM_SWEEP_AXES",
+        "GCSFS_SUBSYSTEM_CONFIG",
+        "GCSFS_BENCHMARK_FILTER",
+    ):
+        env.pop(key, None)
+
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(run_script),
+            "--group=dataloading/webdataset",
+            "--device=tpu",
+            "--devices-per-node=4",
+            "--list-cases",
+        ],
+        cwd=str(repo_root),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    cases = json.loads(proc.stdout)
+    assert isinstance(cases, list) and len(cases) > 0
+    assert all(isinstance(entry["id"], str) and entry["nodes"] == 1 for entry in cases)
 
 
 def test_wds_driver_consults_device_pin_memory(
@@ -262,12 +400,14 @@ def test_wds_driver_consults_device_pin_memory(
 
 
 def test_worker_runs_the_entry_with_rebuilt_params(
-    prefix, tmp_path, sync_calls, ranks_on_fake_gpu, loader_kwargs
+    prefix, tmp_path, monkeypatch, sync_calls, ranks_on_fake_gpu, loader_kwargs
 ):
-    """The single-rank worker rebuilds the params dataclass, properties included."""
+    """The single-rank worker rebuilds the params dataclass and omits RANK/WORLD_SIZE."""
     from gcsfs.tests.perf.subsystembenchmarks.dataloading import _worker
     from gcsfs.tests.perf.subsystembenchmarks.dataloading import driver as dl_driver
 
+    monkeypatch.delenv("RANK", raising=False)
+    monkeypatch.delenv("WORLD_SIZE", raising=False)
     spec_file = str(tmp_path / "spec.json")
     result_file = str(tmp_path / "result.json")
     params = _params(access="shuffled", decode=True, rounds=1)
@@ -290,6 +430,8 @@ def test_worker_runs_the_entry_with_rebuilt_params(
     assert rows == [_FILES * _ROWS]
     assert ranks_on_fake_gpu == [0]
     assert sync_calls == [FAKE_GPU]
+    assert "RANK" not in os.environ
+    assert "WORLD_SIZE" not in os.environ
 
 
 def test_build_loader_spawns_workers_and_keeps_in_process_loading_unchanged(prefix):

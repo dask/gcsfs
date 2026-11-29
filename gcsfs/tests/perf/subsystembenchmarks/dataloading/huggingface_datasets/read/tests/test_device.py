@@ -159,7 +159,8 @@ def test_run_rank_epochs_feeds_its_own_rank_device(
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a CUDA GPU")
-def test_run_epochs_delivers_batches_on_real_gpu(tmp_path):
+def test_run_epochs_delivers_batches_on_real_gpu(tmp_path, monkeypatch):
+    monkeypatch.setenv(accelerator.CHILD_MARKER_ENV, "1")
     prefix, manifest = _ingest(tmp_path)
     device = _hf_read.device_lib.rank_device(0)
     loader = _hf_read._build_loader(
@@ -218,6 +219,80 @@ def test_tpu_single_rank_isolates_in_subprocess(tmp_path, monkeypatch):
     assert parent_binds == []
     assert isolated == [(_hf_read.worker_entry, prefix, 1, False, {"split": False})]
     assert result.rows_per_epoch == [manifest["sample_count"]] * 2
+
+
+def test_hf_single_rank_cuda_runs_isolated(tmp_path, monkeypatch):
+    """Single-rank CUDA must run in an isolated subprocess, never in-process."""
+    prefix, manifest = _ingest(tmp_path)
+    monkeypatch.setattr(accelerator, "device_kind", lambda: "cuda")
+    monkeypatch.setattr(
+        _hf_read,
+        "run_epochs",
+        lambda *a, **kw: pytest.fail("CUDA single-rank must not call run_epochs"),
+    )
+    monkeypatch.setattr(
+        _hf_read,
+        "run_rank_epochs",
+        lambda *a, **kw: pytest.fail("CUDA single-rank must not call run_rank_epochs"),
+    )
+    monkeypatch.setattr(
+        _hf_read.device_lib,
+        "rank_device",
+        lambda *a, **kw: pytest.fail("CUDA single-rank must not bind in parent"),
+    )
+    isolated = []
+
+    def fake_isolated(entry, pfx, params, *, extra=None):
+        isolated.append((entry, pfx, params.world_size, params.split_by_node, extra))
+        return ([0.1, 0.2], [manifest["sample_count"]] * 2, 0.05, 0.01)
+
+    monkeypatch.setattr(_hf_read, "run_single_rank_isolated", fake_isolated)
+    params = _params(manifest, split_by_node=False, world_size=1)
+    result = _hf_read.HFReadDriver().run_read(prefix, params, manifest)
+
+    assert isolated == [(_hf_read.worker_entry, prefix, 1, False, {"split": False})]
+    assert result.rows_per_epoch == [manifest["sample_count"]] * 2
+
+
+@pytest.mark.parametrize("kind", ["cuda", "tpu"])
+def test_hf_split_world_size_one_on_accelerator_runs_isolated(
+    tmp_path, monkeypatch, kind
+):
+    """split_by_node=True with world_size=1 isolates without torchrun WORLD_SIZE=1."""
+    prefix, manifest = _ingest(tmp_path)
+    monkeypatch.setattr(accelerator, "device_kind", lambda: kind)
+    monkeypatch.setattr(
+        _hf_read,
+        "run_split_epochs",
+        lambda *a, **kw: pytest.fail("world_size=1 must not launch torchrun"),
+    )
+    isolated = []
+
+    def fake_isolated(entry, pfx, params, *, extra=None):
+        isolated.append((entry, pfx, params.world_size, extra))
+        return ([0.1], [manifest["sample_count"]], 0.05, 0.01)
+
+    monkeypatch.setattr(_hf_read, "run_single_rank_isolated", fake_isolated)
+    params = _params(manifest, split_by_node=True, world_size=1, rounds=1)
+    result = _hf_read.HFReadDriver().run_read(prefix, params, manifest)
+
+    assert isolated == [(_hf_read.worker_entry, prefix, 1, {"split": False})]
+    assert result.rows_per_epoch == [manifest["sample_count"]]
+
+
+def test_hf_single_rank_cpu_stays_in_process(tmp_path, monkeypatch):
+    """Single-rank CPU runs in-process without spawning a subprocess."""
+    prefix, manifest = _ingest(tmp_path)
+    monkeypatch.setattr(accelerator, "device_kind", lambda: "cpu")
+    monkeypatch.setattr(
+        _hf_read,
+        "run_single_rank_isolated",
+        lambda *a, **kw: pytest.fail("CPU single-rank must stay in-process"),
+    )
+    params = _params(manifest, split_by_node=False, world_size=1, rounds=1)
+    result = _hf_read.HFReadDriver().run_read(prefix, params, manifest)
+
+    assert result.rows_per_epoch == [manifest["sample_count"]]
 
 
 def test_run_rank_epochs_split_false_skips_node_split(

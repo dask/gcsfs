@@ -149,7 +149,8 @@ def test_run_rank_epochs_distributed_launches_torchrun(monkeypatch, cpu_only):
     assert captured["spec"] == ("gs://bucket/prefix", params, {"sample_count": 30})
 
 
-def test_run_single_rank_isolated_launches_a_subprocess(monkeypatch):
+@pytest.mark.parametrize("cpu_only", [False, True])
+def test_run_single_rank_isolated_launches_a_subprocess(monkeypatch, cpu_only):
     captured = {}
     monkeypatch.setattr(launcher, "run_subprocess", _fake_launch(captured))
     params = RecordParams(world_size=1, rounds=1, batch_size=4)
@@ -159,13 +160,14 @@ def test_run_single_rank_isolated_launches_a_subprocess(monkeypatch):
         "file:///tmp/data",
         params,
         extra={"cache_root": "/tmp/cache"},
+        cpu_only=cpu_only,
     )
 
     assert result == ([4.0, 3.5], [15, 15], 1.9, 2.0)
     assert captured["module"] == _WORKER_MODULE
     assert "--distributed" not in captured["args"]
     assert captured["args"][captured["args"].index("--entry") + 1] == _ENTRY
-    assert captured["kwargs"] == {}
+    assert captured["kwargs"] == {"cpu_only": cpu_only}
     assert captured["spec"] == (
         "file:///tmp/data",
         params,

@@ -182,10 +182,11 @@ class HFReadDriver:
 
     def run_read(self, prefix, params, manifest):
         del manifest  # HuggingFace reads full shards rather than a sample budget.
-        if params.split_by_node:
+        if params.split_by_node and params.world_size > 1:
             durations, rows_list, ttfb, build_seconds = run_split_epochs(prefix, params)
-        elif accelerator.device_kind() == "tpu":
-            # Isolate TPU device init inside a subprocess so pytest parent never locks libtpu.
+        elif accelerator.device_kind() != "cpu":
+            # Isolate accelerator init inside a subprocess so the pytest parent
+            # never initializes CUDA or locks libtpu.
             durations, rows_list, ttfb, build_seconds = run_single_rank_isolated(
                 worker_entry,
                 prefix,

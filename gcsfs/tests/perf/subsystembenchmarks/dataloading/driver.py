@@ -229,8 +229,13 @@ def run_single_rank_isolated(
     params,
     *,
     extra: dict | None = None,
+    cpu_only: bool = False,
 ) -> tuple[list[float], list[int], float, float]:
-    """Run ``entry`` as rank 0 of 1 in an isolated subprocess and return metrics."""
+    """Run ``entry`` as rank 0 of 1 in an isolated subprocess and return metrics.
+
+    ``cpu_only`` pins the child to CPU for host-only work that never touches an
+    accelerator.
+    """
     with worker_files(prefix, params, extra) as (spec_file, result_file):
         launcher.run_subprocess(
             _WORKER_MODULE,
@@ -242,6 +247,7 @@ def run_single_rank_isolated(
                 "--result-file",
                 result_file,
             ],
+            cpu_only=cpu_only,
         )
         return read_worker_result(result_file)
 
