@@ -208,6 +208,29 @@ def get_strategy(params, setup=False):
         raise ValueError(f"Unknown strategy: {strategy_name}")
 
 
+def _invoke_worker(
+    op: str,
+    prefix: str,
+    params,
+    launch_fn,
+    *,
+    expect_result: bool = False,
+) -> dict | None:
+    with tempfile.TemporaryDirectory(prefix="ssb-pl-") as tmp_dir:
+        spec_file = os.path.join(tmp_dir, "spec.json")
+        result_file = os.path.join(tmp_dir, "result.json")
+        with open(spec_file, "w", encoding="utf-8") as f:
+            json.dump({"prefix": prefix, "params": dataclasses.asdict(params)}, f)
+        args = ["--op", op, "--spec-file", spec_file]
+        if expect_result:
+            args.extend(["--result-file", result_file])
+        launch_fn(_WORKER_MODULE, args)
+        if not expect_result:
+            return None
+        with open(result_file, encoding="utf-8") as f:
+            return json.load(f)
+
+
 def run_worker(
     op: str,
     prefix: str,
@@ -218,21 +241,32 @@ def run_worker(
     expect_result: bool = False,
 ) -> dict | None:
     """Launch ``pytorch_lightning._worker`` via single-node ``torchrun``."""
-    with tempfile.TemporaryDirectory(prefix="ssb-pl-") as tmp_dir:
-        spec_file = os.path.join(tmp_dir, "spec.json")
-        result_file = os.path.join(tmp_dir, "result.json")
-        with open(spec_file, "w", encoding="utf-8") as f:
-            json.dump({"prefix": prefix, "params": dataclasses.asdict(params)}, f)
-        args = ["--op", op, "--spec-file", spec_file]
-        if expect_result:
-            args.extend(["--result-file", result_file])
-        launcher.run_torchrun(
-            _WORKER_MODULE,
+    return _invoke_worker(
+        op,
+        prefix,
+        params,
+        lambda module, args: launcher.run_torchrun(
+            module,
             args,
             world_size=world_size,
             rdzv_id=rdzv_id,
-        )
-        if not expect_result:
-            return None
-        with open(result_file, encoding="utf-8") as f:
-            return json.load(f)
+        ),
+        expect_result=expect_result,
+    )
+
+
+def run_single_worker(
+    op: str,
+    prefix: str,
+    params,
+    *,
+    expect_result: bool = False,
+) -> dict | None:
+    """Launch ``pytorch_lightning._worker`` in an isolated single-device subprocess."""
+    return _invoke_worker(
+        op,
+        prefix,
+        params,
+        lambda module, args: launcher.run_subprocess(module, args),
+        expect_result=expect_result,
+    )

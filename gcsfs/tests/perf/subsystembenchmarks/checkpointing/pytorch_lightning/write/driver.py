@@ -19,6 +19,7 @@ from gcsfs.tests.perf.subsystembenchmarks.checkpointing.pytorch_lightning.common
     DummyModel,
     get_strategy,
     is_distributed_strategy,
+    run_single_worker,
     run_worker,
     trainer_device_args,
 )
@@ -78,6 +79,11 @@ def _fit_and_time_saves(prefix, params, world_size, device, distributed):
     return timed_saves.durations
 
 
+def run_single_save(prefix, params) -> list[float]:
+    device = accelerator.bind_rank(0)
+    return _fit_and_time_saves(prefix, params, 1, device, distributed=False)
+
+
 class PLCheckpointWriteDriver(CheckpointDriver):
     """Driver for PyTorch Lightning checkpoint save benchmarks."""
 
@@ -96,6 +102,14 @@ class PLCheckpointWriteDriver(CheckpointDriver):
             )
             return CheckpointResult(durations=data["durations"])
 
-        device = accelerator.bind_rank(0)
-        durations = _fit_and_time_saves(prefix, params, 1, device, distributed=False)
+        if accelerator.device_kind() != "cpu":
+            data = run_single_worker(
+                "single_save",
+                prefix,
+                params,
+                expect_result=True,
+            )
+            return CheckpointResult(durations=data["durations"])
+
+        durations = run_single_save(prefix, params)
         return CheckpointResult(durations=durations)

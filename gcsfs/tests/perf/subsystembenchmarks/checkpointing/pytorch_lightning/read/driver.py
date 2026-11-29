@@ -21,6 +21,7 @@ from gcsfs.tests.perf.subsystembenchmarks.checkpointing.pytorch_lightning.common
     DummyModel,
     get_strategy,
     is_distributed_strategy,
+    run_single_worker,
     run_worker,
     trainer_device_args,
 )
@@ -72,14 +73,44 @@ def _setup_read_trainer(prefix, params, world_size=1, strategy=None):
     trainer.state.fn = TrainerFn.FITTING
     trainer.strategy.setup_environment()
     _call_configure_model(trainer)
-    if trainer.strategy.restore_checkpoint_after_setup:
-        trainer.strategy.setup(trainer)
+    trainer.strategy.setup(trainer)
 
     return trainer
 
 
-def _load_step(trainer, ckpt_path):
-    trainer.strategy.load_checkpoint(ckpt_path)
+def _load_step(trainer, ckpt_path) -> None:
+    ck = trainer.strategy.load_checkpoint(ckpt_path)
+    trainer.strategy.load_model_state_dict(ck)
+    trainer.strategy.load_optimizer_state_dict(ck)
+
+
+def run_single_setup_load(prefix, params):
+    accelerator.bind_rank(0)
+    trainer_args = {
+        "default_root_dir": prefix,
+        **trainer_device_args(1),
+        "max_steps": 1,
+        "precision": "bf16-mixed",
+        "enable_checkpointing": False,
+        "logger": False,
+    }
+    return setup_checkpoint_for_load(prefix, params, trainer_args, is_distributed=False)
+
+
+def run_single_load(prefix, params) -> list[float]:
+    device = accelerator.bind_rank(0)
+    ckpt_path = os.path.join(prefix, "model.ckpt")
+    trainer = _setup_read_trainer(prefix, params, world_size=1)
+
+    durations = []
+    for _ in range(params.rounds):
+        begin = time.perf_counter()
+        _load_step(trainer, ckpt_path)
+        accelerator.synchronize(device)
+        end = time.perf_counter()
+        durations.append(end - begin)
+
+    return durations
 
 
 class PLCheckpointReadDriver(CheckpointDriver):
@@ -96,18 +127,10 @@ class PLCheckpointReadDriver(CheckpointDriver):
                 world_size=setup_world_size,
                 rdzv_id=f"{params.name}-setup",
             )
+        elif accelerator.device_kind() != "cpu":
+            run_single_worker("single_setup_load", prefix, params)
         else:
-            trainer_args = {
-                "default_root_dir": prefix,
-                **trainer_device_args(1),
-                "max_steps": 1,
-                "precision": "bf16-mixed",
-                "enable_checkpointing": False,
-                "logger": False,
-            }
-            setup_checkpoint_for_load(
-                prefix, params, trainer_args, is_distributed=False
-            )
+            run_single_setup_load(prefix, params)
 
     def run(self, prefix, params):
         if is_distributed_strategy(params.strategy):
@@ -121,18 +144,16 @@ class PLCheckpointReadDriver(CheckpointDriver):
             )
             return CheckpointResult(durations=data["durations"])
 
-        device = accelerator.bind_rank(0)
-        ckpt_path = os.path.join(prefix, "model.ckpt")
-        trainer = _setup_read_trainer(prefix, params, world_size=1)
+        if accelerator.device_kind() != "cpu":
+            data = run_single_worker(
+                "single_load",
+                prefix,
+                params,
+                expect_result=True,
+            )
+            return CheckpointResult(durations=data["durations"])
 
-        durations = []
-        for _ in range(params.rounds):
-            begin = time.perf_counter()
-            _load_step(trainer, ckpt_path)
-            accelerator.synchronize(device)
-            end = time.perf_counter()
-            durations.append(end - begin)
-
+        durations = run_single_load(prefix, params)
         return CheckpointResult(durations=durations)
 
     def read_count(self, params) -> int:

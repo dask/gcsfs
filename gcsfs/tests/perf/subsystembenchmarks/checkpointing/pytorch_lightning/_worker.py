@@ -1,4 +1,4 @@
-"""torchrun worker entrypoint for PyTorch Lightning checkpoint benchmarks."""
+"""Subprocess and torchrun worker entrypoint for PyTorch Lightning checkpoint benchmarks."""
 
 from __future__ import annotations
 
@@ -25,11 +25,21 @@ from gcsfs.tests.perf.subsystembenchmarks.checkpointing.pytorch_lightning.parame
 from gcsfs.tests.perf.subsystembenchmarks.checkpointing.pytorch_lightning.read.driver import (
     _load_step,
     _setup_read_trainer,
+    run_single_load,
+    run_single_setup_load,
     setup_checkpoint_for_load,
 )
 from gcsfs.tests.perf.subsystembenchmarks.checkpointing.pytorch_lightning.write.driver import (
     _fit_and_time_saves,
+    run_single_save,
 )
+
+
+def _write_result(result_file: str | None, durations: list[float]) -> None:
+    if result_file is None:
+        raise ValueError("--result-file is required for timed worker ops")
+    with open(result_file, "w", encoding="utf-8") as f:
+        json.dump({"durations": durations}, f)
 
 
 def _gather_and_write(
@@ -42,10 +52,8 @@ def _gather_and_write(
     gathered = [None] * world_size if rank == 0 else None
     dist.gather_object(durations, gathered, dst=0)
     if rank == 0:
-        assert result_file is not None
         reduced = reduce_durations(gathered, world_size, rounds)
-        with open(result_file, "w", encoding="utf-8") as f:
-            json.dump({"durations": reduced}, f)
+        _write_result(result_file, reduced)
     dist.barrier()
 
 
@@ -103,12 +111,19 @@ def _run_save(
 
 def main(argv: Sequence[str] | None = None) -> None:
     parser = argparse.ArgumentParser(
-        description="torchrun worker for PyTorch Lightning checkpoint benchmarks."
+        description="Subprocess/torchrun worker for PyTorch Lightning checkpoint benchmarks."
     )
     parser.add_argument(
         "--op",
         required=True,
-        choices=("setup_load", "load", "save"),
+        choices=(
+            "setup_load",
+            "load",
+            "save",
+            "single_setup_load",
+            "single_load",
+            "single_save",
+        ),
     )
     parser.add_argument("--spec-file", required=True)
     parser.add_argument("--result-file", default=None)
@@ -118,6 +133,15 @@ def main(argv: Sequence[str] | None = None) -> None:
         spec = json.load(f)
     prefix = spec["prefix"]
     params = PLCheckpointParameters(**spec["params"])
+
+    if args.op.startswith("single_"):
+        if args.op == "single_setup_load":
+            run_single_setup_load(prefix, params)
+        elif args.op == "single_load":
+            _write_result(args.result_file, run_single_load(prefix, params))
+        elif args.op == "single_save":
+            _write_result(args.result_file, run_single_save(prefix, params))
+        return
 
     device = setup_distributed_env()
     try:
