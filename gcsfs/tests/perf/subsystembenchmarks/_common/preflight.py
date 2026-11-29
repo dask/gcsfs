@@ -9,8 +9,8 @@ import logging
 import os
 
 from gcsfs.tests.perf.subsystembenchmarks._common import (
-    accelerator,
     config_loader,
+    limitations,
     placement,
 )
 from gcsfs.tests.perf.subsystembenchmarks.dataloading import bucket
@@ -157,8 +157,8 @@ def config_model_ids(
     """Return ``gs://`` model IDs referenced by the selected cases in ``group_dir``.
 
     Reuses the group's configurator with the current sweep axes, ``--model-id``
-    override, ``--cases``/``--filter`` selections, and multi-node placement so
-    preflight only checks models that the run will actually use.
+    override, ``--cases``/``--filter`` selections, and placement/limitation
+    filtering so preflight only checks models that the run will actually use.
     """
     configurator = _group_configurator(group_dir)
     if configurator is None:
@@ -184,35 +184,44 @@ def config_model_ids(
         wanted = set(raw_cases.split())
         cases = [c for c in cases if c.name in wanted]
 
+    parts = _group_parts(group_dir)
     if filter_expr:
         compiled = _compile_filter(filter_expr)
         if compiled is not None:
-            parts = _group_parts(group_dir) or ()
-            cases = [c for c in cases if _matches_filter(c, compiled, parts)]
+            cases = [c for c in cases if _matches_filter(c, compiled, parts or ())]
 
-    job_n = placement.job_nodes()
-    if job_n is not None and cases:
-        requested = os.environ.get(accelerator.DEVICE_ENV, "auto").strip() or "auto"
-        accel = (
-            placement._normalize_accel(requested)
-            if requested in ("cpu", "cuda", "gpu", "tpu")
-            else accelerator.accelerator_type()
-        )
-        dpn = placement.devices_per_node()
-        cases = [
-            c
-            for c in cases
-            if not isinstance(
-                placement.plan(
-                    c,
-                    accel,
-                    1 if placement._is_host_only(c) else dpn,
-                    job_n,
-                    probe_devices=False,
-                ),
-                placement.Skip,
+    if cases:
+        group_name = f"{parts[0]}/{parts[1]}" if parts else None
+        job_n = placement.job_nodes()
+        accel = placement.target_accelerator(probe_devices=False)
+        dpn: int | None = None
+
+        kept = []
+        for case in cases:
+            if (
+                group_name is not None
+                and limitations.limitation_reason(group_name, case, accel) is not None
+            ):
+                continue
+            if placement.is_host_only(case):
+                case_dpn = 1
+            else:
+                if dpn is None:
+                    dpn = placement.devices_per_node()
+                case_dpn = dpn
+            result = placement.plan(
+                case,
+                accel,
+                case_dpn,
+                job_n,
+                group=group_name,
+                probe_devices=False,
             )
-        ]
+            if isinstance(result, placement.Placement) and (
+                job_n is not None or result.active_nodes == 1
+            ):
+                kept.append(case)
+        cases = kept
 
     ids: set[str] = set()
     for case in cases:

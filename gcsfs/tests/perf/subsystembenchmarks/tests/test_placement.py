@@ -525,3 +525,20 @@ def test_list_cases_off_cluster_tpu_never_probes_and_drops_indivisible(monkeypat
     # All pytorch_save cases are ws=8 or ws=16, neither evenly divisible by 3.
     monkeypatch.setenv(placement.DEVICES_PER_NODE_ENV, "3")
     assert cli.collect_cases(save_dir) == []
+
+
+def test_is_host_only_and_target_accelerator_no_probe(monkeypatch):
+    assert placement.is_host_only(_case(host_only=True)) is True
+    assert placement.is_host_only(_case(host_only=False)) is False
+    assert placement.is_host_only(types.SimpleNamespace(host_only=True)) is True
+    assert placement.is_host_only(types.SimpleNamespace()) is False
+
+    monkeypatch.setenv(accelerator.DEVICE_ENV, "cuda")
+    monkeypatch.setattr(
+        accelerator,
+        "_probe_accelerator",
+        lambda: pytest.fail("must not probe when probe_devices=False"),
+    )
+    assert placement.target_accelerator(probe_devices=False) == "gpu"
+    monkeypatch.setenv(accelerator.DEVICE_ENV, "tpu")
+    assert placement.target_accelerator(probe_devices=False) == "tpu"

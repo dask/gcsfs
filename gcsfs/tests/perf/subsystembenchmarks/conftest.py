@@ -107,8 +107,7 @@ def pytest_collection_finish(session):
         if hasattr(params, "max_world_size") and hasattr(params, "name"):
             if accel is None:
                 accel = placement.target_accelerator()
-            host_only = getattr(params, "host_only", None)
-            if bool(host_only()) if callable(host_only) else bool(host_only):
+            if placement.is_host_only(params):
                 dpn = 1
             else:
                 if per_node is None:

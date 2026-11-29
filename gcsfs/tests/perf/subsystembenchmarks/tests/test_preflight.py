@@ -131,7 +131,14 @@ def test_preflight_uses_gcsfs_even_when_storage_emulator_host_set(monkeypatch):
     fake_fs.rmdir.assert_called_once()
 
 
-def test_config_model_ids_includes_pinned_variants():
+def test_config_model_ids_includes_pinned_variants(monkeypatch):
+    from gcsfs.tests.perf.subsystembenchmarks._common import accelerator, placement
+
+    accelerator.reset_cache()
+    monkeypatch.setenv(accelerator.DEVICE_ENV, "cpu")
+    monkeypatch.delenv(placement.NODES_ENV, raising=False)
+    monkeypatch.delenv(placement.DEVICES_PER_NODE_ENV, raising=False)
+
     ssb_root = os.path.dirname(os.path.dirname(__file__))
     save_dir = os.path.join(ssb_root, "checkpointing", "pytorch_save")
     ids = preflight.config_model_ids(save_dir)
@@ -152,6 +159,97 @@ def test_config_model_ids_includes_pinned_variants():
     assert preflight.config_model_ids(hf_dir) == set()
 
 
+def test_config_model_ids_skips_limited_group_without_probing(monkeypatch):
+    from gcsfs.tests.perf.subsystembenchmarks._common import accelerator, placement
+
+    accelerator.reset_cache()
+    monkeypatch.setenv(accelerator.DEVICE_ENV, "tpu")
+    monkeypatch.delenv(placement.NODES_ENV, raising=False)
+    monkeypatch.delenv(placement.DEVICES_PER_NODE_ENV, raising=False)
+    monkeypatch.delenv(placement.COLLECTED_CASES_FILE_ENV, raising=False)
+    monkeypatch.setattr(
+        accelerator,
+        "local_device_count",
+        lambda: pytest.fail("must not probe local_device_count for limited group"),
+    )
+    monkeypatch.setattr(
+        accelerator,
+        "_probe_accelerator",
+        lambda: pytest.fail("must not probe accelerator when DEVICE_ENV is explicit"),
+    )
+
+    ssb_root = os.path.dirname(os.path.dirname(__file__))
+    pl_dir = os.path.join(ssb_root, "checkpointing", "pytorch_lightning")
+
+    # Without NODES_ENV, limitation filtering drops all cases without probing devices.
+    assert preflight.config_model_ids(pl_dir) == set()
+
+    # With NODES_ENV=1, limitation filtering also drops all cases.
+    monkeypatch.setenv(placement.NODES_ENV, "1")
+    monkeypatch.setenv(placement.DEVICES_PER_NODE_ENV, "4")
+    assert preflight.config_model_ids(pl_dir) == set()
+
+
+def test_config_model_ids_filters_capacity_without_nodes_env(monkeypatch):
+    import types
+
+    from gcsfs.tests.perf.subsystembenchmarks._common import accelerator, placement
+
+    accelerator.reset_cache()
+    monkeypatch.delenv(placement.NODES_ENV, raising=False)
+    monkeypatch.setenv(placement.DEVICES_PER_NODE_ENV, "4")
+    monkeypatch.setenv(accelerator.DEVICE_ENV, "cuda")
+
+    ssb_root = os.path.dirname(os.path.dirname(__file__))
+    save_dir = os.path.join(ssb_root, "checkpointing", "pytorch_save")
+
+    # On a 4-device single node, no ws=8 or ws=16 case fits on 1 node.
+    assert preflight.config_model_ids(save_dir) == set()
+
+    # A model used only by ws=16 cases is excluded on a 4-device host without NODES_ENV,
+    # while a ws=4 case and a host-only case are retained.
+    cases = [
+        types.SimpleNamespace(
+            name="small-ws4",
+            model_id="gs://bkt/small",
+            max_world_size=lambda: 4,
+            host_only=lambda: False,
+            MULTI_NODE=True,
+        ),
+        types.SimpleNamespace(
+            name="large-ws16",
+            model_id="gs://bkt/large",
+            max_world_size=lambda: 16,
+            host_only=lambda: False,
+            MULTI_NODE=True,
+        ),
+        types.SimpleNamespace(
+            name="host-only-ws8",
+            model_id="gs://bkt/host-only",
+            max_world_size=lambda: 8,
+            host_only=lambda: True,
+            MULTI_NODE=False,
+        ),
+    ]
+    fake_cfg = types.SimpleNamespace(generate_cases=lambda: list(cases))
+    monkeypatch.setattr(preflight, "_group_configurator", lambda _dir: fake_cfg)
+    assert preflight.config_model_ids(save_dir) == {
+        "gs://bkt/small",
+        "gs://bkt/host-only",
+    }
+
+    # Host-only cases alone must not lazily probe devices_per_node().
+    monkeypatch.delenv(placement.DEVICES_PER_NODE_ENV, raising=False)
+    monkeypatch.setattr(
+        placement,
+        "devices_per_node",
+        lambda: pytest.fail("must not call devices_per_node for host-only cases"),
+    )
+    host_only_cfg = types.SimpleNamespace(generate_cases=lambda: [cases[2]])
+    monkeypatch.setattr(preflight, "_group_configurator", lambda _dir: host_only_cfg)
+    assert preflight.config_model_ids(save_dir) == {"gs://bkt/host-only"}
+
+
 def test_run_py_preflight_flag(monkeypatch, tmp_path):
     from unittest import mock
 
@@ -170,10 +268,12 @@ def test_run_py_preflight_flag(monkeypatch, tmp_path):
     )
     with mock.patch.dict(os.environ, {}, clear=False):
         os.environ.pop("GCSFS_SUBSYSTEM_NODES", None)
+        os.environ.pop("GCSFS_SUBSYSTEM_DEVICES_PER_NODE", None)
         with pytest.raises(SystemExit) as exc:
             run.main(
                 [
                     "--group=checkpointing/pytorch_save",
+                    "--device=cpu",
                     "--bucket-prefix=ssb-pf",
                     "--project=proj",
                     "--location=us-central1",
@@ -421,6 +521,15 @@ def test_close_fs_actually_closes_real_gcsfs_session():
 
 
 def test_config_model_ids_respects_sweep_axes_and_filters(monkeypatch, tmp_path):
+    from unittest import mock
+
+    from gcsfs.tests.perf.subsystembenchmarks._common import accelerator, placement
+
+    accelerator.reset_cache()
+    monkeypatch.setenv(accelerator.DEVICE_ENV, "cpu")
+    monkeypatch.delenv(placement.NODES_ENV, raising=False)
+    monkeypatch.delenv(placement.DEVICES_PER_NODE_ENV, raising=False)
+
     ssb_root = os.path.dirname(os.path.dirname(__file__))
     save_dir = os.path.join(ssb_root, "checkpointing", "pytorch_save")
     llama = "gs://gcs-aiml-huggingface-model-weights/Llama-3.1-8B"
@@ -463,7 +572,7 @@ def test_config_model_ids_respects_sweep_axes_and_filters(monkeypatch, tmp_path)
     assert preflight.config_model_ids(save_dir) == {llama}
     monkeypatch.delenv("GCSFS_SUBSYSTEM_NODES")
     monkeypatch.delenv("GCSFS_SUBSYSTEM_DEVICES_PER_NODE")
-    monkeypatch.delenv("GCSFS_SUBSYSTEM_DEVICE")
+    monkeypatch.setenv("GCSFS_SUBSYSTEM_DEVICE", "cpu")
 
     # run.py forwards sweep axes and filters to preflight.config_model_ids.
     seen_models = []
@@ -475,17 +584,19 @@ def test_config_model_ids_respects_sweep_axes_and_filters(monkeypatch, tmp_path)
         ),
     )
     monkeypatch.setattr(run.cli, "run_suite", lambda *a, **kw: (0, None))
-    with pytest.raises(SystemExit) as exc:
-        run.main(
-            [
-                "--group=checkpointing/pytorch_save",
-                "--sweep-axes=baseline",
-                "--bucket-prefix=ssb-pf",
-                "--project=proj",
-                "--location=us-central1",
-                "--preflight",
-                f"--results-dir={tmp_path}",
-            ]
-        )
+    with mock.patch.dict(os.environ, {}, clear=False):
+        with pytest.raises(SystemExit) as exc:
+            run.main(
+                [
+                    "--group=checkpointing/pytorch_save",
+                    "--device=cpu",
+                    "--sweep-axes=baseline",
+                    "--bucket-prefix=ssb-pf",
+                    "--project=proj",
+                    "--location=us-central1",
+                    "--preflight",
+                    f"--results-dir={tmp_path}",
+                ]
+            )
     assert exc.value.code == 0
     assert seen_models == [{llama}]

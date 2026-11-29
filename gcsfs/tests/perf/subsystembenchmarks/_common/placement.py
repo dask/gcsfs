@@ -45,7 +45,8 @@ def _normalize_accel(accel: str) -> str:
     return normalized
 
 
-def _is_host_only(params) -> bool:
+def is_host_only(params) -> bool:
+    """Return True when ``params`` runs strictly on host CPU and needs 0 accelerators."""
     fn = getattr(params, "host_only", None)
     return bool(fn()) if callable(fn) else bool(fn)
 
@@ -72,9 +73,16 @@ def nodes_needed(world_size: int, per_node: int) -> int:
     return math.ceil(world_size / per_node)
 
 
-def target_accelerator() -> str:
-    """Return accelerator type for placement/limitation lookup, avoiding probes when listing."""
-    if os.environ.get(COLLECTED_CASES_FILE_ENV):
+def target_accelerator(*, probe_devices: bool | None = None) -> str:
+    """Return accelerator type for placement/limitation lookup.
+
+    When ``probe_devices`` is ``False`` (or when listing collected cases and
+    ``probe_devices`` is ``None``), an explicit ``GCSFS_SUBSYSTEM_DEVICE``
+    value is normalized without probing local hardware.
+    """
+    if probe_devices is None:
+        probe_devices = not bool(os.environ.get(COLLECTED_CASES_FILE_ENV))
+    if not probe_devices:
         requested = os.environ.get(accelerator.DEVICE_ENV, "auto").strip() or "auto"
         if requested in ("cpu", "cuda", "gpu", "tpu"):
             return _normalize_accel(requested)
@@ -181,7 +189,7 @@ def plan(
     """Plan node and rank placement for ``params``, or return a ``Skip`` decision."""
     norm_accel = _normalize_accel(accel)
     max_ws = params.max_world_size()
-    host_only = _is_host_only(params)
+    host_only = is_host_only(params)
     need = 0 if host_only else devices_needed(params, norm_accel)
 
     result = _size_placement(
@@ -303,7 +311,7 @@ def select(cases, group: str) -> list:
                 selected.append(pytest.param(case, id=case.name, marks=marks))
                 continue
 
-        dpn = 1 if _is_host_only(case) else per_node()
+        dpn = 1 if is_host_only(case) else per_node()
         result = plan(
             case,
             accel,
