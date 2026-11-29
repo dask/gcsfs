@@ -294,6 +294,7 @@ def fake_tpu_actors(monkeypatch):
         "consume": [],
         "killed": [],
         "fail_consume": False,
+        "get_timeouts": [],
     }
 
     class _ConsumerCls:
@@ -316,9 +317,12 @@ def fake_tpu_actors(monkeypatch):
     monkeypatch.setattr(accelerator, "local_device_count", lambda: 8)
     monkeypatch.setattr(driver, "_ShardConsumer", _ConsumerCls())
     monkeypatch.setattr(driver, "timestamp", itertools.count(0.0).__next__)
-    monkeypatch.setattr(
-        driver.ray, "get", lambda refs: list(refs) if isinstance(refs, list) else refs
-    )
+
+    def fake_get(refs, *, timeout):
+        log["get_timeouts"].append(timeout)
+        return list(refs) if isinstance(refs, list) else refs
+
+    monkeypatch.setattr(driver.ray, "get", fake_get)
     monkeypatch.setattr(
         driver.ray,
         "kill",
@@ -374,6 +378,70 @@ def test_tpu_multi_rank_gives_each_actor_its_split_once(fake_tpu_actors, monkeyp
     assert rows == [20, 20]
     assert len(durations) == 2 and all(d > 0 for d in durations)
     assert fake_tpu_actors["killed"] == [(r, True) for r in range(4)]
+    # One bounded get for actor readiness, then one per round.
+    assert fake_tpu_actors["get_timeouts"] == [driver.RAY_GET_TIMEOUT_SECONDS] * 3
+
+
+def _raise_get_timeout(refs, *, timeout):
+    raise driver.ray.exceptions.GetTimeoutError(f"timed out after {timeout}s")
+
+
+@pytest.mark.parametrize("multi", [True, False], ids=["multi", "single"])
+def test_tpu_actor_get_timeout_fails_fast_and_kills_actors(
+    fake_tpu_actors, monkeypatch, multi
+):
+    monkeypatch.setattr(driver.ray, "get", _raise_get_timeout)
+    cancelled = []
+    monkeypatch.setattr(
+        driver.ray, "cancel", lambda ref, force: cancelled.append((ref, force))
+    )
+    params = _params(split_by_node=multi, world_size=2 if multi else 1)
+    run = driver.run_multi_rank if multi else driver.run_single_rank
+    source = _CountingDataset() if multi else "fake-ds"
+
+    with pytest.raises(TimeoutError, match="did not finish within"):
+        run(source, params)
+
+    assert fake_tpu_actors["consume"] == []
+    killed = [(0, True), (1, True)] if multi else [(0, True)]
+    assert fake_tpu_actors["killed"] == killed
+    # Actor tasks cannot be force-cancelled; killing the actors stops them.
+    assert cancelled == []
+
+
+def test_cpu_task_get_timeout_cancels_tasks_and_fails_fast(monkeypatch):
+    monkeypatch.setattr(accelerator, "device_kind", lambda: "cpu")
+    refs = []
+
+    class _Task:
+        def options(self, **options):
+            assert options == {}
+            return self
+
+        def remote(self, split, params, shuffle_seed, collate_fn):
+            refs.append(f"ref-{split}")
+            return refs[-1]
+
+    monkeypatch.setattr(driver, "_consume_shard", _Task())
+    monkeypatch.setattr(driver.ray, "get", _raise_get_timeout)
+    cancelled = []
+    monkeypatch.setattr(
+        driver.ray, "cancel", lambda ref, force: cancelled.append((ref, force))
+    )
+    params = _params(split_by_node=True, world_size=2)
+
+    with pytest.raises(TimeoutError, match="did not finish within"):
+        driver.run_multi_rank(_CountingDataset(), params)
+
+    assert refs == ["ref-split-0", "ref-split-1"]
+    assert cancelled == [("ref-split-0", True), ("ref-split-1", True)]
+
+
+def test_ray_get_timeout_is_bounded_by_the_round_barrier_timeout():
+    assert (
+        driver.RAY_GET_TIMEOUT_SECONDS == driver.dl_driver.ROUND_BARRIER_TIMEOUT_SECONDS
+    )
+    assert 0 < driver.RAY_GET_TIMEOUT_SECONDS < float("inf")
 
 
 def test_tpu_multi_rank_kills_actors_on_consume_failure(fake_tpu_actors):

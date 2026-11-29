@@ -67,6 +67,31 @@ def _kill_actors(actors) -> None:
             logger.debug("ray.kill(%r) failed: %s", actor, exc)
 
 
+# Bounds each blocking ray.get on consumer work (one round, or an actor's device
+# init), so a wedged consumer fails the case instead of hanging it.
+RAY_GET_TIMEOUT_SECONDS = dl_driver.ROUND_BARRIER_TIMEOUT_SECONDS
+
+
+def _ray_get(refs, *, cancel_tasks=False):
+    """``ray.get`` with ``RAY_GET_TIMEOUT_SECONDS``; fails fast on timeout.
+
+    ``cancel_tasks`` force-cancels task refs on timeout so their workers stop;
+    callers holding actors kill them in ``finally`` instead.
+    """
+    try:
+        return ray.get(refs, timeout=RAY_GET_TIMEOUT_SECONDS)
+    except ray.exceptions.GetTimeoutError as exc:
+        if cancel_tasks:
+            for ref in refs if isinstance(refs, list) else [refs]:
+                try:
+                    ray.cancel(ref, force=True)
+                except Exception as cancel_exc:
+                    logger.debug("ray.cancel(%r) failed: %s", ref, cancel_exc)
+        raise TimeoutError(
+            f"Ray consumers did not finish within {RAY_GET_TIMEOUT_SECONDS}s"
+        ) from exc
+
+
 def _actor_rank_env(kind: str, world_size: int, rank: int) -> dict[str, str]:
     """Build the explicit environment dict applied inside a Ray consumer actor.
 
@@ -290,11 +315,11 @@ def run_single_rank(dataset, params):
             actor = _ShardConsumer.options(**resources).remote(
                 0, 1, params, dataset, actor_env
             )
-            ray.get(actor.ready.remote())
+            _ray_get(actor.ready.remote())
             for epoch in range(params.rounds):
                 shuffle_seed = _epoch_shuffle_seed(params, epoch)
                 begin = timestamp()
-                first_batch, end, rows = ray.get(
+                first_batch, end, rows = _ray_get(
                     actor.consume.remote(shuffle_seed, collate_fn)
                 )
                 if epoch == 0 and first_batch is not None:
@@ -338,8 +363,11 @@ def run_multi_rank(dataset, params):
     resources = {} if params.has_features else accelerator.ray_resources(world_size)
     actors = []
     try:
-        # Split once per case: Ray reshuffles files from the split coordinator's
-        # execution count, which a fresh split every round would reset to zero.
+        # Split once per case, on every device, including CPU. This is a disclosed
+        # fix of main, which split every round: FileShuffleConfig(
+        # reseed_after_execution=True) reseeds the file order from the split
+        # coordinator's execution count, and a fresh split resets that count, so
+        # main read every round's files in round 1's order.
         splits = dataset.streaming_split(n=world_size, equal=False)
         if _uses_tpu_actors(params):
             kind = accelerator.device_kind()
@@ -350,7 +378,7 @@ def run_multi_rank(dataset, params):
                         rank, world_size, params, splits[rank], actor_env
                     )
                 )
-            ray.get([actor.ready.remote() for actor in actors])
+            _ray_get([actor.ready.remote() for actor in actors])
         for epoch in range(params.rounds):
             shuffle_seed = _epoch_shuffle_seed(params, epoch)
             # Start the clock before dispatch so the time Ray spends scheduling the
@@ -379,7 +407,9 @@ def run_multi_rank(dataset, params):
                             else float("inf")
                         ),
                     )
-                    for first_batch, end, rows in ray.get(futures)
+                    for first_batch, end, rows in _ray_get(
+                        futures, cancel_tasks=not actors
+                    )
                 ]
             )
     finally:
@@ -435,5 +465,6 @@ class RayDataReadDriver:
         del manifest
         if accelerator.device_kind() != "cpu":
             return _run_read_isolated(prefix, params)
+        # CPU keeps main's process model: Ray runs in this process.
         ensure_ray_initialized()
         return _run_read_in_process(prefix, params)
