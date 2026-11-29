@@ -30,6 +30,9 @@ from gcsfs.tests.perf.subsystembenchmarks.dataloading.ray_data.parameters import
 from gcsfs.tests.perf.subsystembenchmarks.dataloading.ray_data.read import (  # noqa: E402
     driver,
 )
+from gcsfs.tests.perf.subsystembenchmarks.tests._device import (  # noqa: E402
+    fake_device,
+)
 
 FAKE_GPU = torch.device("meta")
 _FEATURES = dict(seq_len=2, feature_column_count=6, projected_feature_count=3)
@@ -205,7 +208,7 @@ def test_multi_rank_tasks_request_their_accelerator_resources(
             return real_consume.options(num_gpus=0, resources={})
 
     monkeypatch.setattr(driver, "_consume_shard", _RecordingRemote())
-    monkeypatch.setattr(accelerator, "ray_resources", lambda ws: {"num_gpus": 0.375})
+    fake_device(monkeypatch, "cuda", 2)
     params = _params(split_by_node=True, world_size=2)
     arrow_fs, paths = driver.resolve_parquet_source(
         _write_shards(tmp_path, "pretok_parquet")
@@ -217,7 +220,7 @@ def test_multi_rank_tasks_request_their_accelerator_resources(
 
     assert rows == [20, 20]
     # One task per rank per round.
-    assert requested == [{"num_gpus": 0.375}] * (params.world_size * params.rounds)
+    assert requested == [{"num_gpus": 1}] * (params.world_size * params.rounds)
 
 
 def test_feature_columns_skip_the_accelerator(
@@ -684,10 +687,6 @@ def test_worker_multi_rank_tpu_sets_launch_env_after_ray_init_and_shuts_down(
 
     monkeypatch.setattr(accelerator, "device_kind", lambda: "tpu")
     monkeypatch.setattr(accelerator, "local_device_count", lambda: 8)
-    monkeypatch.setenv(
-        accelerator._PROBED_ACCELERATOR_ENV,
-        json.dumps({"kind": "tpu", "count": 8, "name": ""}),
-    )
     monkeypatch.delenv("RAY_EXPERIMENTAL_NOSET_TPU_VISIBLE_CHIPS", raising=False)
 
     events = []
@@ -796,10 +795,6 @@ def test_isolated_worker_sets_master_for_multi_rank_tpu(
 
     monkeypatch.setattr(accelerator, "device_kind", lambda: "tpu")
     monkeypatch.setattr(accelerator, "local_device_count", lambda: 8)
-    monkeypatch.setenv(
-        accelerator._PROBED_ACCELERATOR_ENV,
-        json.dumps({"kind": "tpu", "count": 8, "name": ""}),
-    )
     # Seed dirty inherited rank/TPU vars to prove child_env scrubs them.
     monkeypatch.setenv("RANK", "0")
     monkeypatch.setenv("LOCAL_RANK", "0")
@@ -862,10 +857,6 @@ def test_ray_tpu_master_port_comes_from_port_block(tmp_path, monkeypatch):
 
     monkeypatch.setattr(accelerator, "device_kind", lambda: "tpu")
     monkeypatch.setattr(accelerator, "local_device_count", lambda: 8)
-    monkeypatch.setenv(
-        accelerator._PROBED_ACCELERATOR_ENV,
-        json.dumps({"kind": "tpu", "count": 8, "name": ""}),
-    )
     monkeypatch.setenv("GCSFS_SUBSYSTEM_PORT_BASE", "21000")
     monkeypatch.delenv("MASTER_PORT", raising=False)
 

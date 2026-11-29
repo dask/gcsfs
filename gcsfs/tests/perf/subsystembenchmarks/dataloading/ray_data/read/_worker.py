@@ -43,12 +43,8 @@ def _apply_env(target_env: Mapping[str, str]) -> None:
 def _prepare_worker_env(kind: str, world_size: int, *, uses_tpu_actors: bool) -> None:
     """Validate TPU capacity and scrub inherited rank/TPU env before Ray starts."""
     if uses_tpu_actors:
-        count = accelerator.local_device_count()
-        if world_size > count:
-            raise ValueError(
-                f"world_size {world_size} exceeds {count} "
-                f"{accelerator.accelerator_type()} devices"
-            )
+        # Fails fast, before Ray starts, when world_size exceeds the host's TPUs.
+        accelerator.ray_resources(world_size)
     spec = child_env.LaunchSpec(
         kind=kind,
         world_size=world_size,

@@ -21,11 +21,8 @@ FAKE_TPU = torch.device("meta")
 
 @pytest.fixture(autouse=True)
 def _clean_accelerator(monkeypatch):
-    accelerator.reset_cache()
     monkeypatch.delenv(accelerator.DEVICE_ENV, raising=False)
     monkeypatch.delenv("TORCH_DEVICE_BACKEND_AUTOLOAD", raising=False)
-    yield
-    accelerator.reset_cache()
 
 
 @pytest.fixture
