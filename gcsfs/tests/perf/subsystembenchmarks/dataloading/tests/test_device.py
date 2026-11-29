@@ -26,7 +26,7 @@ def sync_calls(monkeypatch):
 @pytest.fixture
 def on_gpu(monkeypatch):
     def configure(device_count):
-        monkeypatch.setattr(device_lib.env, "detect_accelerator", lambda: "gpu")
+        monkeypatch.setattr(device_lib.accelerator, "device_kind", lambda: "cuda")
         monkeypatch.setattr(torch.cuda, "device_count", lambda: device_count)
 
     return configure
@@ -44,8 +44,20 @@ def warmups(monkeypatch):
 
 
 def test_rank_device_is_none_on_cpu(monkeypatch):
-    monkeypatch.setattr(device_lib.env, "detect_accelerator", lambda: "cpu")
+    monkeypatch.setattr(device_lib.accelerator, "device_kind", lambda: "cpu")
     assert device_lib.rank_device(3) is None
+
+
+def test_rank_device_respects_device_cpu_on_cuda_host(warmups, monkeypatch):
+    bound = []
+    monkeypatch.setenv("GCSFS_SUBSYSTEM_DEVICE", "cpu")
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 4)
+    monkeypatch.setattr(torch.cuda, "set_device", bound.append)
+
+    assert device_lib.rank_device(0) is None
+    assert bound == []
+    assert warmups == []
 
 
 def test_rank_device_binds_rank_modulo_device_count(on_gpu, warmups, monkeypatch):
@@ -140,8 +152,16 @@ def test_rounds_stopped_at_a_target_synchronize_before_their_end_timestamp(
 
 
 def test_ray_task_num_gpus_is_zero_on_cpu(monkeypatch):
-    monkeypatch.setattr(device_lib.env, "detect_accelerator", lambda: "cpu")
+    monkeypatch.setattr(device_lib.accelerator, "device_kind", lambda: "cpu")
     assert device_lib.ray_task_num_gpus(8) == 0
+
+
+def test_ray_task_num_gpus_respects_device_cpu_on_cuda_host(monkeypatch):
+    monkeypatch.setenv("GCSFS_SUBSYSTEM_DEVICE", "cpu")
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "device_count", lambda: 4)
+
+    assert device_lib.ray_task_num_gpus(4) == 0
 
 
 @pytest.mark.parametrize(

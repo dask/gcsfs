@@ -2,24 +2,26 @@ import pytest
 import torch
 
 from gcsfs.tests.perf.subsystembenchmarks._common import accelerator
-from gcsfs.tests.perf.subsystembenchmarks.checkpointing._dist import MAX_RANKS
 from gcsfs.tests.perf.subsystembenchmarks.checkpointing.pytorch.device import (
     DEVICE_ENV,
     backend_for,
-    device_capacity,
     rank_device,
     run_device,
 )
 
 
-def test_run_device_default_cpu(monkeypatch):
-    monkeypatch.delenv(DEVICE_ENV, raising=False)
-    assert run_device() == "cpu"
-
-
-@pytest.mark.parametrize("device", ["cpu", "cuda", "tpu"])
-def test_run_device_accepts_known_devices(monkeypatch, device):
+@pytest.mark.parametrize(
+    "device,probe",
+    [
+        ("cpu", ("cpu", 0, "")),
+        ("cuda", ("cuda", 4, "NVIDIA H200")),
+        ("tpu", ("tpu", 4, "")),
+    ],
+)
+def test_run_device_accepts_known_devices(monkeypatch, device, probe):
     monkeypatch.setenv(DEVICE_ENV, device)
+    monkeypatch.setattr(accelerator, "_probe_accelerator", lambda: probe)
+    accelerator.reset_cache()
     assert run_device() == device
 
 
@@ -36,31 +38,41 @@ def test_run_device_rejects_unknown(monkeypatch):
         run_device()
 
 
+@pytest.mark.parametrize("raw_env", [None, "", "   ", "auto"])
+@pytest.mark.parametrize(
+    "probe,expected",
+    [
+        (("cpu", 0, ""), "cpu"),
+        (("cuda", 4, "NVIDIA H200"), "cuda"),
+        (("tpu", 4, ""), "tpu"),
+    ],
+)
+def test_run_device_matches_device_kind(monkeypatch, raw_env, probe, expected):
+    if raw_env is None:
+        monkeypatch.delenv(DEVICE_ENV, raising=False)
+    else:
+        monkeypatch.setenv(DEVICE_ENV, raw_env)
+    monkeypatch.setattr(accelerator, "_probe_accelerator", lambda: probe)
+    accelerator.reset_cache()
+
+    assert run_device() == accelerator.device_kind() == expected
+
+
+def test_run_device_rejects_unavailable_explicit_device(monkeypatch):
+    monkeypatch.setenv(DEVICE_ENV, "cuda")
+    monkeypatch.setattr(accelerator, "_probe_accelerator", lambda: ("cpu", 0, ""))
+    accelerator.reset_cache()
+
+    with pytest.raises(accelerator.AcceleratorSetupError):
+        run_device()
+
+
 def test_backend_for():
     assert backend_for("cpu") == "gloo"
     assert backend_for("cuda") == "cpu:gloo,cuda:nccl"
     assert backend_for("tpu") == "tpu_dist"
     with pytest.raises(ValueError, match="xpu"):
         backend_for("xpu")
-
-
-def test_device_capacity_cpu_is_max_ranks():
-    assert device_capacity("cpu") == MAX_RANKS
-
-
-def test_device_capacity_cuda_uses_device_count(monkeypatch):
-    monkeypatch.setattr(torch.cuda, "device_count", lambda: 8)
-    assert device_capacity("cuda") == 8
-    monkeypatch.setattr(accelerator, "local_device_count", lambda: 4)
-    assert device_capacity("tpu") == 4
-    with pytest.raises(ValueError, match="xpu"):
-        device_capacity("xpu")
-
-
-def test_device_capacity_cuda_requires_a_gpu(monkeypatch):
-    monkeypatch.setattr(torch.cuda, "device_count", lambda: 0)
-    with pytest.raises(RuntimeError, match=DEVICE_ENV):
-        device_capacity("cuda")
 
 
 def test_rank_device(monkeypatch):

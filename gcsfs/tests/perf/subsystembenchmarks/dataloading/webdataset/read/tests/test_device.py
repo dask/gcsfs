@@ -154,7 +154,7 @@ def test_resampled_rounds_still_synchronize_after_stopping_at_target(
 def test_run_rank_epochs_on_cpu_neither_pins_nor_synchronizes(
     prefix, monkeypatch, sync_calls, loader_kwargs
 ):
-    monkeypatch.setattr(driver.device_lib.env, "detect_accelerator", lambda: "cpu")
+    monkeypatch.setattr(driver.device_lib.accelerator, "device_kind", lambda: "cpu")
 
     per_epoch, _, _ = driver.run_rank_epochs(
         0, 1, prefix, _params(rounds=1), sample_count=_FILES * _ROWS
