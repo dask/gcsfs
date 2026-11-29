@@ -7,6 +7,7 @@ pytest registers them.
 
 import os
 import statistics
+import types
 
 from gcsfs.tests.perf.subsystembenchmarks._common import accelerator, env, placement
 
@@ -81,17 +82,45 @@ def publish_environment_metadata(benchmark, *, world_size=None):
     )
 
 
+def _timed_phase_nodes(params) -> int:
+    """Return active nodes used by ``params``'s timed run phase (1 for single-node)."""
+    if not getattr(params, "MULTI_NODE", False):
+        return 1
+    world_size = getattr(params, "world_size", None)
+    if world_size is None:
+        if not hasattr(params, "max_world_size"):
+            return 1
+        world_size = params.max_world_size()
+    accel = accelerator.accelerator_type()
+    dpn = placement.devices_per_node()
+    timed_params = types.SimpleNamespace(
+        MULTI_NODE=True,
+        GPU_RANKS_SHARE_DEVICES=getattr(params, "GPU_RANKS_SHARE_DEVICES", False),
+        host_only=getattr(params, "host_only", False),
+        max_world_size=lambda: world_size,
+    )
+    result = placement.plan(
+        timed_params,
+        accel,
+        dpn,
+        nodes=None,
+        probe_devices=False,
+    )
+    if isinstance(result, placement.Skip):
+        return 1
+    return result.active_nodes
+
+
 def publish_case_metadata(benchmark, params, window_start, window_end):
     """Publish shared environment facts and common benchmark case parameters."""
     world_size = getattr(params, "world_size", None)
-    if world_size is None and hasattr(params, "target_layout"):
-        world_size = params.target_layout().world_size
     publish_environment_metadata(benchmark, world_size=world_size)
 
     benchmark.group = params.scenario
     benchmark.extra_info.update(
         {
             "workload_implementation": params.framework,
+            "nodes": _timed_phase_nodes(params),
             "gcs_bucket_name": params.bucket_name,
             "bucket_type": params.bucket_type,
             "measurement_round_count": params.rounds,

@@ -53,12 +53,8 @@ def _setup_environment(args):
         os.environ.pop("GCSFS_SUBSYSTEM_MODEL_ID", None)
     if args.nodes is not None:
         os.environ[placement.NODES_ENV] = str(args.nodes)
-    else:
-        os.environ.pop(placement.NODES_ENV, None)
     if args.devices_per_node is not None:
         os.environ[placement.DEVICES_PER_NODE_ENV] = str(args.devices_per_node)
-    else:
-        os.environ.pop(placement.DEVICES_PER_NODE_ENV, None)
     if args.cases:
         os.environ[placement.CASES_ENV] = args.cases
     else:
@@ -300,7 +296,11 @@ def main(argv=None):
         node_group = nodes.NodeGroup.from_env()
         if node_group is None or node_group.is_leader:
             model_ids = preflight.config_model_ids(
-                suite_dir, model_id_override=args.model_id
+                suite_dir,
+                model_id_override=args.model_id,
+                sweep_axes=args.sweep_axes,
+                cases_filter=args.cases,
+                filter_expr=args.filter,
             )
             preflight.check(
                 args.project,
@@ -318,8 +318,11 @@ def main(argv=None):
 
     rc, csv_path = cli.run_suite(suite_dir, results_dir, filter_expr=args.filter)
     if rc == pytest.ExitCode.NO_TESTS_COLLECTED:
-        if args.nodes is not None:
-            logging.error("no cases need %s node(s) in %s", args.nodes, args.group)
+        configured_nodes = placement.job_nodes()
+        if configured_nodes is not None:
+            logging.error(
+                "no cases need %s node(s) in %s", configured_nodes, args.group
+            )
         else:
             logging.error("no benchmark cases collected by group %s", args.group)
         raise SystemExit(2)

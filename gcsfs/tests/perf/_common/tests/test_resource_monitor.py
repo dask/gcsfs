@@ -11,6 +11,7 @@ from gcsfs.tests.perf._common.resource_monitor import ResourceMonitor
 
 def test_resource_monitor_tracks_explicit_pid_tree(monkeypatch):
     seen_pids = []
+    sampled = threading.Event()
     real_process = psutil.Process
 
     class _SpyProcess(real_process):
@@ -18,11 +19,19 @@ def test_resource_monitor_tracks_explicit_pid_tree(monkeypatch):
             seen_pids.append(pid)
             super().__init__(pid)
 
+        def memory_info(self):
+            info = super().memory_info()
+            sampled.set()
+            return info
+
     monkeypatch.setattr(psutil, "Process", _SpyProcess)
 
     my_pid = os.getpid()
     with ResourceMonitor(interval=0.02, pid=my_pid) as monitor:
-        time.sleep(0.08)
+        assert sampled.wait(timeout=2.0), "monitor did not collect a sample"
+        deadline = time.monotonic() + 2.0
+        while monitor.max_mem <= 0 and time.monotonic() < deadline:
+            time.sleep(0.005)
 
     assert seen_pids and seen_pids[0] == my_pid
     assert monitor.max_mem > 0

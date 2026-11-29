@@ -27,9 +27,10 @@ A group is a `<subsystem>/<implementation>` directory with its own
 `--device` defaults to `auto`, which trusts `torch.accelerator.is_available()`
 to select `cuda`, `tpu`, or `cpu`; passing an explicit `--device=cuda` or
 `--device=tpu` fails fast if that accelerator is unavailable.
-Data-loading groups detect CUDA automatically. On a GPU host, each round
-includes copying batches to the GPU. The exceptions are WebDataset with
-`decode: false` and Ray Data cases with feature columns, where there is nothing to copy.
+Data-loading groups follow `--device` (`accelerator.device_kind()`): when
+resolved to `cuda` on a GPU host, each round includes copying batches to the GPU
+(except WebDataset with `decode: false` and Ray Data cases with feature columns,
+where there is nothing to copy), and passing `--device=cpu` keeps them on CPU.
 `checkpointing/pytorch_{save,load,reshard}` run on the device that `--device`
 resolves (`gloo` on CPU, `cpu:gloo,cuda:nccl` on GPU; TPU DCP support is pending);
 `checkpointing/pytorch_lightning` and `checkpointing/ray_pytorch` run on CPU (`gloo`).
@@ -37,11 +38,15 @@ resolves (`gloo` on CPU, `cpu:gloo,cuda:nccl` on GPU; TPU DCP support is pending
 - **Skip rules:** without `--nodes`, a case that needs more devices than the host
   has skips (`needs W devices; host has D`; CPU hosts allow up to 16 ranks).
   Ranks own one device each, except data loading on GPU, where ranks share GPUs
-  and any host with a GPU runs every case. Known
-  framework limitations on a specific accelerator are declared explicitly in
-  `_common/limitations.py` and documented with repros in
-  [`limitations.md`](limitations.md) (for example, `checkpointing/pytorch_lightning`
-  skips on TPU because Lightning does not support TorchTPU).
+  and any host with a GPU runs every case. With `--nodes`, multi-node cases must
+  divide evenly across `devices_per_node`, multi-node TPU runs require a full
+  slice (`active_nodes == nodes`, and `--devices-per-node` must match the probed
+  TensorCore count), and node filtering runs before known limitations so an
+  unmatched `--nodes` exits 2. Known framework limitations on a specific
+  accelerator are declared explicitly in `_common/limitations.py` and documented
+  with repros in [`limitations.md`](limitations.md) (for example,
+  `checkpointing/pytorch_lightning` skips on TPU because Lightning does not
+  support TorchTPU).
 
 ### Wide-table projected reads (`dataloading/ray_data`)
 
@@ -221,11 +226,11 @@ For checkpointing groups:
 | `--cases` | none | Whitespace-separated exact case IDs to run; an unknown ID is an error. |
 | `--model-id` | from config | Checkpointing model override. |
 | `--device` | `auto` | `auto`, `cpu`, `cuda`, or `tpu`; `auto` trusts `torch.accelerator.is_available()` (falling back to `cpu`), while explicit `--device=cuda` or `--device=tpu` fails fast if unavailable. |
-| `--nodes` | unset | Node count (`>= 1`) in a multi-node job; selects only the cases that need exactly this many nodes (see the skip rules above; DCP cases need `ceil(max(world_size, source world_size) / devices_per_node)`). |
-| `--devices-per-node` | probed | Accelerators per node (`>= 1`) used for case sizing, and for listing off-cluster. |
+| `--nodes` | inherited / unset | Node count (`>= 1`) in a multi-node job; overrides inherited `GCSFS_SUBSYSTEM_NODES` when passed and selects only cases whose evenly-divisible multi-node placement uses this many nodes (see the skip rules above). |
+| `--devices-per-node` | inherited / probed | Accelerators per node (`>= 1`) used for case sizing and off-cluster listing; overrides inherited `GCSFS_SUBSYSTEM_DEVICES_PER_NODE` when passed, and must match probed TensorCores on multi-node TPU runs. |
 | `--list-node-counts` | off | Print the sorted JSON list of distinct node counts needed by enabled, non-skipped cases and exit 0. |
 | `--list-cases` | off | Print the JSON list of enabled, non-skipped cases as `{"id", "nodes"}` and exit 0. |
-| `--preflight` | off | Before running cases, create and delete a bucket of `--bucket-type`, and list and read one file of every `gs://` `model_id`. |
+| `--preflight` | off | Before running cases, create and delete a bucket of `--bucket-type`, and list and read one file (or object metadata for 0-byte objects) of every selected case's `gs://` `model_id`. |
 | `--results-dir` | `__run__/<timestamp>` | Directory for `results.json` and `results.csv`; concurrent runs need distinct directories. |
 | `--amplification-wait` | `300` | Seconds to wait before querying Cloud Monitoring. |
 | `--amplification-retry-wait` | `60` | Seconds to wait before one retry of missing metrics. |
@@ -233,17 +238,19 @@ For checkpointing groups:
 
 ### Multi-node environment variables
 
-When running a multi-node job (`--nodes` > 1), set these environment variables on every node (multi-node runs also pass `-x` to `pytest` so all nodes fail fast on the first case error):
+When running a multi-node job (`--nodes` > 1 or inherited `GCSFS_SUBSYSTEM_NODES` > 1), set these environment variables on every node (multi-node runs also pass `-x` to `pytest` so all nodes fail fast on the first case error):
 
 | Variable | Meaning |
 | :-- | :-- |
-| `GCSFS_SUBSYSTEM_NODES` | Total node count (`>= 1`); exported from `--nodes` when passed on the CLI. |
+| `GCSFS_SUBSYSTEM_NODES` | Total node count (`>= 1`); overridden by `--nodes` when passed on the CLI, otherwise preserved from the environment. |
+| `GCSFS_SUBSYSTEM_DEVICES_PER_NODE` | Accelerators per node (`>= 1`); overridden by `--devices-per-node` when passed on the CLI, otherwise preserved from the environment (or probed). |
 | `GCSFS_SUBSYSTEM_NODE_RANK` | 0-based rank of this node (`0` is the leader; required when `GCSFS_SUBSYSTEM_NODES > 1`). |
 | `GCSFS_SUBSYSTEM_LEADER_ADDR` | Hostname or IP address of rank 0 for c10d rendezvous (required when `GCSFS_SUBSYSTEM_NODES > 1`). |
 | `GCSFS_SUBSYSTEM_RDZV_PORT` | Base TCP port for c10d rendezvous (defaults to `29400`; incremented per multi-node launch). |
 | `GCSFS_SUBSYSTEM_ACCELERATOR_MODEL` | Optional accelerator model label override for reporting metadata (for example TPU chip model). |
 | `GCSFS_SUBSYSTEM_TPU_SLICE_TOPOLOGY` | TPU slice topology for multi-node TPU `torchrun` launches (forwarded to `TORCH_TPU_TOPOLOGY`). |
 | `GCSFS_SUBSYSTEM_TPU_SLICE_ADDRESSES` | Comma-separated TPU slicebuilder addresses for multi-node TPU `torchrun` launches (forwarded to `TORCH_TPU_SLICEBUILDER_ADDRESSES`). |
+| `GLOO_SOCKET_IFNAME`, `NCCL_SOCKET_IFNAME`, `NCCL_SOCKET_FAMILY` | Network interface/family passed through to multi-node children; required on dual-stack hosts (e.g. `eth0` and `AF_INET`, set by the GKE chart) so gloo/NCCL do not bind an unroutable pod IPv6 address. |
 
 ### RCU bucket types
 
@@ -278,7 +285,7 @@ python -m gcsfs.tests.perf.subsystembenchmarks.run \
 These are unit tests only; they do not run the live GCS cases:
 
 ```bash
-pytest gcsfs/tests/perf/subsystembenchmarks --run-benchmarks-infra
+pytest gcsfs/tests/perf/_common gcsfs/tests/perf/subsystembenchmarks --run-benchmarks-infra
 ```
 
 ## Layout

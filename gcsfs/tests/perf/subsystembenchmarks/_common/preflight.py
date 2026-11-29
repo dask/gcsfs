@@ -2,34 +2,119 @@
 
 from __future__ import annotations
 
-import uuid
+import contextlib
+import importlib
+import logging
+import os
 
-from gcsfs.tests.perf.subsystembenchmarks._common import config_loader
+from gcsfs.tests.perf.subsystembenchmarks._common import (
+    accelerator,
+    config_loader,
+    placement,
+)
+from gcsfs.tests.perf.subsystembenchmarks.dataloading import bucket
 
 
 class PreflightError(RuntimeError):
     """Raised when pre-run GCS bucket or model read checks fail."""
 
 
-def config_model_ids(group_dir: str, *, model_id_override: str = "") -> set[str]:
-    """Return ``gs://`` model IDs referenced by ``group_dir/configs.yaml``.
+@contextlib.contextmanager
+def _temp_env(overrides: dict[str, str]):
+    """Temporarily apply env overrides and restore the prior state on exit."""
+    if not overrides:
+        yield
+        return
+    saved = {k: os.environ.get(k) for k in overrides}
+    os.environ.update(overrides)
+    try:
+        yield
+    finally:
+        for key, prev in saved.items():
+            if prev is None:
+                os.environ.pop(key, None)
+            else:
+                os.environ[key] = prev
 
-    When ``model_id_override`` is non-empty, ``OneFactorCheckpointConfigurator``
-    skips variants that pin ``model_id`` and runs all remaining cases with the
-    override, so only ``model_id_override`` (if ``gs://``) is checked.
-    """
+
+def _group_configurator(group_dir: str):
+    """Return the concrete ``BaseBenchmarkConfigurator`` for ``group_dir``, or None."""
+    ssb_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    rel = os.path.relpath(os.path.abspath(group_dir), ssb_root)
+    if rel.startswith("..") or os.path.isabs(rel):
+        return None
+    parts = rel.split(os.sep)
+    if len(parts) != 2:
+        return None
+    mod_name = f"gcsfs.tests.perf.subsystembenchmarks.{parts[0]}.{parts[1]}.configs"
+    try:
+        mod = importlib.import_module(mod_name)
+    except ModuleNotFoundError:
+        return None
+    candidates = [
+        obj
+        for obj in vars(mod).values()
+        if isinstance(obj, type)
+        and issubclass(obj, config_loader.BaseBenchmarkConfigurator)
+        and obj.__module__ == mod.__name__
+    ]
+    if len(candidates) != 1:
+        return None
+    return candidates[0](mod.__file__)
+
+
+def _compile_filter(filter_expr: str):
+    """Compile a pytest ``-k`` expression, or return None if unparseable."""
+    from _pytest.mark.expression import Expression
+
+    try:
+        return Expression.compile(filter_expr)
+    except (SyntaxError, ValueError):
+        return None
+
+
+def _matches_filter(case, expr) -> bool:
+    """Evaluate a compiled pytest ``-k`` expression against a benchmark case."""
+    scenario = getattr(case, "scenario", "")
+    framework = getattr(case, "framework", "")
+    test_name = (
+        "test_checkpoint_reshard"
+        if framework == "pytorch_reshard"
+        else (
+            "test_checkpoint_save"
+            if "write" in scenario
+            else ("test_checkpoint_load" if "read" in scenario else "test_read")
+        )
+    )
+    tokens = (
+        case.name.lower(),
+        scenario.lower(),
+        framework.lower(),
+        test_name,
+        "test_checkpoint.py",
+    )
+    return expr.evaluate(lambda ident: any(ident.lower() in tok for tok in tokens))
+
+
+def _yaml_model_ids(
+    group_dir: str, *, model_id_override: str, sweep_axes: str | None
+) -> set[str]:
+    """Fallback YAML scan for directories without a runnable group ``configs.py``."""
     if model_id_override:
         return {model_id_override} if model_id_override.startswith("gs://") else set()
-
     data = config_loader.load_group_config(group_dir)
     if not data:
         return set()
-
+    axes_raw = (
+        sweep_axes
+        if sweep_axes is not None
+        else os.environ.get("GCSFS_SUBSYSTEM_SWEEP_AXES", "")
+    )
+    selected_axes = {"baseline", *axes_raw.split()} if axes_raw.split() else None
     ids: set[str] = set()
     common_mid = (data.get("common") or {}).get("model_id", "")
     if isinstance(common_mid, str) and common_mid.startswith("gs://"):
         ids.add(common_mid)
-
     for scenario in data.get("scenarios") or []:
         if not isinstance(scenario, dict):
             continue
@@ -37,22 +122,109 @@ def config_model_ids(group_dir: str, *, model_id_override: str = "") -> set[str]
         if isinstance(scen_mid, str) and scen_mid.startswith("gs://"):
             ids.add(scen_mid)
         for variant in scenario.get("variants") or []:
-            if not isinstance(variant, dict):
+            if not isinstance(variant, dict) or variant.get("enabled") is False:
                 continue
-            if variant.get("enabled") is False:
+            if selected_axes is not None and variant.get("axis") not in selected_axes:
                 continue
             var_mid = variant.get("model_id", "")
             if isinstance(var_mid, str) and var_mid.startswith("gs://"):
                 ids.add(var_mid)
+    return ids
 
+
+def config_model_ids(
+    group_dir: str,
+    *,
+    model_id_override: str = "",
+    sweep_axes: str | None = None,
+    cases_filter: str | None = None,
+    filter_expr: str = "",
+) -> set[str]:
+    """Return ``gs://`` model IDs referenced by the selected cases in ``group_dir``.
+
+    Reuses the group's configurator with the current sweep axes, ``--model-id``
+    override, ``--cases``/``--filter`` selections, and multi-node placement so
+    preflight only checks models that the run will actually use.
+    """
+    configurator = _group_configurator(group_dir)
+    if configurator is None:
+        return _yaml_model_ids(
+            group_dir, model_id_override=model_id_override, sweep_axes=sweep_axes
+        )
+
+    overrides: dict[str, str] = {}
+    if model_id_override:
+        overrides["GCSFS_SUBSYSTEM_MODEL_ID"] = model_id_override
+    if sweep_axes is not None:
+        overrides["GCSFS_SUBSYSTEM_SWEEP_AXES"] = sweep_axes
+
+    with _temp_env(overrides):
+        cases = configurator.generate_cases()
+
+    raw_cases = (
+        cases_filter
+        if cases_filter is not None
+        else os.environ.get(placement.CASES_ENV, "")
+    ).strip()
+    if raw_cases:
+        wanted = set(raw_cases.split())
+        cases = [c for c in cases if c.name in wanted]
+
+    if filter_expr:
+        compiled = _compile_filter(filter_expr)
+        if compiled is not None:
+            cases = [c for c in cases if _matches_filter(c, compiled)]
+
+    job_n = placement.job_nodes()
+    if job_n is not None and cases:
+        requested = os.environ.get(accelerator.DEVICE_ENV, "auto").strip() or "auto"
+        accel = (
+            placement._normalize_accel(requested)
+            if requested in ("cpu", "cuda", "gpu", "tpu")
+            else accelerator.accelerator_type()
+        )
+        dpn = placement.devices_per_node()
+        cases = [
+            c
+            for c in cases
+            if not isinstance(
+                placement.plan(
+                    c,
+                    accel,
+                    1 if placement._is_host_only(c) else dpn,
+                    job_n,
+                    probe_devices=False,
+                ),
+                placement.Skip,
+            )
+        ]
+
+    ids: set[str] = set()
+    for case in cases:
+        mid = getattr(case, "model_id", "")
+        if isinstance(mid, str) and mid.startswith("gs://"):
+            ids.add(mid)
     return ids
 
 
 def _preflight_bucket_name(bucket_prefix: str) -> str:
-    suffix = f"-pf-{uuid.uuid4().hex[:8]}"
-    prefix = bucket_prefix.lower().strip("-")
-    max_prefix = 63 - len(suffix)
-    return f"{prefix[:max_prefix].rstrip('-')}{suffix}"
+    return bucket.case_bucket_name(bucket_prefix, "pf")
+
+
+def _close_fs(fs) -> None:
+    """Close an owned gcsfs instance's gRPC clients and HTTP session."""
+    if hasattr(fs, "_close_resources"):
+        try:
+            import fsspec
+
+            fsspec.asyn.sync(fs.loop, fs._close_resources)
+        except Exception as exc:
+            logging.warning("could not close preflight gcsfs gRPC clients: %s", exc)
+    if hasattr(fs, "close_session"):
+        try:
+            fs.close_session(fs.loop, fs.session)
+        except Exception as exc:
+            logging.warning("could not close preflight gcsfs HTTP session: %s", exc)
 
 
 def check(
@@ -69,34 +241,39 @@ def check(
 
     Creates and deletes a bucket with ``bucket_kwargs`` (the run's bucket tier, from
     ``dataloading.bucket.bucket_kwargs``), and for each ``gs://`` model lists its files
-    and reads one byte, as model staging does.
+    and reads one byte (or fetches object metadata when all objects are 0-byte).
     """
     gs_models = sorted(m for m in model_ids if m.startswith("gs://"))
     if not check_bucket and not gs_models:
         return
-    if fs is None:
+    bucket_name = _preflight_bucket_name(bucket_prefix) if check_bucket else None
+    owned_fs = fs is None
+    if owned_fs:
         import gcsfs
 
-        fs = gcsfs.GCSFileSystem(project=project)
+        fs = gcsfs.GCSFileSystem(project=project, skip_instance_cache=True)
 
-    if check_bucket:
-        bucket_name = _preflight_bucket_name(bucket_prefix)
-        try:
-            fs.mkdir(bucket_name, location=location, **(bucket_kwargs or {}))
-        except Exception as exc:
-            raise PreflightError(
-                f"failed to create preflight bucket gs://{bucket_name} "
-                f"in project {project!r} ({location}): {exc}"
-            ) from exc
-        try:
-            fs.rmdir(bucket_name)
-        except Exception as exc:
-            raise PreflightError(
-                f"failed to delete preflight bucket gs://{bucket_name}: {exc}"
-            ) from exc
+    try:
+        if check_bucket:
+            try:
+                fs.mkdir(bucket_name, location=location, **(bucket_kwargs or {}))
+            except Exception as exc:
+                raise PreflightError(
+                    f"failed to create preflight bucket gs://{bucket_name} "
+                    f"in project {project!r} ({location}): {exc}"
+                ) from exc
+            try:
+                fs.rmdir(bucket_name)
+            except Exception as exc:
+                raise PreflightError(
+                    f"failed to delete preflight bucket gs://{bucket_name}: {exc}"
+                ) from exc
 
-    for model_id in gs_models:
-        _check_model_readable(fs, model_id)
+        for model_id in gs_models:
+            _check_model_readable(fs, model_id)
+    finally:
+        if owned_fs:
+            _close_fs(fs)
 
 
 def _check_model_readable(fs, model_id: str) -> None:
@@ -105,16 +282,29 @@ def _check_model_readable(fs, model_id: str) -> None:
     except Exception as exc:
         raise PreflightError(f"failed to list model {model_id}: {exc}") from exc
     files = [
-        e["name"]
-        for e in entries
-        if e.get("type") == "file" and not e["name"].endswith("/")
+        e for e in entries if e.get("type") == "file" and not e["name"].endswith("/")
     ]
     if not files:
         raise PreflightError(
             f"model path {model_id} has no files (empty, only a folder placeholder, "
             "or inaccessible)"
         )
-    sample = next((f for f in files if f.rsplit("/", 1)[-1] == "config.json"), files[0])
+    nonempty = [e for e in files if e.get("size") is None or e["size"] > 0]
+    if not nonempty:
+        sample = files[0]["name"]
+        try:
+            if hasattr(fs, "invalidate_cache"):
+                fs.invalidate_cache(sample)
+            fs.info(sample)
+        except Exception as exc:
+            raise PreflightError(
+                f"failed to read model object gs://{sample}: {exc}"
+            ) from exc
+        return
+    sample = next(
+        (e["name"] for e in nonempty if e["name"].rsplit("/", 1)[-1] == "config.json"),
+        nonempty[0]["name"],
+    )
     try:
         fs.cat_file(sample, start=0, end=1)
     except Exception as exc:

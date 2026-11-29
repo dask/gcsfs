@@ -59,6 +59,51 @@ def test_setup_environment_clears_stale_model_id_when_flag_empty(monkeypatch):
     assert "GCSFS_SUBSYSTEM_MODEL_ID" not in os.environ
 
 
+def test_setup_environment_preserves_inherited_nodes(monkeypatch):
+    from gcsfs.tests.perf.subsystembenchmarks._common import placement
+
+    monkeypatch.setenv(placement.NODES_ENV, "2")
+    monkeypatch.setenv(placement.DEVICES_PER_NODE_ENV, "8")
+    args = run.parse_args(["--group=dataloading/huggingface_datasets"] + _REQUIRED)
+
+    run._setup_environment(args)
+
+    assert os.environ[placement.NODES_ENV] == "2"
+    assert os.environ[placement.DEVICES_PER_NODE_ENV] == "8"
+
+    override = run.parse_args(
+        [
+            "--group=dataloading/huggingface_datasets",
+            "--nodes=4",
+            "--devices-per-node=4",
+        ]
+        + _REQUIRED
+    )
+    run._setup_environment(override)
+    assert os.environ[placement.NODES_ENV] == "4"
+    assert os.environ[placement.DEVICES_PER_NODE_ENV] == "4"
+
+
+def test_run_logs_inherited_nodes_when_no_tests_collected(
+    monkeypatch, tmp_path, caplog
+):
+    from gcsfs.tests.perf.subsystembenchmarks._common import placement
+
+    monkeypatch.setenv(placement.NODES_ENV, "3")
+    monkeypatch.setattr(run.cli, "run_suite", lambda *a, **kw: (5, None))
+    with caplog.at_level("ERROR"):
+        with pytest.raises(SystemExit) as exc:
+            run.main(
+                [
+                    "--group=dataloading/huggingface_datasets",
+                    f"--results-dir={tmp_path}",
+                ]
+                + _REQUIRED
+            )
+    assert exc.value.code == 2
+    assert "no cases need 3 node(s)" in caplog.text
+
+
 def test_parse_args_rejects_negative_amplification_wait(capsys):
     with pytest.raises(SystemExit):
         run.parse_args(

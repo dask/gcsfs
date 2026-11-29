@@ -705,17 +705,11 @@ def test_group_requirements_exclude_torch_pin_and_cpu_requirements_pins_torch():
 
 
 def test_setup_and_run_ci_install_cpu_torch_and_gcsfs_last():
-    install_group = os.path.join(
-        _REPO_ROOT, "cloudbuild", "subsystembenchmarks", "scripts", "install-group.sh"
-    )
-    assert not os.path.exists(install_group)
-
     setup_text = open(
         os.path.join(
             _REPO_ROOT, "cloudbuild", "subsystembenchmarks", "scripts", "setup.sh"
         )
     ).read()
-    assert "install-group.sh" not in setup_text
     assert "requirements-cpu.txt" in setup_text
     assert setup_text.index("requirements.txt") < setup_text.index("pip install -e .")
 

@@ -118,15 +118,15 @@ def test_preflight_uses_gcsfs_even_when_storage_emulator_host_set(monkeypatch):
     fake_fs = MagicMock()
     created_with = []
 
-    def fake_ctor(*, project=None):
-        created_with.append(project)
+    def fake_ctor(*, project=None, skip_instance_cache=False):
+        created_with.append((project, skip_instance_cache))
         return fake_fs
 
     import gcsfs
 
     monkeypatch.setattr(gcsfs, "GCSFileSystem", fake_ctor)
     preflight.check("my-project", "europe-west1", "ssb-gpu", set())
-    assert created_with == ["my-project"]
+    assert created_with == [("my-project", True)]
     fake_fs.mkdir.assert_called_once()
     fake_fs.rmdir.assert_called_once()
 
@@ -252,3 +252,195 @@ def test_run_py_preflight_skips_follower_nodes(monkeypatch, tmp_path):
             )
     assert exc.value.code == 0
     assert calls == ["run_suite"]
+
+
+def test_preflight_bucket_name_uses_prefix_verbatim():
+    prefix = "gcsfs-ci-ssb-hns_rcu_warm-deadbeef"
+    name = preflight._preflight_bucket_name(prefix)
+    assert name.startswith(f"{prefix}-pf-")
+    assert len(name) <= 63
+
+    for bad in ("", "Bad!", "-", "-lead", "bad.dot", "a" * 55):
+        with pytest.raises(ValueError):
+            preflight._preflight_bucket_name(bad)
+
+    fake_fs = MagicMock()
+    with pytest.raises(ValueError):
+        preflight.check("my-project", "us-central1", "Bad!", set(), fs=fake_fs)
+    fake_fs.mkdir.assert_not_called()
+
+
+def test_preflight_reads_nonempty_object():
+    fake_fs = MagicMock()
+    fake_fs.ls.return_value = [
+        {"name": "bucket/model/empty.bin", "type": "file", "size": 0},
+        {"name": "bucket/model/config.json", "type": "file", "size": 10},
+    ]
+    preflight.check(
+        "p",
+        "us-central1",
+        "ssb",
+        {"gs://bucket/model"},
+        check_bucket=False,
+        fs=fake_fs,
+    )
+    fake_fs.cat_file.assert_called_once_with("bucket/model/config.json", start=0, end=1)
+    fake_fs.info.assert_not_called()
+
+    # Empty config.json is skipped in favor of a non-empty sibling object.
+    fake_fs.reset_mock()
+    fake_fs.ls.return_value = [
+        {"name": "bucket/model/config.json", "type": "file", "size": 0},
+        {"name": "bucket/model/weights.bin", "type": "file", "size": 128},
+    ]
+    preflight.check(
+        "p",
+        "us-central1",
+        "ssb",
+        {"gs://bucket/model"},
+        check_bucket=False,
+        fs=fake_fs,
+    )
+    fake_fs.cat_file.assert_called_once_with("bucket/model/weights.bin", start=0, end=1)
+    fake_fs.info.assert_not_called()
+
+    # When only 0-byte objects exist, verify with info() and never issue a byte range.
+    fake_fs.reset_mock()
+    fake_fs.ls.return_value = [
+        {"name": "bucket/model/empty.bin", "type": "file", "size": 0},
+    ]
+    preflight.check(
+        "p",
+        "us-central1",
+        "ssb",
+        {"gs://bucket/model"},
+        check_bucket=False,
+        fs=fake_fs,
+    )
+    fake_fs.cat_file.assert_not_called()
+    fake_fs.info.assert_called_once_with("bucket/model/empty.bin")
+
+    fake_fs.reset_mock()
+    fake_fs.info.side_effect = PermissionError("403 storage.objects.get denied")
+    with pytest.raises(preflight.PreflightError, match="bucket/model/empty.bin"):
+        preflight.check(
+            "p",
+            "us-central1",
+            "ssb",
+            {"gs://bucket/model"},
+            check_bucket=False,
+            fs=fake_fs,
+        )
+
+
+def test_preflight_closes_owned_filesystem(monkeypatch):
+    from unittest.mock import create_autospec
+
+    import fsspec
+
+    import gcsfs
+
+    real_cls = gcsfs.GCSFileSystem
+    created_kwargs = []
+    mocks = []
+
+    def fake_ctor(**kwargs):
+        created_kwargs.append(kwargs)
+        mock_fs = create_autospec(real_cls, instance=True)
+        mock_fs.loop = fsspec.asyn.get_loop()
+        mocks.append(mock_fs)
+        return mock_fs
+
+    monkeypatch.setattr(gcsfs, "GCSFileSystem", fake_ctor)
+
+    # Success path closes owned filesystem.
+    preflight.check("my-project", "us-central1", "ssb-own", set())
+    assert created_kwargs == [{"project": "my-project", "skip_instance_cache": True}]
+    owned = mocks[-1]
+    if hasattr(owned, "_close_resources"):
+        owned._close_resources.assert_awaited_once()
+    owned.close_session.assert_called_once_with(owned.loop, owned.session)
+
+    # Failure path still closes owned filesystem.
+    def fail_ctor(**kwargs):
+        mock_fs = create_autospec(real_cls, instance=True)
+        mock_fs.loop = fsspec.asyn.get_loop()
+        mock_fs.mkdir.side_effect = PermissionError("denied")
+        mocks.append(mock_fs)
+        return mock_fs
+
+    monkeypatch.setattr(gcsfs, "GCSFileSystem", fail_ctor)
+    with pytest.raises(preflight.PreflightError):
+        preflight.check("my-project", "us-central1", "ssb-own", set())
+    failed_owned = mocks[-1]
+    if hasattr(failed_owned, "_close_resources"):
+        failed_owned._close_resources.assert_awaited_once()
+    failed_owned.close_session.assert_called_once_with(
+        failed_owned.loop, failed_owned.session
+    )
+
+    # Caller-provided filesystem is NOT closed.
+    caller_fs = create_autospec(real_cls, instance=True)
+    caller_fs.loop = fsspec.asyn.get_loop()
+    preflight.check("my-project", "us-central1", "ssb-own", set(), fs=caller_fs)
+    if hasattr(caller_fs, "_close_resources"):
+        caller_fs._close_resources.assert_not_awaited()
+    caller_fs.close_session.assert_not_called()
+
+
+def test_config_model_ids_respects_sweep_axes_and_filters(monkeypatch, tmp_path):
+    ssb_root = os.path.dirname(os.path.dirname(__file__))
+    save_dir = os.path.join(ssb_root, "checkpointing", "pytorch_save")
+    llama = "gs://gcs-aiml-huggingface-model-weights/Llama-3.1-8B"
+    olmoe = "gs://gcs-aiml-huggingface-model-weights/OLMoE-1B-7B-0924"
+
+    # Baseline sweep excludes the OLMoE model/strategy variants.
+    assert preflight.config_model_ids(save_dir, sweep_axes="baseline") == {llama}
+
+    # Inherited GCSFS_SUBSYSTEM_SWEEP_AXES is honored when sweep_axes is omitted.
+    monkeypatch.setenv("GCSFS_SUBSYSTEM_SWEEP_AXES", "baseline")
+    assert preflight.config_model_ids(save_dir) == {llama}
+    monkeypatch.delenv("GCSFS_SUBSYSTEM_SWEEP_AXES")
+
+    # --filter / -k expression selects only matching cases' models.
+    assert preflight.config_model_ids(save_dir, filter_expr="olmoe") == {olmoe}
+    assert preflight.config_model_ids(save_dir, filter_expr="not olmoe") == {llama}
+
+    # --cases exact case IDs select only those cases' models.
+    assert preflight.config_model_ids(
+        save_dir, cases_filter="save-llama_3_1_8b-fsdp-ws8-reg"
+    ) == {llama}
+
+    # Multi-node placement filters out 1-node OLMoE variants on a 2x8 job.
+    monkeypatch.setenv("GCSFS_SUBSYSTEM_NODES", "2")
+    monkeypatch.setenv("GCSFS_SUBSYSTEM_DEVICES_PER_NODE", "8")
+    monkeypatch.setenv("GCSFS_SUBSYSTEM_DEVICE", "cuda")
+    assert preflight.config_model_ids(save_dir) == {llama}
+    monkeypatch.delenv("GCSFS_SUBSYSTEM_NODES")
+    monkeypatch.delenv("GCSFS_SUBSYSTEM_DEVICES_PER_NODE")
+    monkeypatch.delenv("GCSFS_SUBSYSTEM_DEVICE")
+
+    # run.py forwards sweep axes and filters to preflight.config_model_ids.
+    seen_models = []
+    monkeypatch.setattr(
+        preflight,
+        "check",
+        lambda project, location, bucket_prefix, model_ids, **kw: seen_models.append(
+            model_ids
+        ),
+    )
+    monkeypatch.setattr(run.cli, "run_suite", lambda *a, **kw: (0, None))
+    with pytest.raises(SystemExit) as exc:
+        run.main(
+            [
+                "--group=checkpointing/pytorch_save",
+                "--sweep-axes=baseline",
+                "--bucket-prefix=ssb-pf",
+                "--project=proj",
+                "--location=us-central1",
+                "--preflight",
+                f"--results-dir={tmp_path}",
+            ]
+        )
+    assert exc.value.code == 0
+    assert seen_models == [{llama}]

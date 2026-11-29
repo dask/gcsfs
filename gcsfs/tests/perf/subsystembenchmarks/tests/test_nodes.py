@@ -79,11 +79,3 @@ def test_node_group_validates_required_vars_and_bounds(monkeypatch):
     monkeypatch.setenv(nodes.NODES_ENV, "0")
     with pytest.raises(ValueError, match=nodes.NODES_ENV):
         nodes.NodeGroup.from_env()
-
-
-def test_no_node_channel_in_nodes_module():
-    assert not hasattr(nodes, "NodeChannel")
-    assert not hasattr(nodes, "PeerFailed")
-    assert not hasattr(nodes, "channel")
-    assert not hasattr(nodes, "reset_channel")
-    assert not hasattr(nodes, "STORE_PORT_ENV")
