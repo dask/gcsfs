@@ -1,12 +1,14 @@
+import importlib
 import json
 import os
 import subprocess
 import sys
 import types
+from pathlib import Path
 
 import pytest
 
-from gcsfs.tests.perf.subsystembenchmarks._common import accelerator
+from gcsfs.tests.perf.subsystembenchmarks._common import accelerator, child_env
 
 
 @pytest.fixture(autouse=True)
@@ -16,6 +18,7 @@ def _clean_env(monkeypatch):
         accelerator.DEVICE_ENV,
         accelerator._PROBED_ACCELERATOR_ENV,
         accelerator.ACCELERATOR_MODEL_ENV,
+        accelerator.CHILD_MARKER_ENV,
         "TPU_ACCELERATOR_TYPE",
         "TORCH_DEVICE_BACKEND_AUTOLOAD",
         "RANK",
@@ -197,34 +200,154 @@ def test_ray_resources_floors_gpu_fraction_with_integer_scale(monkeypatch):
         accelerator.ray_resources(5)
 
 
-def test_bind_rank_tpu_preserves_torchrun_env_and_fills_ray_actor_env(monkeypatch):
+def test_bind_rank_never_writes_env(monkeypatch):
     monkeypatch.setattr(accelerator, "_probe_accelerator", lambda: ("tpu", 4, "v6e"))
+    monkeypatch.setenv(accelerator.CHILD_MARKER_ENV, "1")
 
+    warmups: list[object] = []
     fake_torch = types.SimpleNamespace(
         device=lambda kind, idx=None: types.SimpleNamespace(type=kind, index=idx),
-        zeros=lambda *a, **kw: None,
+        zeros=lambda *a, **kw: warmups.append(kw.get("device")),
     )
     monkeypatch.setitem(sys.modules, "torch", fake_torch)
 
-    # Case 1: torchrun already set RANK/LOCAL_RANK/WORLD_SIZE -> preserve them.
+    # Case 1: rank env vars unset -> bind_rank stays strictly read-only.
+    before = dict(os.environ)
+    dev = accelerator.bind_rank(2)
+    assert dev.type == "tpu"
+    assert dict(os.environ) == before
+    assert warmups == [dev]
+
+    # Case 2: torchrun already set RANK/LOCAL_RANK/WORLD_SIZE -> untouched.
     monkeypatch.setenv("RANK", "7")
     monkeypatch.setenv("LOCAL_RANK", "3")
     monkeypatch.setenv("WORLD_SIZE", "8")
-    dev = accelerator.bind_rank(1, global_rank=1, world_size=4)
+    before = dict(os.environ)
+    dev = accelerator.bind_rank(1)
     assert dev.type == "tpu"
-    assert os.environ["RANK"] == "7"
-    assert os.environ["LOCAL_RANK"] == "3"
-    assert os.environ["WORLD_SIZE"] == "8"
+    assert dict(os.environ) == before
+    assert warmups[-1] == dev
 
-    # Case 2: Ray actor where env vars are unset -> fill them.
-    for key in ("RANK", "LOCAL_RANK", "WORLD_SIZE", "TORCH_TPU_DEVICES_PER_HOST"):
-        monkeypatch.delenv(key, raising=False)
-    dev = accelerator.bind_rank(2, global_rank=2, world_size=4)
-    assert dev.type == "tpu"
-    assert os.environ["RANK"] == "2"
-    assert os.environ["LOCAL_RANK"] == "2"
-    assert os.environ["WORLD_SIZE"] == "4"
-    assert os.environ["TORCH_TPU_DEVICES_PER_HOST"] == "4"
+    # Legacy rank/world_size kwargs are no longer accepted.
+    with pytest.raises(TypeError):
+        accelerator.bind_rank(1, global_rank=1)
+    with pytest.raises(TypeError):
+        accelerator.bind_rank(1, world_size=4)
+
+
+@pytest.mark.parametrize("kind", ["cuda", "tpu"])
+def test_bind_rank_refuses_non_cpu_in_parent(monkeypatch, kind):
+    probe = ("cuda", 4, "H200") if kind == "cuda" else ("tpu", 4, "v6e")
+    monkeypatch.setattr(accelerator, "_probe_accelerator", lambda: probe)
+
+    # Guard must fire before `import torch` when marker is absent or not "1".
+    monkeypatch.setitem(sys.modules, "torch", None)
+    for marker in (None, "", "0"):
+        if marker is None:
+            monkeypatch.delenv(accelerator.CHILD_MARKER_ENV, raising=False)
+        else:
+            monkeypatch.setenv(accelerator.CHILD_MARKER_ENV, marker)
+        with pytest.raises(
+            accelerator.AcceleratorSetupError,
+            match="bind_rank called in the benchmark parent; route this phase through launcher",
+        ):
+            accelerator.bind_rank(0)
+
+    # With marker == "1", child binding succeeds.
+    set_devices: list[int] = []
+    warmups: list[object] = []
+    fake_torch = types.SimpleNamespace(
+        cuda=types.SimpleNamespace(
+            device_count=lambda: 4,
+            set_device=lambda idx: set_devices.append(idx),
+        ),
+        device=lambda dev_kind, idx=None: types.SimpleNamespace(
+            type=dev_kind, index=idx
+        ),
+        zeros=lambda *a, **kw: warmups.append(kw.get("device")),
+    )
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setenv(accelerator.CHILD_MARKER_ENV, "1")
+
+    dev = accelerator.bind_rank(1)
+    assert dev.type == kind
+    assert warmups == [dev]
+    if kind == "cuda":
+        assert dev.index == 1
+        assert set_devices == [1]
+
+
+def test_bind_rank_cpu_allowed_in_parent(monkeypatch):
+    monkeypatch.setenv(accelerator.DEVICE_ENV, "cpu")
+    monkeypatch.delenv(accelerator.CHILD_MARKER_ENV, raising=False)
+    fake_torch = types.SimpleNamespace(
+        device=lambda kind, idx=None: types.SimpleNamespace(type=kind, index=idx),
+        zeros=lambda *a, **kw: pytest.fail("CPU bind_rank must not allocate tensors"),
+    )
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+
+    before = dict(os.environ)
+    dev = accelerator.bind_rank(0)
+    assert dev.type == "cpu"
+    assert dict(os.environ) == before
+
+
+def test_run_import_disables_torch_autoload(monkeypatch):
+    from gcsfs.tests.perf.subsystembenchmarks import run
+
+    monkeypatch.delenv("TORCH_DEVICE_BACKEND_AUTOLOAD", raising=False)
+    importlib.reload(run)
+    assert os.environ["TORCH_DEVICE_BACKEND_AUTOLOAD"] == "0"
+
+    monkeypatch.setenv("TORCH_DEVICE_BACKEND_AUTOLOAD", "1")
+    importlib.reload(run)
+    assert os.environ["TORCH_DEVICE_BACKEND_AUTOLOAD"] == "0"
+
+
+@pytest.mark.parametrize("initial", [None, "1"])
+def test_conftest_import_disables_torch_autoload_without_importing_torch(initial):
+    repo_root = Path(__file__).resolve().parents[5]
+    expected_conftest = (
+        repo_root / "gcsfs" / "tests" / "perf" / "subsystembenchmarks" / "conftest.py"
+    ).resolve()
+    env = dict(os.environ)
+    if initial is None:
+        env.pop("TORCH_DEVICE_BACKEND_AUTOLOAD", None)
+    else:
+        env["TORCH_DEVICE_BACKEND_AUTOLOAD"] = initial
+    existing_pypath = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = (
+        f"{repo_root}{os.pathsep}{existing_pypath}"
+        if existing_pypath
+        else str(repo_root)
+    )
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import os, pathlib, sys; "
+            "import gcsfs.tests.perf.subsystembenchmarks.conftest as ssb_conftest; "
+            "got = pathlib.Path(ssb_conftest.__file__).resolve(); "
+            "want = pathlib.Path(sys.argv[1]).resolve(); "
+            "assert got == want, f'imported wrong conftest: {got} != {want}'; "
+            "assert os.environ.get('TORCH_DEVICE_BACKEND_AUTOLOAD') == '0', "
+            "os.environ.get('TORCH_DEVICE_BACKEND_AUTOLOAD'); "
+            "assert 'torch' not in sys.modules, 'conftest imported torch'; "
+            "assert 'torch_tpu' not in sys.modules, 'conftest imported torch_tpu'",
+            str(expected_conftest),
+        ],
+        cwd=repo_root,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+
+
+def test_child_marker_env_is_single_source_of_truth():
+    assert accelerator.CHILD_MARKER_ENV == "_GCSFS_SUBSYSTEM_CHILD"
+    assert child_env.CHILD_MARKER_ENV is accelerator.CHILD_MARKER_ENV
 
 
 def test_loader_worker_env_toggles_autoload_on_tpu_only(monkeypatch):
@@ -259,6 +382,7 @@ def test_empty_device_env_treated_as_auto(monkeypatch, raw_val):
 
 def test_bind_rank_cuda_uses_torch_cuda_device_count_directly(monkeypatch):
     monkeypatch.setattr(accelerator, "_probe_accelerator", lambda: ("cuda", 4, "H200"))
+    monkeypatch.setenv(accelerator.CHILD_MARKER_ENV, "1")
     monkeypatch.setattr(
         accelerator,
         "local_device_count",

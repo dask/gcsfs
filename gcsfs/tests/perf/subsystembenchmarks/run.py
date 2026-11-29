@@ -5,6 +5,10 @@ import logging
 import os
 from datetime import datetime
 
+# Keep the benchmark parent off TorchTPU/libtpu autoload; children launched via
+# launcher run worker modules directly and child_env strips this for non-CPU ranks.
+os.environ["TORCH_DEVICE_BACKEND_AUTOLOAD"] = "0"
+
 import pytest
 
 from gcsfs.tests.perf.subsystembenchmarks._common import (

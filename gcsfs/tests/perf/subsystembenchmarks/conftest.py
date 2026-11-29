@@ -2,6 +2,11 @@ import json
 import multiprocessing
 import os
 
+# Keep the pytest benchmark parent off TorchTPU/libtpu autoload when test
+# modules import torch; launched children run worker modules directly and
+# child_env strips this for non-CPU ranks.
+os.environ["TORCH_DEVICE_BACKEND_AUTOLOAD"] = "0"
+
 import pytest
 
 from gcsfs.tests.perf._common.resource_monitor import ResourceMonitor

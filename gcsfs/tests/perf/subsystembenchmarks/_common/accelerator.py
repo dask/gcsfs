@@ -22,6 +22,7 @@ if TYPE_CHECKING:
 DEVICE_ENV = "GCSFS_SUBSYSTEM_DEVICE"
 DEVICES = ("auto", "cpu", "cuda", "tpu")
 ACCELERATOR_MODEL_ENV = "GCSFS_SUBSYSTEM_ACCELERATOR_MODEL"
+CHILD_MARKER_ENV = "_GCSFS_SUBSYSTEM_CHILD"
 _PROBED_ACCELERATOR_ENV = "_GCSFS_SUBSYSTEM_PROBED_ACCELERATOR"
 _TORCH_AUTOLOAD_ENV = "TORCH_DEVICE_BACKEND_AUTOLOAD"
 _TPU_ENV_PREFIX = "TORCH_TPU_"
@@ -201,20 +202,24 @@ def process_group_backend(world_size: int | None = None) -> str:
     return "cpu:gloo,cuda:nccl" if name == "nccl" else name
 
 
-def bind_rank(
-    local_rank: int,
-    *,
-    global_rank: int | None = None,
-    world_size: int | None = None,
-) -> "torch.device":
+def bind_rank(local_rank: int) -> "torch.device":
     """Bind the current worker rank to its device and warm up runtime state.
 
+    Refuses non-CPU binding outside a launched child process so the benchmark
+    parent never initializes CUDA or claims libtpu. Never mutates ``os.environ``.
+
     CUDA ranks map to ``local_rank % device_count`` so several ranks may share
-    a GPU; TorchTPU owns one chip per process.
+    a GPU; TorchTPU reads rank/world-size env set by ``torchrun`` or
+    ``child_env.rank_env`` and owns one chip per process.
     """
+    kind = device_kind()
+    if kind != "cpu" and os.environ.get(CHILD_MARKER_ENV) != "1":
+        raise AcceleratorSetupError(
+            "bind_rank called in the benchmark parent; route this phase through launcher"
+        )
+
     import torch
 
-    kind = device_kind()
     if kind == "cpu":
         return torch.device("cpu")
     if kind == "cuda":
@@ -227,14 +232,6 @@ def bind_rank(
         torch.zeros(1, device=dev)
         return dev
 
-    rank_value = local_rank if global_rank is None else global_rank
-    os.environ.setdefault("RANK", str(rank_value))
-    os.environ.setdefault("LOCAL_RANK", str(local_rank))
-    if world_size is not None:
-        os.environ.setdefault("WORLD_SIZE", str(world_size))
-        local_count = local_device_count()
-        per_host = local_count if 0 < local_count < world_size else world_size
-        os.environ.setdefault("TORCH_TPU_DEVICES_PER_HOST", str(per_host))
     dev = torch.device("tpu")
     torch.zeros(1, device=dev)
     return dev

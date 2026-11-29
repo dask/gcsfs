@@ -11,7 +11,7 @@ from typing import Literal
 from gcsfs.tests.perf.subsystembenchmarks._common import accelerator
 from gcsfs.tests.perf.subsystembenchmarks._common.nodes import NodeGroup
 
-CHILD_MARKER_ENV = "_GCSFS_SUBSYSTEM_CHILD"
+CHILD_MARKER_ENV = accelerator.CHILD_MARKER_ENV
 TPU_SLICE_TOPOLOGY_ENV = "GCSFS_SUBSYSTEM_TPU_SLICE_TOPOLOGY"
 TPU_SLICE_ADDRESSES_ENV = "GCSFS_SUBSYSTEM_TPU_SLICE_ADDRESSES"
 
