@@ -1,8 +1,11 @@
 """Driver for Ray checkpoint save benchmark."""
 
+from __future__ import annotations
+
 import os
 import shutil
 import time
+from collections.abc import Mapping
 
 import ray
 import torch.distributed as dist
@@ -32,7 +35,17 @@ from gcsfs.tests.perf.subsystembenchmarks.checkpointing.ray_pytorch.common impor
 class RayCheckpointSaveWorker:
     """Ray Actor executing distributed checkpoint save operations."""
 
-    def __init__(self, rank, world_size, port, prefix, params):
+    def __init__(
+        self,
+        rank,
+        world_size,
+        port,
+        prefix,
+        params,
+        rank_env: Mapping[str, str] | None = None,
+    ):
+        if rank_env:
+            os.environ.update(rank_env)
         self.rank = rank
         self.world_size = world_size
         self.port = port
@@ -81,7 +94,8 @@ class RayCheckpointSaveWorker:
                         shutil.rmtree(local_dir, ignore_errors=True)
             return durations
         finally:
-            dist.destroy_process_group()
+            if dist.is_initialized():
+                dist.destroy_process_group()
 
 
 def run_ray_save(prefix, params):

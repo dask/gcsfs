@@ -208,6 +208,7 @@ def _drop_first_tensor_on_rank0(
             RANK=str(rank),
             LOCAL_RANK=str(rank),
             WORLD_SIZE=str(world_size),
+            MASTER_ADDR="localhost",
             MASTER_PORT=str(port),
         )
         with common.rank_session() as device:

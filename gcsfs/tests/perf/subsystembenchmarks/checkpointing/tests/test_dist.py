@@ -12,39 +12,28 @@ from gcsfs.tests.perf.subsystembenchmarks._common import accelerator, ports
 from gcsfs.tests.perf.subsystembenchmarks.checkpointing import _dist
 from gcsfs.tests.perf.subsystembenchmarks.checkpointing._dist import (
     _normalize_local_results,
-    find_free_port,
     reduce_durations,
     setup_distributed_env,
 )
 
 
-def test_find_free_port_reexports_common_ports():
-    assert _dist.PORT_BLOCK_SIZE == ports.PORT_BLOCK_SIZE
-    assert _dist.find_free_port is ports.find_free_port
+def _clear_dist_env(monkeypatch) -> None:
+    for key in (
+        "MASTER_ADDR",
+        "MASTER_PORT",
+        "GLOO_SOCKET_IFNAME",
+        "WORLD_SIZE",
+        "RANK",
+        "LOCAL_RANK",
+    ):
+        monkeypatch.delenv(key, raising=False)
 
 
-def test_find_free_port_returns_first_free_port_in_the_block(monkeypatch):
-    import socket
+def _stub_dist(monkeypatch) -> list[tuple]:
+    events: list[tuple] = []
 
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.bind(("", 0))
-        busy = s.getsockname()[1]
-        s.listen()
-        monkeypatch.setenv("GCSFS_SUBSYSTEM_PORT_BASE", str(busy))
-        port = find_free_port()
-    assert busy < port < busy + _dist.PORT_BLOCK_SIZE
-
-
-def test_find_free_port_without_a_block_asks_the_os(monkeypatch):
-    monkeypatch.delenv("GCSFS_SUBSYSTEM_PORT_BASE", raising=False)
-    assert 0 < find_free_port() < 65536
-
-
-def test_setup_distributed_env_reads_torchrun_env_or_explicit_args(monkeypatch):
-    events = []
-
-    def fake_bind_rank(local_rank, *, global_rank=None, world_size=None):
-        events.append(("bind", local_rank, global_rank, world_size))
+    def fake_bind_rank(local_rank: int):
+        events.append(("bind", local_rank))
         return torch.device("cpu")
 
     monkeypatch.setattr(accelerator, "bind_rank", fake_bind_rank)
@@ -60,62 +49,153 @@ def test_setup_distributed_env_reads_torchrun_env_or_explicit_args(monkeypatch):
             ("init_pg", backend, rank, world_size)
         ),
     )
+    return events
 
-    def _clear_env():
-        for key in (
-            "MASTER_ADDR",
-            "MASTER_PORT",
-            "GLOO_SOCKET_IFNAME",
-            "WORLD_SIZE",
-            "RANK",
-            "LOCAL_RANK",
-        ):
-            monkeypatch.delenv(key, raising=False)
 
-    # 1. torchrun env path with non-local MASTER_ADDR -> does NOT set GLOO_SOCKET_IFNAME
-    _clear_env()
-    monkeypatch.setenv("RANK", "3")
-    monkeypatch.setenv("LOCAL_RANK", "1")
-    monkeypatch.setenv("WORLD_SIZE", "4")
-    monkeypatch.setenv("MASTER_ADDR", "leader.headless.svc")
-    monkeypatch.setenv("MASTER_PORT", "29400")
+def test_dist_reexports_find_free_port():
+    assert _dist.PORT_BLOCK_SIZE == ports.PORT_BLOCK_SIZE
+    assert _dist.find_free_port is ports.find_free_port
+    assert _dist._port_is_free is ports._port_is_free
 
-    dev = setup_distributed_env()
-    assert dev == torch.device("cpu")
-    assert events == [
-        ("bind", 1, 3, 4),
-        ("init_pg", "gloo", 3, 4),
-    ]
-    assert "GLOO_SOCKET_IFNAME" not in os.environ
 
-    # 2. torchrun env path with loopback MASTER_ADDR -> sets GLOO_SOCKET_IFNAME=lo
-    for loopback in ("localhost", "127.0.0.1", "::1"):
-        _clear_env()
-        events.clear()
-        monkeypatch.setenv("RANK", "0")
-        monkeypatch.setenv("LOCAL_RANK", "0")
-        monkeypatch.setenv("WORLD_SIZE", "2")
-        monkeypatch.setenv("MASTER_ADDR", loopback)
-        monkeypatch.setenv("MASTER_PORT", "29401")
+def test_explicit_mode_forces_localhost_master(monkeypatch):
+    events = _stub_dist(monkeypatch)
+    _clear_dist_env(monkeypatch)
+    monkeypatch.setenv("MASTER_ADDR", "10.9.9.9")
+    monkeypatch.setenv("MASTER_PORT", "12345")
+    monkeypatch.setenv("RANK", "0")
+    monkeypatch.setenv("LOCAL_RANK", "0")
+    monkeypatch.setenv("WORLD_SIZE", "1")
 
-        setup_distributed_env()
-        assert os.environ["GLOO_SOCKET_IFNAME"] == "lo"
-
-    # 3. Explicit args (Ray actor path) -> defaults MASTER_ADDR=localhost & lo
-    _clear_env()
-    events.clear()
     dev = setup_distributed_env(rank=1, world_size=4, port=29500)
+
     assert dev == torch.device("cpu")
-    assert events == [
-        ("bind", 1, 1, 4),
-        ("init_pg", "gloo", 1, 4),
-    ]
+    assert events == [("bind", 1), ("init_pg", "gloo", 1, 4)]
     assert os.environ["RANK"] == "1"
     assert os.environ["LOCAL_RANK"] == "1"
     assert os.environ["WORLD_SIZE"] == "4"
     assert os.environ["MASTER_ADDR"] == "localhost"
     assert os.environ["MASTER_PORT"] == "29500"
     assert os.environ["GLOO_SOCKET_IFNAME"] == "lo"
+
+    # Caller-supplied GLOO_SOCKET_IFNAME is preserved in explicit mode.
+    events.clear()
+    monkeypatch.setenv("GLOO_SOCKET_IFNAME", "ens4")
+    setup_distributed_env(rank=2, world_size=4, port=29501)
+    assert os.environ["GLOO_SOCKET_IFNAME"] == "ens4"
+    assert os.environ["MASTER_ADDR"] == "localhost"
+    assert os.environ["MASTER_PORT"] == "29501"
+
+
+def test_explicit_mode_tpu_single_rank_leaves_world_size_unset(monkeypatch):
+    events = _stub_dist(monkeypatch)
+    monkeypatch.setattr(accelerator, "device_kind", lambda: "tpu")
+    _clear_dist_env(monkeypatch)
+    monkeypatch.setenv("RANK", "0")
+    monkeypatch.setenv("LOCAL_RANK", "0")
+    monkeypatch.setenv("WORLD_SIZE", "1")
+    monkeypatch.setenv("MASTER_ADDR", "10.9.9.9")
+
+    dev = setup_distributed_env(rank=0, world_size=1, port=29500)
+
+    assert dev == torch.device("cpu")
+    assert events == [("bind", 0), ("init_pg", "gloo", 0, 1)]
+    assert "RANK" not in os.environ
+    assert "LOCAL_RANK" not in os.environ
+    assert "WORLD_SIZE" not in os.environ
+    assert os.environ["MASTER_ADDR"] == "localhost"
+    assert os.environ["MASTER_PORT"] == "29500"
+    assert os.environ["GLOO_SOCKET_IFNAME"] == "lo"
+
+
+def test_explicit_mode_requires_world_size_and_port(monkeypatch):
+    _stub_dist(monkeypatch)
+    _clear_dist_env(monkeypatch)
+    with pytest.raises(ValueError, match="world_size"):
+        setup_distributed_env(rank=0, world_size=None, port=29500)
+    with pytest.raises(ValueError, match="port"):
+        setup_distributed_env(rank=0, world_size=2, port=None)
+
+
+def test_torchrun_mode_does_not_write_rank_env(monkeypatch):
+    events = _stub_dist(monkeypatch)
+    _clear_dist_env(monkeypatch)
+    monkeypatch.setenv("RANK", "3")
+    monkeypatch.setenv("WORLD_SIZE", "4")
+    monkeypatch.setenv("MASTER_PORT", "29400")
+
+    managed = ("RANK", "LOCAL_RANK", "WORLD_SIZE", "MASTER_ADDR", "MASTER_PORT")
+    before = {k: os.environ.get(k) for k in managed}
+
+    dev = setup_distributed_env()
+
+    assert dev == torch.device("cpu")
+    assert events == [("bind", 3), ("init_pg", "gloo", 3, 4)]
+    assert {k: os.environ.get(k) for k in managed} == before
+    assert "LOCAL_RANK" not in os.environ
+    assert "MASTER_ADDR" not in os.environ
+    assert os.environ["GLOO_SOCKET_IFNAME"] == "lo"
+
+    # Explicit LOCAL_RANK and remote MASTER_ADDR also stay untouched.
+    _clear_dist_env(monkeypatch)
+    events.clear()
+    monkeypatch.setenv("RANK", "3")
+    monkeypatch.setenv("LOCAL_RANK", "1")
+    monkeypatch.setenv("WORLD_SIZE", "4")
+    monkeypatch.setenv("MASTER_ADDR", "leader.headless.svc")
+    monkeypatch.setenv("MASTER_PORT", "29400")
+    before = {k: os.environ.get(k) for k in managed}
+
+    setup_distributed_env()
+
+    assert events == [("bind", 1), ("init_pg", "gloo", 3, 4)]
+    assert {k: os.environ.get(k) for k in managed} == before
+
+
+def test_torchrun_mode_passes_through_caller_ifname(monkeypatch):
+    events = _stub_dist(monkeypatch)
+
+    # Non-local master with caller-supplied ifname -> passed through untouched.
+    _clear_dist_env(monkeypatch)
+    monkeypatch.setenv("RANK", "3")
+    monkeypatch.setenv("LOCAL_RANK", "1")
+    monkeypatch.setenv("WORLD_SIZE", "4")
+    monkeypatch.setenv("MASTER_ADDR", "leader.headless.svc")
+    monkeypatch.setenv("MASTER_PORT", "29400")
+    monkeypatch.setenv("GLOO_SOCKET_IFNAME", "eth0")
+
+    setup_distributed_env()
+    assert events == [("bind", 1), ("init_pg", "gloo", 3, 4)]
+    assert os.environ["GLOO_SOCKET_IFNAME"] == "eth0"
+
+    # Non-local master without caller ifname -> never invents a remote interface.
+    _clear_dist_env(monkeypatch)
+    events.clear()
+    monkeypatch.setenv("RANK", "3")
+    monkeypatch.setenv("LOCAL_RANK", "1")
+    monkeypatch.setenv("WORLD_SIZE", "4")
+    monkeypatch.setenv("MASTER_ADDR", "leader.headless.svc")
+    monkeypatch.setenv("MASTER_PORT", "29400")
+
+    setup_distributed_env()
+    assert "GLOO_SOCKET_IFNAME" not in os.environ
+
+    # Loopback masters keep caller-supplied ifname, and default to lo when unset/blank.
+    for loopback in ("localhost", "127.0.0.1", "::1"):
+        _clear_dist_env(monkeypatch)
+        monkeypatch.setenv("RANK", "0")
+        monkeypatch.setenv("LOCAL_RANK", "0")
+        monkeypatch.setenv("WORLD_SIZE", "2")
+        monkeypatch.setenv("MASTER_ADDR", loopback)
+        monkeypatch.setenv("MASTER_PORT", "29401")
+        monkeypatch.setenv("GLOO_SOCKET_IFNAME", "ens4")
+
+        setup_distributed_env()
+        assert os.environ["GLOO_SOCKET_IFNAME"] == "ens4"
+
+        monkeypatch.setenv("GLOO_SOCKET_IFNAME", "   ")
+        setup_distributed_env()
+        assert os.environ["GLOO_SOCKET_IFNAME"] == "lo"
 
 
 def test_normalize_local_results_rebases_monotonic_clocks():

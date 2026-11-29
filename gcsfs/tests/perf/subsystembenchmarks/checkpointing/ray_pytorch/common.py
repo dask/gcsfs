@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import json
 import logging
 import os
+import shutil
 import tempfile
+from collections.abc import Iterator, Mapping
 
 import fsspec
 import pyarrow.fs
@@ -16,8 +19,12 @@ import torch.distributed as dist
 import torch.distributed.checkpoint as dcp
 from torch.distributed.checkpoint.state_dict import StateDictOptions, get_state_dict
 
-from gcsfs.tests.perf.subsystembenchmarks._common import accelerator, launcher
-from gcsfs.tests.perf.subsystembenchmarks.checkpointing._dist import find_free_port
+from gcsfs.tests.perf.subsystembenchmarks._common import (
+    accelerator,
+    child_env,
+    launcher,
+)
+from gcsfs.tests.perf.subsystembenchmarks._common.ports import find_free_port
 from gcsfs.tests.perf.subsystembenchmarks.checkpointing._llama_tp import apply_llama_tp
 from gcsfs.tests.perf.subsystembenchmarks.checkpointing.model_staging import (
     MODEL_CACHE_DIR_ENV,
@@ -32,31 +39,114 @@ _WORKER_MODULE = (
 )
 
 
-def prepare_tpu_env(world_size: int) -> None:
-    """Set the single-host TorchTPU launch env that Ray actors inherit.
+def _apply_env(target_env: Mapping[str, str]) -> None:
+    """Sync ``os.environ`` to ``target_env``, removing keys scrubbed by ``child_env``."""
+    for key in set(os.environ) - set(target_env):
+        os.environ.pop(key, None)
+    os.environ.update(target_env)
 
-    This process starts from a clean ``TORCH_TPU_*`` env (``launcher.run_subprocess``).
+
+def _configure_post_ray_tpu_env(world_size: int, master_port: int) -> None:
+    """Apply ``child_env`` with ``master_port`` and TorchTPU launch env after Ray starts."""
+    spec = child_env.LaunchSpec(
+        kind="tpu",
+        world_size=world_size,
+        local_nprocs=world_size,
+        active_nodes=1,
+        master_port=master_port,
+    )
+    _apply_env(child_env.child_env(spec))
+    os.environ[_RAY_NOSET_TPU_ENV] = "1"
+
+    from torch.tpu import distributed as tpu_distributed
+
+    tpu_distributed.set_tpu_launch_env(nnodes=1, nproc_per_node=world_size)
+
+
+def _actor_rank_env(
+    kind: str,
+    world_size: int,
+    rank: int,
+    master_port: int,
+) -> dict[str, str]:
+    """Build the explicit environment dict applied inside a Ray checkpoint actor.
+
+    Carries post-``ray.init`` launch keys (``MASTER_*``, ``TORCH_TPU_*``,
+    ``CHILD_MARKER_ENV``) because Ray actors otherwise inherit the raylet's
+    pre-``ray.init`` environment, plus each rank's explicit identity from
+    ``child_env.rank_env``.
     """
-    count = accelerator.local_device_count()
-    if world_size > count:
-        raise ValueError(
-            f"world_size {world_size} exceeds {count} "
-            f"{accelerator.accelerator_type()} devices"
-        )
-    os.environ.pop(_RAY_NOSET_TPU_ENV, None)
+    spec = child_env.LaunchSpec(
+        kind=kind,
+        world_size=world_size,
+        local_nprocs=world_size,
+        active_nodes=1,
+        master_port=master_port,
+    )
+    env: dict[str, str] = {}
+    if child_env.CHILD_MARKER_ENV in os.environ:
+        env[child_env.CHILD_MARKER_ENV] = os.environ[child_env.CHILD_MARKER_ENV]
+    if kind == "tpu" and world_size > 1:
+        for key, value in os.environ.items():
+            if key.startswith("TORCH_TPU_"):
+                env[key] = value
     if world_size > 1:
-        os.environ[_RAY_NOSET_TPU_ENV] = "1"
-        from torch.tpu import distributed as tpu_distributed
+        env["MASTER_ADDR"] = "localhost"
+        env["MASTER_PORT"] = str(master_port)
+    env.update(child_env.rank_env(spec, rank, rank))
+    return env
 
-        tpu_distributed.set_tpu_launch_env(nproc_per_node=world_size)
+
+@contextlib.contextmanager
+def _per_run_tmpdir(ram_root: str | None) -> Iterator[str]:
+    """Allocate a private (``0o700``) per-run ``TMPDIR``, export it, and remove it on exit."""
+    parent_dir = ram_root or os.environ.get("TMPDIR") or None
+    run_tmpdir = tempfile.mkdtemp(prefix="ssb-ray-tmp-", dir=parent_dir)
+    prev_tmpdir = os.environ.get("TMPDIR")
+    prev_cached_tempdir = tempfile.tempdir
+    os.environ["TMPDIR"] = run_tmpdir
+    tempfile.tempdir = None
+    try:
+        yield run_tmpdir
+    finally:
+        if prev_tmpdir is None:
+            os.environ.pop("TMPDIR", None)
+        else:
+            os.environ["TMPDIR"] = prev_tmpdir
+        tempfile.tempdir = prev_cached_tempdir
+        shutil.rmtree(run_tmpdir, ignore_errors=True)
 
 
 def ensure_ray_initialized(world_size: int | None = None) -> None:
-    """Initialize a local Ray cluster, bootstrapping TPU launch env if needed."""
+    """Initialize a local Ray cluster after scrubbing inherited rank/TPU env.
+
+    On TPU with ``world_size > 1``, ``RAY_EXPERIMENTAL_NOSET_TPU_VISIBLE_CHIPS=1``
+    is set before ``ray.init()`` so the raylet does not mask sibling chips from
+    TorchTPU multi-process workers. ``set_tpu_launch_env`` runs after ``ray.init()``
+    so SliceBuilder ports never collide with Ray daemon ephemeral ports.
+    """
     if ray.is_initialized():
         return
-    if accelerator.device_kind() == "tpu":
-        prepare_tpu_env(world_size if world_size is not None else 1)
+    ws = world_size if world_size is not None else 1
+    kind = accelerator.device_kind()
+    if kind == "tpu":
+        count = accelerator.local_device_count()
+        if ws > count:
+            raise ValueError(
+                f"world_size {ws} exceeds {count} "
+                f"{accelerator.accelerator_type()} devices"
+            )
+    spec = child_env.LaunchSpec(
+        kind=kind,
+        world_size=ws,
+        local_nprocs=ws,
+        active_nodes=1,
+    )
+    _apply_env(child_env.child_env(spec))
+    if kind == "tpu" and ws > 1:
+        os.environ[_RAY_NOSET_TPU_ENV] = "1"
+    else:
+        os.environ.pop(_RAY_NOSET_TPU_ENV, None)
     ray.init(
         address="local",
         include_dashboard=False,
@@ -92,31 +182,42 @@ def run_ray_workers(
     setup_method: str | None = None,
 ):
     """Spawn ``world_size`` Ray actors, optionally run setup, execute ``run_method``, and kill them."""
+    model_cache = cache_root()
     ensure_ray_initialized(world_size)
-    port = find_free_port()
+    kind = accelerator.device_kind()
     actor_options = dict(accelerator.ray_resources(world_size))
-    ram_root = _ram_staging_root()
-    if ram_root is not None:
-        # Checkpoint.as_directory() downloads into tempfile.gettempdir(); keep it off
-        # the boot disk. Every actor on the host shares it, so Ray's download lock
-        # still dedupes across ranks. Pin the model cache so actors still find the
-        # model staged under this process's temp dir.
+    port = find_free_port()
+    if kind == "tpu" and world_size > 1:
+        _configure_post_ray_tpu_env(world_size, port)
+    with _per_run_tmpdir(_ram_staging_root()) as run_tmpdir:
+        # Checkpoint.as_directory() downloads into tempfile.gettempdir(); keep it
+        # off the boot disk in a private per-run directory removed on exit. Every
+        # actor on the host shares run_tmpdir, so Ray's download lock still dedupes
+        # across ranks. Pin the model cache so actors still find the staged model.
         actor_options["runtime_env"] = {
-            "env_vars": {"TMPDIR": ram_root, MODEL_CACHE_DIR_ENV: cache_root()}
+            "env_vars": {
+                "TMPDIR": run_tmpdir,
+                MODEL_CACHE_DIR_ENV: model_cache,
+            }
         }
-    workers = []
-    try:
-        workers = [
-            worker_cls.options(**actor_options).remote(
-                rank, world_size, port, prefix, params
-            )
-            for rank in range(world_size)
-        ]
-        if setup_method is not None:
-            ray.get([getattr(w, setup_method).remote() for w in workers])
-        return ray.get([getattr(w, run_method).remote() for w in workers])
-    finally:
-        kill_actors(workers)
+        workers = []
+        try:
+            workers = [
+                worker_cls.options(**actor_options).remote(
+                    rank,
+                    world_size,
+                    port,
+                    prefix,
+                    params,
+                    _actor_rank_env(kind, world_size, rank, port),
+                )
+                for rank in range(world_size)
+            ]
+            if setup_method is not None:
+                ray.get([getattr(w, setup_method).remote() for w in workers])
+            return ray.get([getattr(w, run_method).remote() for w in workers])
+        finally:
+            kill_actors(workers)
 
 
 def run_subprocess_worker(

@@ -47,6 +47,9 @@ def reduce_durations(
     return durations
 
 
+_LOCAL_MASTER_ADDRS = ("localhost", "127.0.0.1", "::1")
+
+
 def setup_distributed_env(
     rank: int | None = None,
     world_size: int | None = None,
@@ -58,27 +61,32 @@ def setup_distributed_env(
     if rank is None:
         rank = int(os.environ["RANK"])
         local_rank = int(os.environ.get("LOCAL_RANK", str(rank)))
+        if world_size is None:
+            world_size = int(os.environ["WORLD_SIZE"])
+        master_addr = os.environ.get("MASTER_ADDR", "").strip()
+        if (
+            not master_addr or master_addr in _LOCAL_MASTER_ADDRS
+        ) and not os.environ.get("GLOO_SOCKET_IFNAME", "").strip():
+            os.environ["GLOO_SOCKET_IFNAME"] = "lo"
     else:
-        os.environ["RANK"] = str(rank)
+        if world_size is None:
+            raise ValueError("world_size is required when rank is provided")
+        if port is None:
+            raise ValueError("port is required when rank is provided")
         local_rank = rank
-        os.environ["LOCAL_RANK"] = str(local_rank)
-
-    if world_size is None:
-        world_size = int(os.environ["WORLD_SIZE"])
-    else:
-        os.environ["WORLD_SIZE"] = str(world_size)
-
-    if port is not None:
+        if world_size == 1 and accelerator.device_kind() == "tpu":
+            for key in ("RANK", "LOCAL_RANK", "WORLD_SIZE"):
+                os.environ.pop(key, None)
+        else:
+            os.environ["RANK"] = str(rank)
+            os.environ["LOCAL_RANK"] = str(local_rank)
+            os.environ["WORLD_SIZE"] = str(world_size)
+        os.environ["MASTER_ADDR"] = "localhost"
         os.environ["MASTER_PORT"] = str(port)
+        if not os.environ.get("GLOO_SOCKET_IFNAME", "").strip():
+            os.environ["GLOO_SOCKET_IFNAME"] = "lo"
 
-    master_addr = os.environ.get("MASTER_ADDR", "").strip() or "localhost"
-    os.environ["MASTER_ADDR"] = master_addr
-    if master_addr in ("localhost", "127.0.0.1", "::1"):
-        os.environ["GLOO_SOCKET_IFNAME"] = "lo"
-
-    bound_device = accelerator.bind_rank(
-        local_rank, global_rank=rank, world_size=world_size
-    )
+    bound_device = accelerator.bind_rank(local_rank)
     backend = accelerator.process_group_backend(world_size)
     dist.init_process_group(backend, rank=rank, world_size=world_size)
     return bound_device

@@ -1,9 +1,12 @@
 """Driver for Ray checkpoint load benchmark."""
 
+from __future__ import annotations
+
 import contextlib
 import os
 import shutil
 import time
+from collections.abc import Mapping
 
 import ray
 import ray.train
@@ -45,7 +48,17 @@ from gcsfs.tests.perf.subsystembenchmarks.checkpointing.ray_pytorch.common impor
 class RayCheckpointSetupWorker:
     """Ray Actor that creates the initial checkpoint on storage for load benchmarks."""
 
-    def __init__(self, rank, world_size, port, prefix, params):
+    def __init__(
+        self,
+        rank,
+        world_size,
+        port,
+        prefix,
+        params,
+        rank_env: Mapping[str, str] | None = None,
+    ):
+        if rank_env:
+            os.environ.update(rank_env)
         self.rank = rank
         self.world_size = world_size
         self.port = port
@@ -80,14 +93,25 @@ class RayCheckpointSetupWorker:
         finally:
             if local_dir and os.path.exists(local_dir):
                 shutil.rmtree(local_dir, ignore_errors=True)
-            dist.destroy_process_group()
+            if dist.is_initialized():
+                dist.destroy_process_group()
 
 
 @ray.remote(num_cpus=1)
 class RayCheckpointLoadWorker:
     """Ray Actor executing distributed checkpoint load operations."""
 
-    def __init__(self, rank, world_size, port, prefix, params):
+    def __init__(
+        self,
+        rank,
+        world_size,
+        port,
+        prefix,
+        params,
+        rank_env: Mapping[str, str] | None = None,
+    ):
+        if rank_env:
+            os.environ.update(rank_env)
         self.rank = rank
         self.world_size = world_size
         self.port = port
@@ -189,7 +213,8 @@ class RayCheckpointLoadWorker:
 
             return durations
         finally:
-            dist.destroy_process_group()
+            if dist.is_initialized():
+                dist.destroy_process_group()
 
 
 def run_ray_load(prefix, params):

@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import stat
 import sys
 import types
 from types import SimpleNamespace
@@ -17,6 +18,7 @@ pytest.importorskip("ray")
 
 from gcsfs.tests.perf.subsystembenchmarks._common import (  # noqa: E402
     accelerator,
+    child_env,
     launcher,
 )
 from gcsfs.tests.perf.subsystembenchmarks.checkpointing.model_staging import (  # noqa: E402
@@ -142,21 +144,37 @@ def test_drivers_run_inside_launcher_subprocess(monkeypatch):
     assert ops == ["save", "setup_load", "load"]
 
 
-@pytest.mark.parametrize("ram_root", ["/dev/shm", None])
-def test_run_ray_workers_sets_actor_tmpdir_and_kills_actors_in_finally(
-    monkeypatch, ram_root
-):
+@pytest.mark.parametrize("use_ram_root", [True, False])
+def test_ray_tmpdir_is_per_run_and_removed(monkeypatch, tmp_path, use_ram_root):
+    ram_root = str(tmp_path / "ramdisk") if use_ram_root else None
+    if ram_root is not None:
+        os.mkdir(ram_root)
+    fallback_tmp = str(tmp_path / "prev_tmp")
+    os.mkdir(fallback_tmp)
+    monkeypatch.setenv("TMPDIR", fallback_tmp)
+
     monkeypatch.setattr(common, "_ram_staging_root", lambda: ram_root)
     monkeypatch.setattr(common, "ensure_ray_initialized", lambda ws: None)
     monkeypatch.setattr(common, "find_free_port", lambda: 29500)
-    monkeypatch.setattr(accelerator, "ray_resources", lambda ws: {"num_gpus": 1.0})
+    monkeypatch.setattr(accelerator, "device_kind", lambda: "cuda")
+    monkeypatch.setattr(accelerator, "ray_resources", lambda ws: {"num_gpus": 0.5})
+    monkeypatch.setenv(child_env.CHILD_MARKER_ENV, "1")
 
-    killed = []
-    monkeypatch.setattr(common, "kill_actors", lambda workers: killed.extend(workers))
+    seen_tmpdirs: list[str] = []
+    tmpdir_alive_at_kill: list[bool] = []
+    killed: list[object] = []
+
+    def fake_kill(workers):
+        killed.extend(workers)
+        if seen_tmpdirs:
+            tmpdir_alive_at_kill.append(os.path.isdir(seen_tmpdirs[-1]))
+
+    monkeypatch.setattr(common, "kill_actors", fake_kill)
     monkeypatch.setattr(common.ray, "get", lambda refs: refs)
 
-    recorded = []
-    created = []
+    recorded_options: list[dict] = []
+    recorded_args: list[tuple] = []
+    created: list[object] = []
 
     class _Handle:
         def __getattr__(self, name):
@@ -164,31 +182,68 @@ def test_run_ray_workers_sets_actor_tmpdir_and_kills_actors_in_finally(
 
     class _FakeWorkerCls:
         def options(self, **kwargs):
-            recorded.append(kwargs)
+            recorded_options.append(kwargs)
 
             def _remote(*args):
+                recorded_args.append(args)
+                cur_tmpdir = os.environ.get("TMPDIR")
+                assert cur_tmpdir is not None
+                assert os.path.isdir(cur_tmpdir)
+                assert stat.S_IMODE(os.stat(cur_tmpdir).st_mode) == 0o700
+                if not seen_tmpdirs or seen_tmpdirs[-1] != cur_tmpdir:
+                    seen_tmpdirs.append(cur_tmpdir)
                 h = _Handle()
                 created.append(h)
                 return h
 
             return SimpleNamespace(remote=_remote)
 
+    expected_cache = cache_root()
     results = common.run_ray_workers(
         _FakeWorkerCls(), 2, "gs://b/ckpt", object(), run_method="go"
     )
     assert results == ["go", "go"]
     assert killed == created
-    if ram_root is None:
-        assert recorded == [{"num_gpus": 1.0}] * 2
-    else:
-        env_vars = {"TMPDIR": ram_root, MODEL_CACHE_DIR_ENV: cache_root()}
-        assert (
-            recorded == [{"num_gpus": 1.0, "runtime_env": {"env_vars": env_vars}}] * 2
-        )
+    assert tmpdir_alive_at_kill == [True]
+    assert len(seen_tmpdirs) == 1
+    first_tmpdir = seen_tmpdirs[0]
+    expected_parent = ram_root if use_ram_root else fallback_tmp
+    assert os.path.dirname(first_tmpdir) == expected_parent
+    assert os.path.basename(first_tmpdir).startswith("ssb-ray-tmp-")
+    assert first_tmpdir != expected_parent
+    assert not os.path.exists(first_tmpdir)
+    assert os.environ["TMPDIR"] == fallback_tmp
 
-    # Actors are still killed if ray.get raises.
+    expected_env_vars = {"TMPDIR": first_tmpdir, MODEL_CACHE_DIR_ENV: expected_cache}
+    assert (
+        recorded_options
+        == [{"num_gpus": 0.5, "runtime_env": {"env_vars": expected_env_vars}}] * 2
+    )
+    # Each actor receives its explicit rank_env as the 6th arg.
+    assert [a[5] for a in recorded_args] == [
+        {
+            child_env.CHILD_MARKER_ENV: "1",
+            "MASTER_ADDR": "localhost",
+            "MASTER_PORT": "29500",
+            "RANK": "0",
+            "LOCAL_RANK": "0",
+            "WORLD_SIZE": "2",
+        },
+        {
+            child_env.CHILD_MARKER_ENV: "1",
+            "MASTER_ADDR": "localhost",
+            "MASTER_PORT": "29500",
+            "RANK": "1",
+            "LOCAL_RANK": "1",
+            "WORLD_SIZE": "2",
+        },
+    ]
+
+    # A second run gets a fresh per-run TMPDIR, and cleanup still runs when ray.get fails.
     killed.clear()
     created.clear()
+    tmpdir_alive_at_kill.clear()
+    monkeypatch.delenv("TMPDIR", raising=False)
     monkeypatch.setattr(
         common.ray,
         "get",
@@ -199,28 +254,88 @@ def test_run_ray_workers_sets_actor_tmpdir_and_kills_actors_in_finally(
             _FakeWorkerCls(), 2, "gs://b/ckpt", object(), run_method="go"
         )
     assert killed == created
+    assert tmpdir_alive_at_kill == [True]
+    assert len(seen_tmpdirs) == 2
+    second_tmpdir = seen_tmpdirs[1]
+    assert second_tmpdir != first_tmpdir
+    assert not os.path.exists(second_tmpdir)
+    assert "TMPDIR" not in os.environ
 
 
-def test_tpu_bootstrap_calls_set_tpu_launch_env_before_ray_init(monkeypatch):
-    events = []
+def test_tpu_bootstrap_calls_ray_init_before_set_tpu_launch_env_and_forwards_rank_env(
+    monkeypatch, tmp_path
+):
+    assert not hasattr(common, "prepare_tpu_env")
+    events: list[tuple] = []
+
+    # Poison ambient env with inherited rank, stale TPU, and GKE multi-host vars.
     monkeypatch.delenv("RAY_EXPERIMENTAL_NOSET_TPU_VISIBLE_CHIPS", raising=False)
-    monkeypatch.delenv("TORCH_TPU_TOPOLOGY", raising=False)
+    monkeypatch.setenv("RANK", "0")
+    monkeypatch.setenv("LOCAL_RANK", "0")
+    monkeypatch.setenv("WORLD_SIZE", "1")
+    monkeypatch.setenv("MASTER_ADDR", "10.9.9.9")
+    monkeypatch.setenv("MASTER_PORT", "12345")
+    monkeypatch.setenv("TORCH_TPU_TOPOLOGY", "stale")
+    monkeypatch.setenv("TORCH_DEVICE_BACKEND_AUTOLOAD", "0")
+    monkeypatch.setenv("TPU_WORKER_HOSTNAMES", "pod-0,pod-1")
+    monkeypatch.setenv("JOB_COMPLETION_INDEX", "0")
+    monkeypatch.setenv(
+        accelerator._PROBED_ACCELERATOR_ENV,
+        json.dumps({"kind": "tpu", "count": 8, "name": "tpu7x"}),
+    )
 
     monkeypatch.setattr(accelerator, "device_kind", lambda: "tpu")
     monkeypatch.setattr(accelerator, "local_device_count", lambda: 8)
-    monkeypatch.setattr(common.ray, "is_initialized", lambda: False)
+    monkeypatch.setattr(common, "_ram_staging_root", lambda: str(tmp_path))
+
+    ray_started = False
+    monkeypatch.setattr(common.ray, "is_initialized", lambda: ray_started)
+
+    def fake_ray_init(**kwargs):
+        nonlocal ray_started
+        ray_started = True
+        events.append(
+            (
+                "ray.init",
+                kwargs.get("address"),
+                os.environ.get("RAY_EXPERIMENTAL_NOSET_TPU_VISIBLE_CHIPS"),
+                os.environ.get(child_env.CHILD_MARKER_ENV),
+                os.environ.get("RANK"),
+                os.environ.get("WORLD_SIZE"),
+                os.environ.get("MASTER_ADDR"),
+                os.environ.get("TORCH_TPU_TOPOLOGY"),
+                os.environ.get("TPU_WORKER_HOSTNAMES"),
+                os.environ.get("JOB_COMPLETION_INDEX"),
+                os.environ.get("TORCH_DEVICE_BACKEND_AUTOLOAD"),
+            )
+        )
+
+    monkeypatch.setattr(common.ray, "init", fake_ray_init)
+
+    def fake_find_free_port():
+        events.append(("find_free_port",))
+        return 29555
+
+    monkeypatch.setattr(common, "find_free_port", fake_find_free_port)
 
     fake_tpu_dist = types.ModuleType("torch.tpu.distributed")
 
-    def fake_set_tpu_launch_env(*, nproc_per_node):
+    def fake_set_tpu_launch_env(*, nnodes, nproc_per_node):
         events.append(
             (
                 "set_tpu_launch_env",
+                nnodes,
                 nproc_per_node,
                 os.environ.get("RAY_EXPERIMENTAL_NOSET_TPU_VISIBLE_CHIPS"),
+                os.environ.get("MASTER_ADDR"),
+                os.environ.get("MASTER_PORT"),
+                os.environ.get("TPU_WORKER_HOSTNAMES"),
             )
         )
-        os.environ["TORCH_TPU_TOPOLOGY"] = f"1x{nproc_per_node}"
+        os.environ["TORCH_TPU_TOPOLOGY"] = f"1,2,1,{nproc_per_node // 2}"
+        os.environ["TORCH_TPU_SLICEBUILDER_ADDRESSES"] = ",".join(
+            f"localhost:{35000 + i}" for i in range(nproc_per_node)
+        )
 
     fake_tpu_dist.set_tpu_launch_env = fake_set_tpu_launch_env
     fake_tpu = types.ModuleType("torch.tpu")
@@ -228,48 +343,123 @@ def test_tpu_bootstrap_calls_set_tpu_launch_env_before_ray_init(monkeypatch):
     monkeypatch.setitem(sys.modules, "torch.tpu", fake_tpu)
     monkeypatch.setitem(sys.modules, "torch.tpu.distributed", fake_tpu_dist)
 
+    actor_envs: list[dict[str, str]] = []
+    monkeypatch.setattr(common, "kill_actors", lambda workers: None)
+    monkeypatch.setattr(common.ray, "get", lambda refs: refs)
+
+    class _Handle:
+        def __getattr__(self, name):
+            return SimpleNamespace(remote=lambda: name)
+
+    class _FakeWorkerCls:
+        def options(self, **kwargs):
+            def _remote(rank, world_size, port, prefix, params, rank_env):
+                actor_envs.append(dict(rank_env))
+                return _Handle()
+
+            return SimpleNamespace(remote=_remote)
+
+    common.run_ray_workers(
+        _FakeWorkerCls(), 4, "gs://b/ckpt", object(), run_method="go"
+    )
+
+    # Spike S2 ordering: ray.init FIRST (scrubbed env + NOSET_TPU=1), THEN port & set_tpu_launch_env.
+    assert events == [
+        ("ray.init", "local", "1", "1", None, None, None, None, None, None, None),
+        ("find_free_port",),
+        ("set_tpu_launch_env", 1, 4, "1", "localhost", "29555", None),
+    ]
+    assert len(actor_envs) == 4
+    for rank, env in enumerate(actor_envs):
+        assert env["RANK"] == str(rank)
+        assert env["LOCAL_RANK"] == str(rank)
+        assert env["WORLD_SIZE"] == "4"
+        assert env["MASTER_ADDR"] == "localhost"
+        assert env["MASTER_PORT"] == "29555"
+        assert env[child_env.CHILD_MARKER_ENV] == "1"
+        assert env["TORCH_TPU_TOPOLOGY"] == "1,2,1,2"
+        assert (
+            env["TORCH_TPU_SLICEBUILDER_ADDRESSES"]
+            == "localhost:35000,localhost:35001,localhost:35002,localhost:35003"
+        )
+
+
+def test_tpu_single_rank_skips_set_tpu_launch_env_and_leaves_world_size_unset(
+    monkeypatch, tmp_path
+):
+    events = []
+    monkeypatch.setenv("RAY_EXPERIMENTAL_NOSET_TPU_VISIBLE_CHIPS", "1")
+    monkeypatch.setenv("WORLD_SIZE", "1")
+    monkeypatch.setenv("RANK", "0")
+    monkeypatch.setenv("TORCH_TPU_TOPOLOGY", "stale")
+    monkeypatch.setenv("TPU_WORKER_HOSTNAMES", "pod-0,pod-1")
+    monkeypatch.setenv(
+        accelerator._PROBED_ACCELERATOR_ENV,
+        json.dumps({"kind": "tpu", "count": 8, "name": "tpu7x"}),
+    )
+
+    monkeypatch.setattr(accelerator, "device_kind", lambda: "tpu")
+    monkeypatch.setattr(accelerator, "local_device_count", lambda: 8)
+    monkeypatch.setattr(common, "_ram_staging_root", lambda: str(tmp_path))
+    monkeypatch.setattr(common, "find_free_port", lambda: 29556)
+    monkeypatch.setattr(common, "kill_actors", lambda workers: None)
+    monkeypatch.setattr(common.ray, "get", lambda refs: refs)
+
+    ray_started = False
+    monkeypatch.setattr(common.ray, "is_initialized", lambda: ray_started)
+
     def fake_ray_init(**kwargs):
+        nonlocal ray_started
+        ray_started = True
         events.append(
             (
                 "ray.init",
                 kwargs.get("address"),
                 os.environ.get("RAY_EXPERIMENTAL_NOSET_TPU_VISIBLE_CHIPS"),
+                os.environ.get("WORLD_SIZE"),
                 os.environ.get("TORCH_TPU_TOPOLOGY"),
+                os.environ.get("TPU_WORKER_HOSTNAMES"),
             )
         )
 
     monkeypatch.setattr(common.ray, "init", fake_ray_init)
 
-    common.ensure_ray_initialized(4)
+    actor_envs: list[dict[str, str]] = []
 
-    assert events == [
-        ("set_tpu_launch_env", 4, "1"),
-        ("ray.init", "local", "1", "1x4"),
-    ]
+    class _Handle:
+        def __getattr__(self, name):
+            return SimpleNamespace(remote=lambda: name)
+
+    class _FakeWorkerCls:
+        def options(self, **kwargs):
+            def _remote(rank, world_size, port, prefix, params, rank_env):
+                actor_envs.append(dict(rank_env))
+                return _Handle()
+
+            return SimpleNamespace(remote=_remote)
+
+    common.run_ray_workers(
+        _FakeWorkerCls(), 1, "gs://b/ckpt", object(), run_method="go"
+    )
+
+    assert events == [("ray.init", "local", None, None, None, None)]
+    assert "RAY_EXPERIMENTAL_NOSET_TPU_VISIBLE_CHIPS" not in os.environ
+    assert "WORLD_SIZE" not in os.environ
+    assert len(actor_envs) == 1
+    assert actor_envs[0] == {child_env.CHILD_MARKER_ENV: "1"}
 
 
-def test_tpu_single_rank_skips_set_tpu_launch_env(monkeypatch):
-    events = []
-    monkeypatch.setenv("RAY_EXPERIMENTAL_NOSET_TPU_VISIBLE_CHIPS", "1")
-
-    monkeypatch.setattr(accelerator, "device_kind", lambda: "tpu")
-    monkeypatch.setattr(accelerator, "local_device_count", lambda: 8)
+def test_ensure_ray_initialized_rejects_world_size_above_tpu_count(monkeypatch):
     monkeypatch.setattr(common.ray, "is_initialized", lambda: False)
+    monkeypatch.setattr(accelerator, "device_kind", lambda: "tpu")
+    monkeypatch.setattr(accelerator, "local_device_count", lambda: 4)
     monkeypatch.setattr(
         common.ray,
         "init",
-        lambda **kwargs: events.append(
-            (
-                "ray.init",
-                kwargs.get("address"),
-                os.environ.get("RAY_EXPERIMENTAL_NOSET_TPU_VISIBLE_CHIPS"),
-            )
-        ),
+        lambda **kw: pytest.fail("ray.init must not run when world_size exceeds count"),
     )
-
-    common.ensure_ray_initialized(1)
-    assert events == [("ray.init", "local", None)]
-    assert "RAY_EXPERIMENTAL_NOSET_TPU_VISIBLE_CHIPS" not in os.environ
+    with pytest.raises(ValueError, match="exceeds 4 tpu devices"):
+        common.ensure_ray_initialized(8)
 
 
 @pytest.mark.parametrize(
@@ -560,3 +750,102 @@ def test_load_and_save_rounds_synchronize_before_end(monkeypatch):
         "upload",
         "perf_counter",
     ]
+
+
+def test_setup_worker_teardown_does_not_mask_error(monkeypatch):
+    class OriginalError(RuntimeError):
+        pass
+
+    destroyed: list[str] = []
+
+    def fail_uninitialized_destroy():
+        raise ValueError("Default process group has not been initialized")
+
+    monkeypatch.setattr(read_driver.dist, "is_initialized", lambda: False)
+    monkeypatch.setattr(
+        read_driver.dist, "destroy_process_group", fail_uninitialized_destroy
+    )
+    monkeypatch.setattr(
+        read_driver,
+        "setup_distributed_env",
+        lambda rank, ws, port: (_ for _ in ()).throw(OriginalError("init failed")),
+    )
+
+    params = _make_params(strategy="fsdp_sharded", world_size=2, dp=2, rounds=1)
+    setup_cls = read_driver.RayCheckpointSetupWorker.__ray_metadata__.modified_class
+    setup_worker = setup_cls(0, 2, 29500, "gs://b/ckpt", params)
+    with pytest.raises(OriginalError, match="init failed"):
+        setup_worker.setup_and_save()
+
+    # Load and save workers also guard teardown when process group is not initialized.
+    load_cls = read_driver.RayCheckpointLoadWorker.__ray_metadata__.modified_class
+    load_worker = load_cls(0, 2, 29500, "gs://b/ckpt", params)
+    load_worker.destination_ckpt = "b/ckpt/model.ckpt"
+    load_worker.arrow_fs = MagicMock()
+    monkeypatch.setattr(
+        read_driver.dist,
+        "broadcast_object_list",
+        lambda *a, **k: (_ for _ in ()).throw(OriginalError("load failed")),
+    )
+    with pytest.raises(OriginalError, match="load failed"):
+        load_worker.load_rounds()
+
+    monkeypatch.setattr(write_driver.dist, "is_initialized", lambda: False)
+    monkeypatch.setattr(
+        write_driver.dist, "destroy_process_group", fail_uninitialized_destroy
+    )
+    monkeypatch.setattr(
+        write_driver,
+        "stage_checkpoint_locally",
+        lambda *a, **k: (_ for _ in ()).throw(OriginalError("save failed")),
+    )
+    save_cls = write_driver.RayCheckpointSaveWorker.__ray_metadata__.modified_class
+    save_worker = save_cls(0, 2, 29501, "gs://b/ckpt", params)
+    save_worker.model = object()
+    save_worker.optimizer = object()
+    with pytest.raises(OriginalError, match="save failed"):
+        save_worker.save_rounds()
+
+    # When initialized, teardown still calls destroy_process_group().
+    monkeypatch.setattr(read_driver.dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(
+        read_driver.dist,
+        "destroy_process_group",
+        lambda: destroyed.append("destroyed"),
+    )
+    with pytest.raises(OriginalError, match="init failed"):
+        setup_worker.setup_and_save()
+    assert destroyed == ["destroyed"]
+
+
+@pytest.mark.parametrize(
+    "actor_attr, mod",
+    [
+        ("RayCheckpointSetupWorker", read_driver),
+        ("RayCheckpointLoadWorker", read_driver),
+        ("RayCheckpointSaveWorker", write_driver),
+    ],
+)
+def test_actors_apply_rank_env_in_init_overwriting_inherited_env(
+    monkeypatch, actor_attr, mod
+):
+    monkeypatch.setenv("RANK", "0")
+    monkeypatch.setenv("LOCAL_RANK", "0")
+    monkeypatch.setenv("WORLD_SIZE", "1")
+    monkeypatch.setenv("MASTER_ADDR", "10.9.9.9")
+
+    rank_env = {
+        "RANK": "3",
+        "LOCAL_RANK": "3",
+        "WORLD_SIZE": "4",
+        "MASTER_ADDR": "localhost",
+        "MASTER_PORT": "29555",
+        child_env.CHILD_MARKER_ENV: "1",
+        "TORCH_TPU_TOPOLOGY": "1,2,1,2",
+    }
+    params = _make_params(strategy="fsdp_sharded", world_size=4, dp=4, rounds=1)
+    worker_cls = getattr(mod, actor_attr).__ray_metadata__.modified_class
+    worker_cls(3, 4, 29555, "gs://b/ckpt", params, rank_env)
+
+    for key, val in rank_env.items():
+        assert os.environ[key] == val
