@@ -35,7 +35,7 @@ def validate_bucket_prefix(
     if len(prefix) > max_len:
         raise ValueError(
             f"bucket prefix {prefix!r} is {len(prefix)} chars; "
-            f"must be at most {max_len} chars to leave room for the random suffix"
+            f"must be at most {max_len} chars to leave room for the suffix"
         )
     if not _BUCKET_PREFIX_RE.fullmatch(prefix):
         raise ValueError(
@@ -154,6 +154,17 @@ def _delete(fs, name, spec=None):
         fs.rmdir(name)
 
 
+def _is_owned_already_exists_409(exc: BaseException) -> bool:
+    """Return True when ``exc`` is a GCS 409 for a bucket already owned by this caller."""
+    from gcsfs.retry import HttpError
+
+    return (
+        isinstance(exc, HttpError)
+        and (exc.code == 409 or str(exc.code) == "409")
+        and "you already own it" in str(exc).lower()
+    )
+
+
 @contextlib.contextmanager
 def case_bucket(spec, case_id, *, fs=None, deterministic: bool = False):
     """Create this case's bucket, yield its corpus prefix, delete it on the way out."""
@@ -163,7 +174,20 @@ def case_bucket(spec, case_id, *, fs=None, deterministic: bool = False):
 
         fs = gcsfs.GCSFileSystem(project=spec.project)
     name = case_bucket_name(spec.prefix, case_id, deterministic=deterministic)
-    fs.mkdir(name, location=spec.location, **bucket_kwargs(spec))
+    try:
+        fs.mkdir(name, location=spec.location, **bucket_kwargs(spec))
+    except Exception as exc:
+        if not (deterministic and _is_owned_already_exists_409(exc)):
+            raise
+        if fs.ls(name, detail=False, refresh=True):
+            raise RuntimeError(
+                f"bucket gs://{name} from a previous attempt still exists and is "
+                "non-empty; use a fresh --bucket-prefix"
+            ) from exc
+        logging.warning(
+            "adopting empty owned deterministic benchmark bucket gs://%s after 409",
+            name,
+        )
     try:
         if is_rapid_cache:
             rapid_cache.create(

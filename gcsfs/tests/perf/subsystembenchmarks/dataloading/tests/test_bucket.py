@@ -1,7 +1,10 @@
 import re
+from unittest.mock import create_autospec
 
 import pytest
 
+import gcsfs
+from gcsfs.retry import HttpError
 from gcsfs.tests.perf.subsystembenchmarks.dataloading import bucket
 
 
@@ -308,3 +311,133 @@ def test_rcu_case_creates_its_cache_and_disables_it_on_the_way_out(monkeypatch):
     ]
     assert fs.removed == [f"{name}/"]
     assert fs.rmdirs == [name]
+
+
+_CLOUDBUILD_SWEEP_RE = re.compile(
+    r"^gcsfs-ci-ssb-(ci|regional|zonal|hns|rapid_cache_cold|rapid_cache_warm|"
+    r"standard_rcu_z|standard_rcu_warm|standard_rcu_cold|"
+    r"hns_rcu_z|hns_rcu_warm|hns_rcu_cold)-[0-9a-f]{8}-"
+)
+
+
+@pytest.mark.parametrize("deterministic", [True, False])
+def test_case_bucket_name_preserves_underscore_prefix(deterministic):
+    prefix = "gcsfs-ci-ssb-hns_rcu_warm-62b31d50"
+    name = bucket.case_bucket_name(prefix, "case1", deterministic=deterministic)
+    assert name.startswith(f"{prefix}-")
+    assert _CLOUDBUILD_SWEEP_RE.match(name)
+    assert len(name) <= 63
+
+
+@pytest.mark.parametrize("deterministic", [True, False])
+@pytest.mark.parametrize(
+    "bad_prefix, expected_rule",
+    [
+        ("Bad.Prefix", "lowercase"),
+        ("-x", "start with a-z or 0-9"),
+        ("", "must not be empty"),
+        ("a" * 60, "at most 54 chars"),
+    ],
+)
+def test_case_bucket_name_rejects_invalid_prefix(
+    deterministic, bad_prefix, expected_rule
+):
+    with pytest.raises(ValueError, match=expected_rule):
+        bucket.case_bucket_name(bad_prefix, "case1", deterministic=deterministic)
+
+
+def test_case_bucket_adopts_empty_owned_bucket_on_409():
+    spec = _spec()
+    expected_name = bucket.case_bucket_name(
+        spec.prefix, "load-gpt2", deterministic=True
+    )
+    fs = create_autospec(gcsfs.GCSFileSystem, instance=True)
+    fs.mkdir.side_effect = HttpError(
+        {
+            "code": 409,
+            "message": (
+                "Your previous request to create the named bucket succeeded "
+                "and you already own it."
+            ),
+        }
+    )
+    fs.ls.return_value = []
+
+    with bucket.case_bucket(spec, "load-gpt2", fs=fs, deterministic=True) as prefix:
+        assert prefix == f"gs://{expected_name}/data/"
+        fs.ls.assert_called_once_with(expected_name, detail=False, refresh=True)
+        fs.rm.assert_not_called()
+        fs.rmdir.assert_not_called()
+
+    fs.rm.assert_called_once_with(f"{expected_name}/", recursive=True)
+    fs.rmdir.assert_called_once_with(expected_name)
+
+
+def test_case_bucket_409_non_empty_raises_actionable():
+    spec = _spec()
+    expected_name = bucket.case_bucket_name(
+        spec.prefix, "load-gpt2", deterministic=True
+    )
+    fs = create_autospec(gcsfs.GCSFileSystem, instance=True)
+    fs.mkdir.side_effect = HttpError(
+        {
+            "code": 409,
+            "message": (
+                "Your previous request to create the named bucket succeeded "
+                "and you already own it."
+            ),
+        }
+    )
+    fs.ls.return_value = [f"{expected_name}/data/ckpt.pt"]
+
+    with pytest.raises(RuntimeError, match="use a fresh --bucket-prefix"):
+        with bucket.case_bucket(spec, "load-gpt2", fs=fs, deterministic=True):
+            pytest.fail("non-empty 409 bucket must not be yielded")
+
+    fs.ls.assert_called_once_with(expected_name, detail=False, refresh=True)
+    fs.rm.assert_not_called()
+    fs.rmdir.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "deterministic, error_response",
+    [
+        (
+            False,
+            {
+                "code": 409,
+                "message": (
+                    "Your previous request to create the named bucket succeeded "
+                    "and you already own it."
+                ),
+            },
+        ),
+        (
+            True,
+            {
+                "code": 409,
+                "message": (
+                    "Sorry, that name is not available. Please try a different one."
+                ),
+            },
+        ),
+        (
+            True,
+            {"code": 500, "message": "Internal error"},
+        ),
+    ],
+)
+def test_case_bucket_reraises_when_409_not_adopted(deterministic, error_response):
+    spec = _spec()
+    err = HttpError(error_response)
+    fs = create_autospec(gcsfs.GCSFileSystem, instance=True)
+    fs.mkdir.side_effect = err
+
+    with pytest.raises(HttpError) as exc_info:
+        with bucket.case_bucket(spec, "load-gpt2", fs=fs, deterministic=deterministic):
+            pytest.fail("bucket error must not be swallowed")
+
+    assert exc_info.value is err
+    fs.ls.assert_not_called()
+    fs.rm.assert_not_called()
+    fs.rmdir.assert_not_called()
