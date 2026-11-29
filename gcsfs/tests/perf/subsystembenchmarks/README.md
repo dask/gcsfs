@@ -242,6 +242,7 @@ When running a multi-node job (`--nodes` > 1 or inherited `GCSFS_SUBSYSTEM_NODES
 | `GCSFS_SUBSYSTEM_NODE_RANK` | 0-based rank of this node (`0` is the leader; required when `GCSFS_SUBSYSTEM_NODES > 1`). |
 | `GCSFS_SUBSYSTEM_LEADER_ADDR` | Hostname or IP address of rank 0 for c10d rendezvous (required when `GCSFS_SUBSYSTEM_NODES > 1`). |
 | `GCSFS_SUBSYSTEM_RDZV_PORT` | Base TCP port for c10d rendezvous (defaults to `29400`; incremented per multi-node launch). |
+| `SSB_IMAGE` | Container image of the benchmark pod; recorded as `ssb_image` in the results JSON `machine_info` when set. |
 | `GCSFS_SUBSYSTEM_ACCELERATOR_MODEL` | Accelerator model label for reporting metadata (for example `NVIDIA H200` or `tpu7x`); defaults to the device kind, and CPU runs report `none`. |
 | `GCSFS_SUBSYSTEM_TPU_SLICE_TOPOLOGY` | TPU slice topology for multi-node TPU `torchrun` launches (forwarded to `TORCH_TPU_TOPOLOGY`). |
 | `GCSFS_SUBSYSTEM_TPU_SLICE_ADDRESSES` | Comma-separated TPU slicebuilder addresses for multi-node TPU `torchrun` launches (forwarded to `TORCH_TPU_SLICEBUILDER_ADDRESSES`). |

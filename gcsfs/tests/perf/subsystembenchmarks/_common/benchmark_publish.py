@@ -11,6 +11,9 @@ import types
 
 from gcsfs.tests.perf.subsystembenchmarks._common import accelerator, env, placement
 
+# Container image of GKE benchmark pods (set by the GKE chart).
+IMAGE_ENV = "SSB_IMAGE"
+
 
 def pytest_benchmark_update_machine_info(config, machine_info):
     """Stamp the general environment facts attached to benchmark output."""
@@ -20,9 +23,11 @@ def pytest_benchmark_update_machine_info(config, machine_info):
     machine_info["machine_type"] = env.machine_type()
     machine_info["python_version"] = env.python_version()
     machine_info["group"] = os.environ.get(placement.GROUP_ENV, "")
-    # Only node-aware launchers (run.py --nodes) report nodes; CPU rows match main.
+    # Only accelerator launchers set these; CPU VM output stays identical to main.
     if placement.job_nodes() is not None:
         machine_info["nodes"] = placement.job_nodes()
+    if os.environ.get(IMAGE_ENV):
+        machine_info["ssb_image"] = os.environ[IMAGE_ENV]
 
 
 def publish_round_stats(benchmark, round_durations):

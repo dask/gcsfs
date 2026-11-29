@@ -121,6 +121,20 @@ def test_publish_case_metadata_omits_nodes_without_nodes_flag(monkeypatch):
     assert bench_one.extra_info["nodes"] == 1
 
 
+def test_machine_info_records_image_only_when_set(monkeypatch):
+    monkeypatch.setenv(accelerator.DEVICE_ENV, "cpu")
+    monkeypatch.delenv(placement.NODES_ENV, raising=False)
+    monkeypatch.delenv(benchmark_publish.IMAGE_ENV, raising=False)
+    info = {}
+    benchmark_publish.pytest_benchmark_update_machine_info(None, info)
+    assert "ssb_image" not in info and "nodes" not in info
+
+    monkeypatch.setenv(benchmark_publish.IMAGE_ENV, "example.com/ssb@sha256:abc")
+    info = {}
+    benchmark_publish.pytest_benchmark_update_machine_info(None, info)
+    assert info["ssb_image"] == "example.com/ssb@sha256:abc"
+
+
 def test_schema_has_nodes_column():
     root = pathlib.Path(__file__).resolve().parents[5]
     schema_path = (
