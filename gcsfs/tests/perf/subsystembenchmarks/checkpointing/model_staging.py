@@ -9,18 +9,52 @@ import hashlib
 import json
 import os
 import shutil
+import stat
 import tempfile
 from collections.abc import Iterator
 
 import gcsfs
 
 MODEL_CACHE_DIR_ENV = "GCSFS_SUBSYSTEM_MODEL_CACHE_DIR"
+_DEFAULT_CACHE_ROOT = "~/.cache/gcsfs-subsystembenchmarks"
 _INDEX_FILE = "model.safetensors.index.json"
 
 
+def _validate_owned_dir(path: str, *, label: str, allow_missing: bool = False) -> bool:
+    """Verify ``path`` is a real directory owned by the current uid."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        if allow_missing:
+            return False
+        raise
+    if stat.S_ISLNK(st.st_mode):
+        raise ValueError(f"{label} must not be a symlink: {path}")
+    if not stat.S_ISDIR(st.st_mode):
+        raise ValueError(f"{label} is not a directory: {path}")
+    if st.st_uid != os.getuid():
+        raise PermissionError(
+            f"{label} {path} is owned by uid {st.st_uid}, expected {os.getuid()}"
+        )
+    return True
+
+
 def cache_root() -> str:
-    """Return the directory holding staged ``gs://`` models."""
-    return os.environ.get(MODEL_CACHE_DIR_ENV, "").strip() or tempfile.gettempdir()
+    """Return the private directory holding staged ``gs://`` models and locks."""
+    override = os.environ.get(MODEL_CACHE_DIR_ENV, "").strip()
+    root = os.path.expanduser(override or _DEFAULT_CACHE_ROOT)
+    root = root.rstrip(os.sep) or os.sep
+    parent = os.path.dirname(root)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    try:
+        os.mkdir(root, 0o700)
+    except FileExistsError:
+        pass
+    else:
+        os.chmod(root, 0o700)
+    _validate_owned_dir(root, label="Model cache root")
+    return root
 
 
 def model_dir(model_id: str) -> str:
@@ -87,15 +121,43 @@ def _is_staged(path: str) -> bool:
     )
 
 
+def _lock_path(model_id: str) -> str:
+    if model_id.startswith("gs://"):
+        return f"{model_dir(model_id)}.lock"
+    key = (
+        os.path.realpath(model_id) if os.path.exists(model_id) else model_id.rstrip("/")
+    )
+    digest = hashlib.sha256(key.encode()).hexdigest()[:16]
+    return os.path.join(cache_root(), f"local-{digest}.lock")
+
+
 @contextlib.contextmanager
-def _exclusive_lock(lock_path: str) -> Iterator[None]:
-    """Hold an exclusive ``flock`` on ``lock_path`` (created ``0o600``)."""
+def model_lock(model_id: str) -> Iterator[None]:
+    """Hold an exclusive ``flock`` for ``model_id`` under ``cache_root()``."""
+    lock_path = _lock_path(model_id)
     fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    locked = False
     try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Model lock path is not a regular file: {lock_path}")
+        if st.st_uid != os.getuid():
+            raise PermissionError(
+                f"Model lock file {lock_path} is owned by uid {st.st_uid}, "
+                f"expected {os.getuid()}"
+            )
+        os.fchmod(fd, 0o600)
         fcntl.flock(fd, fcntl.LOCK_EX)
+        locked = True
         yield
     finally:
-        os.close(fd)
+        if locked:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
+        else:
+            os.close(fd)
 
 
 def _download(fs: gcsfs.GCSFileSystem, prefix: str, dest_dir: str) -> None:
@@ -117,6 +179,43 @@ def _download(fs: gcsfs.GCSFileSystem, prefix: str, dest_dir: str) -> None:
         fs.get(rpaths, lpaths)
 
 
+def _stage_model_locked(model_id: str) -> str:
+    """Stage ``model_id`` assuming the caller already holds ``model_lock(model_id)``."""
+    target_dir = model_dir(model_id)
+    if not model_id.startswith("gs://"):
+        if not _is_staged(target_dir):
+            raise FileNotFoundError(f"no safetensors in {target_dir}")
+        return target_dir
+
+    exists = _validate_owned_dir(
+        target_dir, label="Model staging target", allow_missing=True
+    )
+    if exists and _is_staged(target_dir):
+        return target_dir
+
+    parent = os.path.dirname(target_dir)
+    tmp_dir = tempfile.mkdtemp(prefix=f".{os.path.basename(target_dir)}.", dir=parent)
+    try:
+        _download(
+            gcsfs.GCSFileSystem(),
+            model_id.removeprefix("gs://").rstrip("/"),
+            tmp_dir,
+        )
+        if not _is_staged(tmp_dir):
+            raise FileNotFoundError(f"no safetensors in {model_id}")
+        # Only an incomplete earlier attempt can be here; holding the lock means
+        # no other stager is writing it.
+        if _validate_owned_dir(
+            target_dir, label="Model staging target", allow_missing=True
+        ):
+            shutil.rmtree(target_dir)
+        os.replace(tmp_dir, target_dir)
+    except BaseException:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        raise
+    return target_dir
+
+
 def stage_model(model_id: str) -> str:
     """Return a local directory with ``model_id``'s config and safetensors weights.
 
@@ -125,36 +224,10 @@ def stage_model(model_id: str) -> str:
     host), and the download goes to a temporary directory that is renamed into place,
     so a complete entry is never modified.
     """
-    target_dir = model_dir(model_id)
     if not model_id.startswith("gs://"):
-        if not _is_staged(target_dir):
-            raise FileNotFoundError(f"no safetensors in {target_dir}")
-        return target_dir
-
-    parent = os.path.dirname(target_dir)
-    os.makedirs(parent, exist_ok=True)
-    with _exclusive_lock(f"{target_dir}.lock"):
-        if _is_staged(target_dir):
-            return target_dir
-        tmp_dir = tempfile.mkdtemp(
-            prefix=f".{os.path.basename(target_dir)}.", dir=parent
-        )
-        try:
-            _download(
-                gcsfs.GCSFileSystem(),
-                model_id.removeprefix("gs://").rstrip("/"),
-                tmp_dir,
-            )
-            if not _is_staged(tmp_dir):
-                raise FileNotFoundError(f"no safetensors in {model_id}")
-            # Only an incomplete earlier attempt can be here; holding the lock means
-            # no other stager is writing it.
-            shutil.rmtree(target_dir, ignore_errors=True)
-            os.replace(tmp_dir, target_dir)
-        except BaseException:
-            shutil.rmtree(tmp_dir, ignore_errors=True)
-            raise
-    return target_dir
+        return _stage_model_locked(model_id)
+    with model_lock(model_id):
+        return _stage_model_locked(model_id)
 
 
 def stage_gcs_model(model_id: str) -> str:

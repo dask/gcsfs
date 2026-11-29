@@ -44,7 +44,10 @@ class DummyModel(L.LightningModule):
 
         # setup() staged a gs:// model; model_dir() is its local copy.
         self.llama = transformers.AutoModelForCausalLM.from_pretrained(
-            model_dir(params.model_id), dtype=torch.bfloat16, use_cache=False
+            model_dir(params.model_id),
+            dtype=torch.bfloat16,
+            use_cache=False,
+            local_files_only=params.model_id.startswith("gs://"),
         )
 
         # Freeze the giant model's parameters to avoid CPU compute and OOMs.

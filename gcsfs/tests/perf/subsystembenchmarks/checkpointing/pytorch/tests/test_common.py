@@ -1,3 +1,4 @@
+import contextlib
 import json
 from types import SimpleNamespace
 
@@ -6,6 +7,9 @@ import torch
 
 pytest.importorskip("transformers")
 
+from gcsfs.tests.perf.subsystembenchmarks.checkpointing import (  # noqa: E402
+    model_staging,
+)
 from gcsfs.tests.perf.subsystembenchmarks.checkpointing.pytorch import (  # noqa: E402
     common,
 )
@@ -48,10 +52,28 @@ def test_warm_up_touches_storage_then_synchronizes(tmp_path, monkeypatch):
 def test_prepare_rejects_bad_layouts_before_staging_and_ensures_canonical(
     tmp_path, tiny_models, monkeypatch
 ):
-    staged = []
-    canonicalized = []
-    monkeypatch.setattr(common, "stage_model", staged.append)
-    monkeypatch.setattr(common, "ensure_canonical_weights", canonicalized.append)
+    monkeypatch.setenv(model_staging.MODEL_CACHE_DIR_ENV, str(tmp_path / "cache"))
+    events = []
+    real_lock = common.model_lock
+
+    @contextlib.contextmanager
+    def spy_lock(mid):
+        with real_lock(mid):
+            events.append(("lock_enter", mid))
+            try:
+                yield
+            finally:
+                events.append(("lock_exit", mid))
+
+    monkeypatch.setattr(common, "model_lock", spy_lock)
+    monkeypatch.setattr(
+        common, "_stage_model_locked", lambda mid: events.append(("stage", mid))
+    )
+    monkeypatch.setattr(
+        common,
+        "ensure_canonical_weights",
+        lambda mid: events.append(("canonical", mid)),
+    )
     driver = common.DCPDriver()
     fsdp = Layout("fsdp", world_size=2, data_parallel_size=2)
     tp = Layout("tp", world_size=2, tensor_parallel_size=2)
@@ -69,12 +91,15 @@ def test_prepare_rejects_bad_layouts_before_staging_and_ensures_canonical(
     for layouts in ((tp,), (fsdp, tp)):
         with pytest.raises(ValueError, match="MoE"):
             driver.prepare(olmoe, *layouts)
-    assert staged == []
-    assert canonicalized == []
+    assert events == []
 
     driver.prepare(olmoe, fsdp, fsdp)
-    assert staged == [tiny_models["olmoe"]]
-    assert canonicalized == [tiny_models["olmoe"]]
+    assert events == [
+        ("lock_enter", tiny_models["olmoe"]),
+        ("stage", tiny_models["olmoe"]),
+        ("canonical", tiny_models["olmoe"]),
+        ("lock_exit", tiny_models["olmoe"]),
+    ]
 
 
 def test_is_checkpoint_file():

@@ -20,7 +20,8 @@ from gcsfs.tests.perf.subsystembenchmarks.checkpointing._dist import (
 )
 from gcsfs.tests.perf.subsystembenchmarks.checkpointing.driver import CheckpointDriver
 from gcsfs.tests.perf.subsystembenchmarks.checkpointing.model_staging import (
-    stage_model,
+    _stage_model_locked,
+    model_lock,
 )
 from gcsfs.tests.perf.subsystembenchmarks.checkpointing.pytorch.model import (
     build,
@@ -140,8 +141,9 @@ class DCPDriver(CheckpointDriver):
         meta_model = build_model(params.model_id)
         for layout in set(layouts):
             check_model_layout(meta_model, layout)
-        stage_model(params.model_id)
-        ensure_canonical_weights(params.model_id)
+        with model_lock(params.model_id):
+            _stage_model_locked(params.model_id)
+            ensure_canonical_weights(params.model_id)
 
     def is_checkpoint_file(self, path: str) -> bool:
         return path.endswith((".distcp", ".metadata"))

@@ -170,7 +170,10 @@ def load_benchmark_model(params):
 
     # The driver's setup() staged a gs:// model; model_dir() is its local copy.
     payload = transformers.AutoModelForCausalLM.from_pretrained(
-        model_dir(params.model_id), dtype=torch.bfloat16, use_cache=False
+        model_dir(params.model_id),
+        dtype=torch.bfloat16,
+        use_cache=False,
+        local_files_only=params.model_id.startswith("gs://"),
     )
 
     for p in payload.parameters():
