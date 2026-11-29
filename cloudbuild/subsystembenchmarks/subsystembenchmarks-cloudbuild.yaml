@@ -19,14 +19,12 @@ substitutions:
   _GKE_CLUSTER_PROJECT: ""  # required when _ACCELERATOR is gpu or tpu
   _GKE_CLUSTER_LOCATION: ""  # cluster region/zone for get-credentials; required for gpu/tpu
   _GKE_NAMESPACE: "default"  # target Kubernetes namespace
-  _GKE_ENDPOINT: "default"  # default | internal-ip | dns
-  _GKE_QUEUE: ""  # optional Kueue LocalQueue label
+  _GKE_QUEUE: ""  # optional Kueue LocalQueue label (recommended for gpu)
+  _GKE_SERVICE_ACCOUNT: ""  # Kubernetes service account for TPU pods; required for tpu
   _TPU_PRIORITY: "low"  # medium | low | very-low
   _TPU_DURATION: "180"  # declared-duration-minutes pod label on TPU
-  _TPU_PLACEMENT_POLICY: ""  # required when a multi-node TPU release is launched
-  _MAX_CASES_PER_RELEASE: ""  # optional batch cap per JobSet (exact case IDs)
-  _MAX_CONCURRENT_RELEASES: "1"  # max concurrent GKE releases
-  _GKE_DEADLINE_SECONDS: "16200"  # overall queueing + run deadline (default 270m < 5h build timeout)
+  _TPU_PLACEMENT_POLICY: ""  # optional placement policy for multi-node TPU releases
+  _MAX_CASES_PER_RELEASE: ""  # optional override of the derived TPU batch size (exact case IDs)
   _GCSFS_REPO: "https://github.com/fsspec/gcsfs.git"  # repo cloned by GKE pods at COMMIT_SHA
 
 steps:
@@ -161,6 +159,8 @@ steps:
       - "COMMIT_SHA=${COMMIT_SHA}"
       - "_INFRA_PREFIX=${_INFRA_PREFIX}"
       - "_ZONE=${_ZONE}"
+      - "_GROUP=${_GROUP}"
+      - "_BUCKET_TYPE=${_BUCKET_TYPE}"
       - "_MODE=${_MODE}"
       - "_HF_TOKEN=${_HF_TOKEN}"
       - "_ACCELERATOR=${_ACCELERATOR}"
@@ -168,14 +168,12 @@ steps:
       - "_GKE_CLUSTER_PROJECT=${_GKE_CLUSTER_PROJECT}"
       - "_GKE_CLUSTER_LOCATION=${_GKE_CLUSTER_LOCATION}"
       - "_GKE_NAMESPACE=${_GKE_NAMESPACE}"
-      - "_GKE_ENDPOINT=${_GKE_ENDPOINT}"
       - "_GKE_QUEUE=${_GKE_QUEUE}"
+      - "_GKE_SERVICE_ACCOUNT=${_GKE_SERVICE_ACCOUNT}"
       - "_TPU_PRIORITY=${_TPU_PRIORITY}"
       - "_TPU_DURATION=${_TPU_DURATION}"
       - "_TPU_PLACEMENT_POLICY=${_TPU_PLACEMENT_POLICY}"
       - "_MAX_CASES_PER_RELEASE=${_MAX_CASES_PER_RELEASE}"
-      - "_MAX_CONCURRENT_RELEASES=${_MAX_CONCURRENT_RELEASES}"
-      - "_GKE_DEADLINE_SECONDS=${_GKE_DEADLINE_SECONDS}"
       - "_GCSFS_REPO=${_GCSFS_REPO}"
     args:
       - "-c"
@@ -260,9 +258,7 @@ steps:
         source /workspace/gke_vars.env
         mkdir -p /workspace/.kube
         export KUBECONFIG=/workspace/.kube/config
-        bash cloudbuild/subsystembenchmarks/scripts/gke-tools.sh
-        export PATH="/workspace/.ssb-tools:$$PATH"
-        CTX=$$(bash cloudbuild/subsystembenchmarks/scripts/gke-credentials.sh "$$GKE_CLUSTER" "$$GKE_CLUSTER_PROJECT" "$$GKE_CLUSTER_LOCATION" "$$GKE_ENDPOINT")
+        CTX=$$(bash cloudbuild/subsystembenchmarks/scripts/gke-credentials.sh "$$GKE_CLUSTER" "$$GKE_CLUSTER_PROJECT" "$$GKE_CLUSTER_LOCATION")
         bash cloudbuild/subsystembenchmarks/scripts/gke-cleanup.sh \
           --kube-context "$$CTX" \
           --namespace "$$GKE_NAMESPACE" \
@@ -388,7 +384,7 @@ steps:
     waitFor: ["create-vm", "create-buckets", "generate-ssh-key"]
 
   # 5b. Run the subsystem benchmark group on a shared GKE GPU/TPU cluster.
-  - name: "python:3.12-slim"
+  - name: "gcr.io/google.com/cloudsdktool/cloud-sdk"
     id: "run-subsystembenchmarks-gke"
     allowFailure: true
     entrypoint: "bash"
@@ -400,9 +396,11 @@ steps:
         if [[ -f /workspace/FAILED ]]; then echo "Skipping: previous step failed"; exit 0; fi
         record_failure() { echo "run-subsystembenchmarks-gke" >> /workspace/FAILED; }
         trap 'record_failure' ERR
+        # The gcloud image ships no python3 venv support; run-gke.sh needs it to list cases.
+        DEBIAN_FRONTEND=noninteractive apt-get update -qq
+        DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends python3-venv >/dev/null
         mkdir -p /workspace/.kube
         export KUBECONFIG=/workspace/.kube/config
-        bash cloudbuild/subsystembenchmarks/scripts/gke-tools.sh
         bash cloudbuild/subsystembenchmarks/scripts/gke-run.sh
     waitFor: ["create-buckets", "cleanup-leaked-gke"]
 
@@ -439,9 +437,7 @@ steps:
         source /workspace/gke_vars.env
         mkdir -p /workspace/.kube
         export KUBECONFIG=/workspace/.kube/config
-        bash cloudbuild/subsystembenchmarks/scripts/gke-tools.sh || true
-        export PATH="/workspace/.ssb-tools:$$PATH"
-        CTX=$$(bash cloudbuild/subsystembenchmarks/scripts/gke-credentials.sh "$$GKE_CLUSTER" "$$GKE_CLUSTER_PROJECT" "$$GKE_CLUSTER_LOCATION" "$$GKE_ENDPOINT" || true)
+        CTX=$$(bash cloudbuild/subsystembenchmarks/scripts/gke-credentials.sh "$$GKE_CLUSTER" "$$GKE_CLUSTER_PROJECT" "$$GKE_CLUSTER_LOCATION" || true)
         if [ -n "$$CTX" ]; then
           bash cloudbuild/subsystembenchmarks/scripts/gke-cleanup.sh \
             --kube-context "$$CTX" \

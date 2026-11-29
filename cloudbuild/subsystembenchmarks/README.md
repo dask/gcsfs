@@ -152,14 +152,12 @@ and the normalized override are published with every result row.
 | `_GKE_CLUSTER_PROJECT` | empty | Project owning `_GKE_CLUSTER` (required for `gpu`/`tpu`). |
 | `_GKE_CLUSTER_LOCATION` | empty | Region or zone of `_GKE_CLUSTER` for `get-credentials` (required for `gpu`/`tpu`; `_ZONE` must be in its region). |
 | `_GKE_NAMESPACE` | `default` | Target Kubernetes namespace for Helm releases and pods. |
-| `_GKE_ENDPOINT` | `default` | Cluster control-plane connection mode: `default` (public), `internal-ip`, or `dns` (`--dns-endpoint`). |
-| `_GKE_QUEUE` | empty | Optional Kueue LocalQueue label (`kueue.x-k8s.io/queue-name`). |
+| `_GKE_QUEUE` | empty | Optional Kueue LocalQueue label (`kueue.x-k8s.io/queue-name`). Set it for GPU clusters whose Kueue only manages labeled jobs. |
+| `_GKE_SERVICE_ACCOUNT` | empty | Kubernetes service account TPU pods run as (Workload Identity); required for `tpu`. GPU pods use the node service account. |
 | `_TPU_PRIORITY` | `low` | TPU Kueue priority class (`medium`, `low`, or `very-low`). |
 | `_TPU_DURATION` | `180` | TPU `declared-duration-minutes` pod label. |
-| `_TPU_PLACEMENT_POLICY` | empty | `cloud.google.com/placement-policy-name` value; required when a multi-node TPU release is launched. |
-| `_MAX_CASES_PER_RELEASE` | empty | Split each node count's selected cases into batches of at most N exact case IDs (useful for TPU groups under the Kueue duration limit). |
-| `_MAX_CONCURRENT_RELEASES` | `1` | Maximum concurrent GKE Helm releases per build. |
-| `_GKE_DEADLINE_SECONDS` | `16200` | Overall queueing + run deadline in seconds (default 270 min, below the 5 h build timeout). |
+| `_TPU_PLACEMENT_POLICY` | empty | Optional `cloud.google.com/placement-policy-name` for multi-node TPU releases (leave empty when the cluster injects one). |
+| `_MAX_CASES_PER_RELEASE` | empty | Override the TPU batch size, which is otherwise derived from `_TPU_DURATION` so each release stays under the queue time limit. |
 | `_GCSFS_REPO` | `https://github.com/fsspec/gcsfs.git` | Git repository cloned by GKE pods at `COMMIT_SHA`. |
 
 `PROJECT_ID`, `LOCATION`, `BUILD_ID`, `BRANCH_NAME`, and `COMMIT_SHA` are Cloud
@@ -515,9 +513,17 @@ when triggered with `_ACCELERATOR=gpu` or `_ACCELERATOR=tpu` (for example from
 Terraform triggers and Cloud Scheduler jobs):
 
 - CPU-only VM steps no-op; GKE steps (`init-gke-variables`,
-  `cleanup-leaked-gke`, `run-subsystembenchmarks-gke`, `cleanup-gke`) validate
-  inputs, install pinned `gcloud`/`kubectl`/`helm`, fetch cluster credentials,
-  run `scripts/run-gke.sh`, and clean up releases by build ID.
+  `cleanup-leaked-gke`, `run-subsystembenchmarks-gke`, `cleanup-gke`) run on the
+  `cloud-sdk` image. They validate inputs, install the SHA-pinned Helm shared
+  with macrobenchmarks (`cloudbuild/macrobenchmarks/scripts/lib.sh`), fetch
+  cluster credentials through the DNS endpoint, run `scripts/run-gke.sh`, and
+  uninstall the build's releases (foreground cascade) by build ID.
+- `init-gke-variables` fails fast on misconfiguration, before any setup: a
+  missing cluster or (for `tpu`) `_GKE_SERVICE_ACCOUNT`, `_GROUP` set to the
+  Lightning group on `tpu`, and, for zonal and cache bucket types, a `_ZONE`
+  that is not one of the cluster's node locations.
+- The run deadline is derived from the build start: the 5 h build timeout minus
+  the time already spent minus 20 minutes reserved for cleanup.
 - Case buckets are created in the build's `PROJECT_ID` with the same
   `BUCKET_PREFIX` so the existing `delete-buckets` and `cleanup-leaked-resources`
   steps cover GPU/TPU runs unchanged.
@@ -529,14 +535,14 @@ Terraform triggers and Cloud Scheduler jobs):
   set so pods clone the exact revision under test.
 - **Additional one-time access for Cloud Build GKE triggers:**
   - Trigger service account: `roles/container.developer` on
-    `<gpu-cluster-project>` and `<tpu-cluster-project>`, plus network
-    reachability from `cloud-build-worker-pool` to the cluster control planes
-    (adjust `_GKE_ENDPOINT` to `internal-ip` or `dns` if needed).
-  - GPU/TPU pod identities: `roles/storage.admin` conditioned on
-    `<_INFRA_PREFIX>-*` buckets in `<build-project>`, object write on
-    `gs://<_INFRA_PREFIX>-run-results`, `roles/monitoring.viewer` in
-    `<build-project>`, and `roles/storage.objectViewer` on the model weight
-    buckets.
+    `<gpu-cluster-project>` and `<tpu-cluster-project>` (it includes
+    `container.clusters.connect` for the DNS endpoint).
+  - Pod identities (the GPU node pool's service account, and the Google
+    service account that `_GKE_SERVICE_ACCOUNT` maps to for TPU):
+    `roles/storage.admin` conditioned on `<_INFRA_PREFIX>-*` buckets in
+    `<build-project>`, object write on `gs://<_INFRA_PREFIX>-run-results`,
+    `roles/monitoring.viewer` in `<build-project>`, and
+    `roles/storage.objectViewer` on the model weight buckets.
 
 ```bash
 gcloud builds triggers create manual \
@@ -546,7 +552,7 @@ gcloud builds triggers create manual \
   --repo-type=<GITHUB|CLOUD_SOURCE_REPOSITORIES> \
   --branch=main \
   --build-config=cloudbuild/subsystembenchmarks/subsystembenchmarks-cloudbuild.yaml \
-  --substitutions=_ACCELERATOR=tpu,_INFRA_PREFIX=gcsfs-subsystembench,_ZONE=<tpu-zone>,_GROUP=checkpointing/pytorch_save,_GKE_CLUSTER=<tpu-cluster>,_GKE_CLUSTER_PROJECT=<tpu-cluster-project>,_GKE_CLUSTER_LOCATION=<tpu-region>,_TPU_PLACEMENT_POLICY=<tpu-placement-policy>,_MAX_CASES_PER_RELEASE=4
+  --substitutions=_ACCELERATOR=tpu,_INFRA_PREFIX=gcsfs-subsystembench,_ZONE=<tpu-zone>,_GROUP=checkpointing/pytorch_save,_GKE_CLUSTER=<tpu-cluster>,_GKE_CLUSTER_PROJECT=<tpu-cluster-project>,_GKE_CLUSTER_LOCATION=<tpu-region>,_GKE_SERVICE_ACCOUNT=<kubernetes-service-account>
 ```
 
 ### Cleanup

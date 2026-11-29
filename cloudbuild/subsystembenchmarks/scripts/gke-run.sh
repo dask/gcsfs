@@ -4,15 +4,23 @@ set -euo pipefail
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 REPO_ROOT=$(cd "${SCRIPT_DIR}/../../.." && pwd)
 
-TOOLS_DIR="${SSB_TOOLS_DIR:-/workspace/.ssb-tools}"
-if [[ -d "$TOOLS_DIR" ]]; then
-  export PATH="${TOOLS_DIR}:${PATH}"
-fi
+# Matches `timeout:` in subsystembenchmarks-cloudbuild.yaml. The run stops early
+# enough to leave CLEANUP_RESERVE_SECONDS for the cleanup steps.
+BUILD_TIMEOUT_SECONDS=18000
+CLEANUP_RESERVE_SECONDS=1200
 
 BUILD_VARS="${SSB_BUILD_VARS:-/workspace/build_vars.env}"
 GKE_VARS="${SSB_GKE_VARS:-/workspace/gke_vars.env}"
+# shellcheck source=/dev/null
 source "$BUILD_VARS"
+# shellcheck source=/dev/null
 source "$GKE_VARS"
+
+# Shared, SHA-pinned Helm installer; it only updates PATH in this shell, which
+# run-gke.sh inherits.
+# shellcheck source=../../macrobenchmarks/scripts/lib.sh
+source "${REPO_ROOT}/cloudbuild/macrobenchmarks/scripts/lib.sh"
+install_helm
 
 if [[ "${SSB_SKIP_VENV_SETUP:-0}" != "1" ]]; then
   VENV_DIR="${SSB_VENV_DIR:-/tmp/ssb-gke-venv}"
@@ -27,7 +35,7 @@ if [[ "${SSB_SKIP_VENV_SETUP:-0}" != "1" ]]; then
     export SETUPTOOLS_SCM_PRETEND_VERSION="0.0.0"
   fi
 
-  # Install CPU PyTorch wheels + group requirements so pytest --collect-only
+  # Install CPU PyTorch wheels + group requirements so `run.py --list-cases`
   # can import benchmark modules without downloading multi-GB CUDA wheels.
   PIP_INDEX_URL="https://download.pytorch.org/whl/cpu" \
     PIP_EXTRA_INDEX_URL="https://pypi.org/simple" \
@@ -40,8 +48,14 @@ if [[ "${SSB_SKIP_VENV_SETUP:-0}" != "1" ]]; then
   export SSB_PYTHON="${VENV_DIR}/bin/python"
 fi
 
+DEADLINE_SECONDS=$(( BUILD_TIMEOUT_SECONDS - CLEANUP_RESERVE_SECONDS - ($(date +%s) - BUILD_START_EPOCH) ))
+if (( DEADLINE_SECONDS <= 0 )); then
+  echo "ERROR: no time left before the build timeout to run benchmarks" >&2
+  exit 1
+fi
+
 KUBE_CONTEXT=$(bash "${SCRIPT_DIR}/gke-credentials.sh" \
-  "$GKE_CLUSTER" "$GKE_CLUSTER_PROJECT" "$GKE_CLUSTER_LOCATION" "$GKE_ENDPOINT")
+  "$GKE_CLUSTER" "$GKE_CLUSTER_PROJECT" "$GKE_CLUSTER_LOCATION")
 
 RUN_GKE="${SSB_RUN_GKE_SCRIPT:-${SCRIPT_DIR}/run-gke.sh}"
 ARGS=(
@@ -64,8 +78,7 @@ ARGS=(
   --require-amplification
   --priority "$TPU_PRIORITY"
   --duration "$TPU_DURATION"
-  --max-concurrent "$MAX_CONCURRENT_RELEASES"
-  --deadline-seconds "$GKE_DEADLINE_SECONDS"
+  --deadline-seconds "$DEADLINE_SECONDS"
 )
 
 if [[ -n "${FILTER:-}" ]]; then
@@ -82,6 +95,9 @@ if [[ -n "${REQUIREMENTS_OVERRIDE:-}" ]]; then
 fi
 if [[ -n "${GKE_QUEUE:-}" ]]; then
   ARGS+=(--queue-name "$GKE_QUEUE")
+fi
+if [[ -n "${GKE_SERVICE_ACCOUNT:-}" ]]; then
+  ARGS+=(--service-account "$GKE_SERVICE_ACCOUNT")
 fi
 if [[ -n "${TPU_PLACEMENT_POLICY:-}" ]]; then
   ARGS+=(--tpu-placement-policy "$TPU_PLACEMENT_POLICY")
