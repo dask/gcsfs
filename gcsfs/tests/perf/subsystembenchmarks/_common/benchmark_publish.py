@@ -20,7 +20,9 @@ def pytest_benchmark_update_machine_info(config, machine_info):
     machine_info["machine_type"] = env.machine_type()
     machine_info["python_version"] = env.python_version()
     machine_info["group"] = os.environ.get(placement.GROUP_ENV, "")
-    machine_info["nodes"] = placement.job_nodes() or 1
+    # Only node-aware launchers (run.py --nodes) report nodes; CPU rows match main.
+    if placement.job_nodes() is not None:
+        machine_info["nodes"] = placement.job_nodes()
 
 
 def publish_round_stats(benchmark, round_durations):
@@ -120,7 +122,6 @@ def publish_case_metadata(benchmark, params, window_start, window_end):
     benchmark.extra_info.update(
         {
             "workload_implementation": params.framework,
-            "nodes": _timed_phase_nodes(params),
             "gcs_bucket_name": params.bucket_name,
             "bucket_type": params.bucket_type,
             "measurement_round_count": params.rounds,
@@ -130,6 +131,8 @@ def publish_case_metadata(benchmark, params, window_start, window_end):
             "measurement_window_end_unix_seconds": int(window_end),
         }
     )
+    if placement.job_nodes() is not None:
+        benchmark.extra_info["nodes"] = _timed_phase_nodes(params)
 
 
 def pytest_benchmark_generate_json(config, benchmarks, machine_info, commit_info):

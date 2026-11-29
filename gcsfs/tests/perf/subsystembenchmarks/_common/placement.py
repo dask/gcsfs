@@ -202,10 +202,23 @@ def plan_world_size(
     return result
 
 
+def _cpu_skip_reason(params) -> str | None:
+    """Return main's CPU width skip, or None.
+
+    Only DCP cases (``MULTI_NODE``) skip above ``CPU_MAX_RANKS``; Lightning clamps
+    its own ranks and Ray/dataloading ranks are not capped on CPU.
+    """
+    n = params.max_world_size()
+    if getattr(params, "MULTI_NODE", False) and n > accelerator.CPU_MAX_RANKS:
+        return f"needs {n} ranks, run has 1x{accelerator.CPU_MAX_RANKS}"
+    return None
+
+
 def select(cases) -> list:
     """Filter cases by ``job_nodes()`` and wrap each as a pytest.param with skip marks.
 
-    Devices per node are resolved only when a case needs them.
+    A CPU run without ``--nodes`` keeps main's per-group skips. Devices per node
+    are resolved only when a case needs them.
     """
     import pytest
 
@@ -221,6 +234,11 @@ def select(cases) -> list:
 
     selected = []
     for case in cases:
+        if accel == "cpu" and nodes is None and not listing:
+            reason = _cpu_skip_reason(case)
+            marks = (pytest.mark.skip(reason=reason),) if reason else ()
+            selected.append(pytest.param(case, id=case.name, marks=marks))
+            continue
         dpn = 1 if is_host_only(case) else per_node()
         result = plan(case, accel, dpn, nodes)
         if nodes is not None:

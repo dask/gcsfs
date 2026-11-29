@@ -308,14 +308,9 @@ def main(argv=None):
     os.makedirs(results_dir, exist_ok=True)
 
     rc, csv_path = cli.run_suite(suite_dir, results_dir, filter_expr=args.filter)
-    if rc == pytest.ExitCode.NO_TESTS_COLLECTED:
-        configured_nodes = placement.job_nodes()
-        if configured_nodes is not None:
-            logging.error(
-                "no cases need %s node(s) in %s", configured_nodes, args.group
-            )
-        else:
-            logging.error("no benchmark cases collected by group %s", args.group)
+    configured_nodes = placement.job_nodes()
+    if rc == pytest.ExitCode.NO_TESTS_COLLECTED and configured_nodes is not None:
+        logging.error("no cases need %s node(s) in %s", configured_nodes, args.group)
         raise SystemExit(2)
     node_group = nodes.NodeGroup.from_env()
     if node_group is not None and not node_group.is_leader:

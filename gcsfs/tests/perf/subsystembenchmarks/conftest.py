@@ -27,19 +27,23 @@ multiprocessing.set_start_method("spawn", force=True)
 CASES_ENV = placement.CASES_ENV
 
 
+def _is_empty_parameter_set(item) -> bool:
+    skip = item.get_closest_marker("skip")
+    reason = (skip.kwargs.get("reason", "") if skip is not None else "") or ""
+    return reason.startswith("got empty parameter set")
+
+
 @pytest.hookimpl(trylast=True)
 def pytest_collection_modifyitems(config, items):
-    """Drop synthetic empty-parametrize items and enforce exact --cases selection."""
+    """Enforce exact --cases selection; with --nodes, drop empty-parametrize items.
+
+    Under --nodes a node with no matching case must collect nothing (run.py exits
+    2); without it collection matches main.
+    """
     if not config.getoption("--run-benchmarks", default=False):
         return
-    kept = []
-    for item in items:
-        skip = item.get_closest_marker("skip")
-        reason = (skip.kwargs.get("reason", "") if skip is not None else "") or ""
-        if reason.startswith("got empty parameter set"):
-            continue
-        kept.append(item)
-    items[:] = kept
+    if placement.job_nodes() is not None:
+        items[:] = [item for item in items if not _is_empty_parameter_set(item)]
 
     raw_cases = os.environ.get(CASES_ENV, "").strip()
     if raw_cases:

@@ -5,6 +5,7 @@ import re
 import subprocess
 import sys
 import time
+import types
 from unittest import mock
 
 import pytest
@@ -102,6 +103,46 @@ def test_run_logs_inherited_nodes_when_no_tests_collected(
             )
     assert exc.value.code == 2
     assert "no cases need 3 node(s)" in caplog.text
+
+
+def test_run_without_nodes_keeps_main_exit_code_when_nothing_collected(
+    monkeypatch, tmp_path
+):
+    from gcsfs.tests.perf.subsystembenchmarks._common import placement
+
+    monkeypatch.delenv(placement.NODES_ENV, raising=False)
+    monkeypatch.setattr(run.cli, "run_suite", lambda *a, **kw: (5, None))
+    with pytest.raises(SystemExit) as exc:
+        run.main(
+            ["--group=dataloading/huggingface_datasets", f"--results-dir={tmp_path}"]
+            + _REQUIRED
+        )
+    assert exc.value.code == 5
+
+
+@pytest.mark.parametrize("nodes_env, kept", [(None, 2), ("1", 1)])
+def test_conftest_drops_empty_parameter_sets_only_with_nodes(
+    monkeypatch, nodes_env, kept
+):
+    from gcsfs.tests.perf.subsystembenchmarks import conftest as ssb_conftest
+    from gcsfs.tests.perf.subsystembenchmarks._common import placement
+
+    if nodes_env is None:
+        monkeypatch.delenv(placement.NODES_ENV, raising=False)
+    else:
+        monkeypatch.setenv(placement.NODES_ENV, nodes_env)
+    monkeypatch.delenv(placement.CASES_ENV, raising=False)
+
+    def item(reason):
+        mark = types.SimpleNamespace(kwargs={"reason": reason})
+        return types.SimpleNamespace(
+            get_closest_marker=lambda name: mark if reason else None
+        )
+
+    items = [item("got empty parameter set ['params']"), item("")]
+    config = types.SimpleNamespace(getoption=lambda *a, **kw: True)
+    ssb_conftest.pytest_collection_modifyitems(config, items)
+    assert len(items) == kept
 
 
 def test_parse_args_rejects_negative_amplification_wait(capsys):
@@ -889,7 +930,7 @@ def test_main_fails_when_every_case_is_skipped_for_capacity(tmp_path, caplog):
             run.main(
                 [
                     "--group=dataloading/webdataset",
-                    "--device=cpu",
+                    "--device=cuda",
                     "--devices-per-node=1",
                     "--sweep-axes=baseline",
                     f"--results-dir={tmp_path}",

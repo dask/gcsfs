@@ -260,6 +260,23 @@ def test_no_width_skip_on_cpu_up_to_16(on_cpu):
     )
 
 
+def test_cpu_select_without_nodes_keeps_main_rules(on_cpu, monkeypatch):
+    # Even an explicit devices-per-node does not cap CPU cases without --nodes.
+    monkeypatch.setenv(placement.DEVICES_PER_NODE_ENV, "4")
+    monkeypatch.setattr(
+        placement, "plan", lambda *a, **kw: pytest.fail("CPU must not use planner")
+    )
+    cases = [
+        _case("ray32", 32),
+        _case("dcp16", 16, multi_node=True),
+        _case("dcp32", 32, multi_node=True),
+    ]
+    marks = {p.id: p.marks for p in placement.select(cases)}
+    assert marks["ray32"] == () and marks["dcp16"] == ()
+    (skip,) = marks["dcp32"]
+    assert skip.mark.kwargs["reason"] == "needs 32 ranks, run has 1x16"
+
+
 def test_select_keeps_only_matching_nodes(on_cpu, monkeypatch):
     monkeypatch.setenv(placement.NODES_ENV, "2")
     monkeypatch.setenv(placement.DEVICES_PER_NODE_ENV, "8")
@@ -293,10 +310,14 @@ def test_list_cases_dcp_group_nodes(monkeypatch):
     assert _node_counts(suite_dir, filter_expr="pp-hsdp-tp") == [2]
 
 
-def test_machine_info_records_nodes(on_cpu, monkeypatch):
+def test_machine_info_records_nodes_only_with_nodes_flag(on_cpu, monkeypatch):
     info = {}
     benchmark_publish.pytest_benchmark_update_machine_info(None, info)
-    assert info["nodes"] == 1
+    assert "nodes" not in info
+    monkeypatch.setenv(placement.NODES_ENV, "1")
+    info1 = {}
+    benchmark_publish.pytest_benchmark_update_machine_info(None, info1)
+    assert info1["nodes"] == 1
     monkeypatch.setenv(placement.NODES_ENV, "2")
     info2 = {}
     benchmark_publish.pytest_benchmark_update_machine_info(None, info2)

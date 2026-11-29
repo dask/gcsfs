@@ -1,5 +1,6 @@
 import json
 import pathlib
+import types
 
 import pytest
 
@@ -117,8 +118,23 @@ def test_reshard_rows_all_set_source_and_load_rows_never_do():
         assert "-from-" not in c.name
 
 
-def test_ws16_rows_skip_on_8_rank_host(monkeypatch):
+def test_cpu_select_keeps_main_rank_cap(monkeypatch):
+    # CPU without --nodes: every ws<=16 DCP row runs, as on main.
     monkeypatch.setenv(placement.DEVICES_PER_NODE_ENV, "8")
+    for group, (cls, path) in GROUP_SPECS.items():
+        params = placement.select(cls(path).generate_cases())
+        assert len(params) == 12 and not [p for p in params if p.marks], group
+
+    wide = types.SimpleNamespace(
+        name="wide", MULTI_NODE=True, max_world_size=lambda: 32, host_only=lambda: False
+    )
+    (param,) = placement.select([wide])
+    (mark,) = param.marks
+    assert mark.mark.kwargs["reason"] == "needs 32 ranks, run has 1x16"
+
+
+def test_ws16_rows_skip_on_8_gpu_host(monkeypatch):
+    fake_device(monkeypatch, "cuda", 8)
     expected_skipped = {
         "save": "save-llama_3_1_8b-pp-hsdp-tp-pp2dpr2dp2tp2-ws16-reg",
         "load": "load-llama_3_1_8b-pp-hsdp-tp-pp2dpr2dp2tp2-ws16-reg",
@@ -426,7 +442,7 @@ def test_placement_plan_cuda_capacity(monkeypatch):
         active_nodes=2, local_nprocs=8, devices_needed=8
     )
 
-    monkeypatch.setenv(placement.DEVICES_PER_NODE_ENV, "8")
+    fake_device(monkeypatch, "cuda", 8)
     (ws16_param,) = placement.select([ws16])
     assert ws16_param.marks[0].mark.kwargs["reason"] == "needs 16 devices; host has 8"
 
@@ -442,7 +458,7 @@ def test_placement_plan_cuda_capacity(monkeypatch):
         active_nodes=1, local_nprocs=8, devices_needed=8
     )
 
-    monkeypatch.setenv(placement.DEVICES_PER_NODE_ENV, "4")
+    fake_device(monkeypatch, "cuda", 4)
     (reshard_param,) = placement.select([reshard])
     assert reshard_param.marks[0].mark.kwargs["reason"] == "needs 8 devices; host has 4"
 

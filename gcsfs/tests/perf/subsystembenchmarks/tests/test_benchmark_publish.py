@@ -97,17 +97,20 @@ def test_publish_case_metadata_sets_nodes(monkeypatch):
     assert bench_stub.extra_info["nodes"] == 1
 
 
-def test_publish_case_metadata_reports_one_node_on_single_node_job(monkeypatch):
+def test_publish_case_metadata_omits_nodes_without_nodes_flag(monkeypatch):
     monkeypatch.setenv(accelerator.DEVICE_ENV, "cpu")
     monkeypatch.setenv(placement.DEVICES_PER_NODE_ENV, "8")
 
-    # Unset NODES_ENV -> single-node run always publishes nodes == 1.
+    # Unset NODES_ENV (CPU VM runs) -> rows carry no nodes column, as on main.
     monkeypatch.delenv(placement.NODES_ENV, raising=False)
     bench_unset = types.SimpleNamespace(extra_info={}, group=None)
     benchmark_publish.publish_case_metadata(
         bench_unset, _case_params(world_size=16), 100.0, 200.0
     )
-    assert bench_unset.extra_info["nodes"] == 1
+    assert "nodes" not in bench_unset.extra_info
+    info = {}
+    benchmark_publish.pytest_benchmark_update_machine_info(None, info)
+    assert "nodes" not in info
 
     # Explicit NODES_ENV=1 -> single-node run publishes nodes == 1.
     monkeypatch.setenv(placement.NODES_ENV, "1")
