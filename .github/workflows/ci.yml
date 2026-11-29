@@ -121,22 +121,24 @@ jobs:
           cache: pip
           cache-dependency-path: |
             gcsfs/tests/perf/subsystembenchmarks/requirements-cpu.txt
-            gcsfs/tests/perf/subsystembenchmarks/dataloading/huggingface_datasets/requirements.txt
-            gcsfs/tests/perf/subsystembenchmarks/dataloading/webdataset/requirements.txt
-            gcsfs/tests/perf/subsystembenchmarks/dataloading/ray_data/requirements.txt
             gcsfs/tests/perf/subsystembenchmarks/checkpointing/pytorch/requirements-common.txt
+            gcsfs/tests/perf/subsystembenchmarks/*/*/requirements.txt
       - name: Install subsystem benchmark dependencies
-        # Resolve dependencies together to catch version conflicts.
+        # Resolve group requirements together to catch version conflicts, then
+        # install local editable gcsfs last so its floors win over framework caps.
         run: |
+          req_args=(-r gcsfs/tests/perf/subsystembenchmarks/requirements-cpu.txt)
+          if [ -f gcsfs/tests/perf/subsystembenchmarks/checkpointing/pytorch/requirements-common.txt ]; then
+            req_args+=(-r gcsfs/tests/perf/subsystembenchmarks/checkpointing/pytorch/requirements-common.txt)
+          fi
+          shopt -s nullglob
+          for req in gcsfs/tests/perf/subsystembenchmarks/*/*/requirements.txt; do
+            req_args+=(-r "$req")
+          done
+          python -m pip install "${req_args[@]}"
           python -m pip install -e .
-          python -m pip install \
-            -r gcsfs/tests/perf/subsystembenchmarks/requirements-cpu.txt \
-            -r gcsfs/tests/perf/subsystembenchmarks/dataloading/huggingface_datasets/requirements.txt \
-            -r gcsfs/tests/perf/subsystembenchmarks/dataloading/webdataset/requirements.txt \
-            -r gcsfs/tests/perf/subsystembenchmarks/dataloading/ray_data/requirements.txt \
-            -r gcsfs/tests/perf/subsystembenchmarks/checkpointing/pytorch/requirements-common.txt
       - name: Run subsystem benchmark unit tests
-        run: pytest gcsfs/tests/perf/subsystembenchmarks --run-benchmarks-infra
+        run: pytest gcsfs/tests/perf/_common gcsfs/tests/perf/subsystembenchmarks --run-benchmarks-infra
 
   adk-macrobenchmark-unit-tests:
     name: ADK macrobenchmark unit tests

@@ -10,6 +10,7 @@ import itertools
 import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import textwrap
@@ -724,3 +725,160 @@ def test_setup_and_run_ci_install_cpu_torch_and_gcsfs_last():
         )
     ).read()
     assert '-r "$SSB/requirements-cpu.txt"' in ci_text
+
+
+# --- GitHub Actions CI workflow (.github/workflows/ci.yml) ---------------------------
+
+_GITHUB_CI = os.path.join(_REPO_ROOT, ".github", "workflows", "ci.yml")
+
+
+def _github_ci_job(job_name):
+    with open(_GITHUB_CI) as f:
+        workflow = yaml.safe_load(f)
+    return workflow["jobs"][job_name]
+
+
+def _expected_ci_requirements():
+    ssb_rel = "gcsfs/tests/perf/subsystembenchmarks"
+    expected = {f"{ssb_rel}/requirements-cpu.txt"}
+    common_req = f"{ssb_rel}/checkpointing/pytorch/requirements-common.txt"
+    if os.path.isfile(os.path.join(_REPO_ROOT, common_req)):
+        expected.add(common_req)
+    for group in run.discover_groups():
+        expected.add(f"{ssb_rel}/{group}/requirements.txt")
+    return expected
+
+
+def test_ci_installs_every_group_requirements(tmp_path):
+    job = _github_ci_job("subsystembenchmark-unit-tests")
+    steps = job["steps"]
+    expected = _expected_ci_requirements()
+    group_glob = "gcsfs/tests/perf/subsystembenchmarks/*/*/requirements.txt"
+
+    # 1. cache-dependency-path covers every expected requirements file via the group glob.
+    (setup_py_step,) = [
+        s for s in steps if str(s.get("uses", "")).startswith("actions/setup-python@")
+    ]
+    cache_patterns = [
+        line.strip()
+        for line in setup_py_step["with"]["cache-dependency-path"].splitlines()
+        if line.strip()
+    ]
+    assert group_glob in cache_patterns
+    cached_paths = {
+        os.path.relpath(match, _REPO_ROOT).replace(os.sep, "/")
+        for pattern in cache_patterns
+        for match in glob.glob(os.path.join(_REPO_ROOT, pattern))
+        if os.path.isfile(match)
+    }
+    assert expected <= cached_paths, sorted(expected - cached_paths)
+
+    # 2. Install step uses the group glob, is valid bash, installs every requirements file,
+    # and runs `pip install -e .` after all requirements.
+    (install_step,) = [s for s in steps if "pip install" in str(s.get("run", ""))]
+    install_script = install_step["run"]
+    assert group_glob in install_script
+    subprocess.run(["bash", "-n"], input=install_script, text=True, check=True)
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    calls_file = tmp_path / "pip_calls.jsonl"
+    calls_file.touch()
+
+    fake_python = bin_dir / "python"
+    fake_python.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, sys\n"
+        'with open(os.environ["PIP_CALLS"], "a") as f:\n'
+        '    f.write(json.dumps(sys.argv[1:]) + "\\n")\n'
+    )
+    fake_python.chmod(0o755)
+    fake_pip = bin_dir / "pip"
+    fake_pip.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, sys\n"
+        'with open(os.environ["PIP_CALLS"], "a") as f:\n'
+        '    f.write(json.dumps(["-m", "pip", *sys.argv[1:]]) + "\\n")\n'
+    )
+    fake_pip.chmod(0o755)
+
+    env = {
+        "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        "PIP_CALLS": str(calls_file),
+    }
+    subprocess.run(
+        ["bash", "-eo", "pipefail", "-c", install_script],
+        cwd=_REPO_ROOT,
+        env=env,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+    install_items = []
+    for line in calls_file.read_text().splitlines():
+        argv = json.loads(line)
+        if argv[:3] != ["-m", "pip", "install"]:
+            continue
+        i = 3
+        while i < len(argv):
+            tok = argv[i]
+            if tok in ("-r", "--requirement", "-e", "--editable") and i + 1 < len(argv):
+                flag = "-r" if tok in ("-r", "--requirement") else "-e"
+                install_items.append((flag, argv[i + 1]))
+                i += 2
+            else:
+                i += 1
+
+    req_indices = {
+        os.path.normpath(val).replace(os.sep, "/"): idx
+        for idx, (flag, val) in enumerate(install_items)
+        if flag == "-r"
+    }
+    missing = sorted(expected - set(req_indices))
+    assert not missing, f"CI install step missing requirements: {missing}"
+
+    editable_indices = [
+        idx
+        for idx, (flag, val) in enumerate(install_items)
+        if flag == "-e" and val == "."
+    ]
+    assert (
+        editable_indices
+    ), f"CI install step never ran `pip install -e .`: {install_items}"
+    first_editable = min(editable_indices)
+    last_req = max(req_indices[path] for path in expected)
+    assert first_editable > last_req, (
+        "`pip install -e .` must run after all requirements files "
+        f"(editable idx={first_editable}, last req idx={last_req})"
+    )
+
+
+def test_ci_runs_common_and_subsystem_tests():
+    job = _github_ci_job("subsystembenchmark-unit-tests")
+    (pytest_step,) = [s for s in job["steps"] if "pytest" in str(s.get("run", ""))]
+    run_text = re.sub(r"\\\n", " ", pytest_step["run"])
+    pytest_cmds = [
+        shlex.split(line)
+        for line in run_text.splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+    matching = [
+        cmd
+        for cmd in pytest_cmds
+        if cmd and (cmd[0] == "pytest" or cmd[:3] == ["python", "-m", "pytest"])
+    ]
+    assert matching, f"no pytest invocation found in step: {run_text!r}"
+
+    def _has_target(cmd, target):
+        return any(arg.rstrip("/") == target for arg in cmd)
+
+    assert any(
+        "--run-benchmarks-infra" in cmd
+        and _has_target(cmd, "gcsfs/tests/perf/_common")
+        and _has_target(cmd, "gcsfs/tests/perf/subsystembenchmarks")
+        for cmd in matching
+    ), (
+        "pytest step must run both _common and subsystembenchmarks with "
+        f"--run-benchmarks-infra: {matching}"
+    )

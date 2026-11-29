@@ -1,3 +1,4 @@
+import glob
 import json
 import os
 import re
@@ -438,7 +439,10 @@ def test_ci_workflow_subsystembenchmark_requirements_exist():
     missing = [
         rel_path
         for rel_path in req_paths
-        if not os.path.isfile(os.path.join(repo_root, rel_path))
+        if not any(
+            os.path.isfile(match)
+            for match in glob.glob(os.path.join(repo_root, rel_path))
+        )
     ]
     assert missing == []
 
