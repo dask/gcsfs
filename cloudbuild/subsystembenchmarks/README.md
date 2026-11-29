@@ -118,11 +118,11 @@ need `roles/compute.networkUser` on the selected network or subnetwork.
 | `delete-buckets` | Sweeps case buckets matching this run's unique prefix, disabling their caches first. |
 | `check-failure` | Fails the build after cleanup if an earlier step recorded a failure. |
 
-The setup script installs `requirements-cpu.txt` and the selected group's pinned
-`requirements.txt`, then the copied checkout in editable mode (`pip install -e .`,
-so `gcsfs`'s `fsspec` floor wins over framework caps), then `_REQUIREMENTS`.
-Installing the override last makes it possible to test an exact pip-installable
-`gcsfs` build instead of the copied checkout's version. The resolved environment
+The setup script installs the copied checkout in editable mode, then
+`requirements-cpu.txt` (the CPU torch pin) with the selected group's pinned
+`requirements.txt`, then `_REQUIREMENTS`. Installing the override last makes it
+possible to test an exact pip-installable `gcsfs` build instead of the copied
+checkout's version. The resolved environment
 and the normalized override are published with every result row.
 
 ## Run substitutions

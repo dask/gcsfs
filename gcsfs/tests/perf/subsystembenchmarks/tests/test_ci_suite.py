@@ -763,11 +763,9 @@ def test_setup_stages_model_for_legacy_checkpoint_groups_only(tmp_path):
         setup_text = f.read()
 
     stage_block = setup_text.split(
-        "pip install -e . >/dev/null\n",
+        '-r "gcsfs/tests/perf/subsystembenchmarks/$GROUP/requirements.txt" >/dev/null\n',
         1,
-    )[1].split(
-        '\nread -r -a REQUIREMENT_SPECS <<< "$REQUIREMENTS_OVERRIDE"', 1
-    )[0]
+    )[1].split('\nread -r -a REQUIREMENT_SPECS <<< "$REQUIREMENTS_OVERRIDE"', 1)[0]
 
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
@@ -844,21 +842,27 @@ def test_group_requirements_exclude_torch_pin_and_cpu_requirements_pins_torch():
         assert not any(re.match(r"^torch\b", line) for line in lines), path
 
 
-def test_setup_and_run_ci_install_cpu_torch_and_gcsfs_last():
+def test_setup_and_run_ci_keep_main_install_order():
+    # setup.sh (main): editable gcsfs first, then torch pin + group requirements.
     setup_text = open(
         os.path.join(
             _REPO_ROOT, "cloudbuild", "subsystembenchmarks", "scripts", "setup.sh"
         )
     ).read()
-    assert "requirements-cpu.txt" in setup_text
-    assert setup_text.index("requirements.txt") < setup_text.index("pip install -e .")
+    editable = setup_text.index("pip install -e .")
+    assert editable < setup_text.index("requirements-cpu.txt")
+    assert editable < setup_text.index("$GROUP/requirements.txt")
 
     ci_text = open(
         os.path.join(
             _REPO_ROOT, "cloudbuild", "subsystembenchmarks", "scripts", "run-ci.sh"
         )
     ).read()
-    assert '-r "$SSB/requirements-cpu.txt"' in ci_text
+    # run-ci.sh (main): framework requirements (with the torch pin) first, then
+    # upstream libraries and editable gcsfs last.
+    assert ci_text.index('-r "$SSB/requirements-cpu.txt"') < ci_text.index(
+        "install --quiet -e ."
+    )
 
 
 # --- GitHub Actions CI workflow (.github/workflows/ci.yml) ---------------------------
