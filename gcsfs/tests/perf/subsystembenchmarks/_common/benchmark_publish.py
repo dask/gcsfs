@@ -84,6 +84,8 @@ def publish_environment_metadata(benchmark, *, world_size=None):
 
 def _timed_phase_nodes(params) -> int:
     """Return active nodes used by ``params``'s timed run phase (1 for single-node)."""
+    if (placement.job_nodes() or 1) <= 1:
+        return 1
     if not getattr(params, "MULTI_NODE", False):
         return 1
     world_size = getattr(params, "world_size", None)

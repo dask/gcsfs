@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import importlib
+import inspect
 import logging
 import os
 
@@ -37,14 +38,22 @@ def _temp_env(overrides: dict[str, str]):
                 os.environ[key] = prev
 
 
-def _group_configurator(group_dir: str):
-    """Return the concrete ``BaseBenchmarkConfigurator`` for ``group_dir``, or None."""
+def _group_parts(group_dir: str) -> tuple[str, str] | None:
+    """Return ``(subsystem, engine)`` for a group under ``subsystembenchmarks/``."""
     ssb_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     rel = os.path.relpath(os.path.abspath(group_dir), ssb_root)
     if rel.startswith("..") or os.path.isabs(rel):
         return None
     parts = rel.split(os.sep)
     if len(parts) != 2:
+        return None
+    return parts[0], parts[1]
+
+
+def _group_configurator(group_dir: str):
+    """Return the concrete ``BaseBenchmarkConfigurator`` for ``group_dir``, or None."""
+    parts = _group_parts(group_dir)
+    if parts is None:
         return None
     mod_name = f"gcsfs.tests.perf.subsystembenchmarks.{parts[0]}.{parts[1]}.configs"
     try:
@@ -73,25 +82,30 @@ def _compile_filter(filter_expr: str):
         return None
 
 
-def _matches_filter(case, expr) -> bool:
+def _matches_filter(case, expr, group_parts: tuple[str, ...] = ()) -> bool:
     """Evaluate a compiled pytest ``-k`` expression against a benchmark case."""
     scenario = getattr(case, "scenario", "")
     framework = getattr(case, "framework", "")
-    test_name = (
-        "test_checkpoint_reshard"
-        if framework == "pytorch_reshard"
-        else (
-            "test_checkpoint_save"
-            if "write" in scenario
-            else ("test_checkpoint_load" if "read" in scenario else "test_read")
+    is_write = "write" in scenario
+    op_dir = "write" if is_write else "read"
+    if group_parts and group_parts[0] == "dataloading":
+        test_file = "test_read.py"
+        test_name = "test_read"
+    else:
+        test_file = "test_checkpoint.py"
+        test_name = (
+            "test_checkpoint_reshard"
+            if framework == "pytorch_reshard"
+            else ("test_checkpoint_save" if is_write else "test_checkpoint_load")
         )
-    )
+    case_name = case.name.lower()
     tokens = (
-        case.name.lower(),
+        *(p.lower() for p in group_parts),
+        op_dir,
+        test_file,
+        f"{test_name}[{case_name}]",
         scenario.lower(),
         framework.lower(),
-        test_name,
-        "test_checkpoint.py",
     )
     return expr.evaluate(lambda ident: any(ident.lower() in tok for tok in tokens))
 
@@ -173,7 +187,8 @@ def config_model_ids(
     if filter_expr:
         compiled = _compile_filter(filter_expr)
         if compiled is not None:
-            cases = [c for c in cases if _matches_filter(c, compiled)]
+            parts = _group_parts(group_dir) or ()
+            cases = [c for c in cases if _matches_filter(c, compiled, parts)]
 
     job_n = placement.job_nodes()
     if job_n is not None and cases:
@@ -220,11 +235,25 @@ def _close_fs(fs) -> None:
             fsspec.asyn.sync(fs.loop, fs._close_resources)
         except Exception as exc:
             logging.warning("could not close preflight gcsfs gRPC clients: %s", exc)
-    if hasattr(fs, "close_session"):
-        try:
-            fs.close_session(fs.loop, fs.session)
-        except Exception as exc:
-            logging.warning("could not close preflight gcsfs HTTP session: %s", exc)
+    session = getattr(fs, "session", None)
+    if session is None or getattr(session, "closed", False) is True:
+        return
+    try:
+        loop = getattr(fs, "loop", None)
+        if (
+            loop is not None
+            and callable(getattr(loop, "is_running", None))
+            and loop.is_running()
+            and callable(getattr(session, "close", None))
+            and inspect.iscoroutinefunction(session.close)
+        ):
+            import fsspec
+
+            fsspec.asyn.sync(loop, session.close)
+        elif hasattr(fs, "close_session"):
+            fs.close_session(loop, session)
+    except Exception as exc:
+        logging.warning("could not close preflight gcsfs HTTP session: %s", exc)
 
 
 def check(

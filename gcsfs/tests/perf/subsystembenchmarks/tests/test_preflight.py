@@ -336,6 +336,7 @@ def test_preflight_reads_nonempty_object():
 def test_preflight_closes_owned_filesystem(monkeypatch):
     from unittest.mock import create_autospec
 
+    import aiohttp
     import fsspec
 
     import gcsfs
@@ -344,27 +345,38 @@ def test_preflight_closes_owned_filesystem(monkeypatch):
     created_kwargs = []
     mocks = []
 
+    def _make_mock_fs(*, loop_running=True):
+        mock_fs = create_autospec(real_cls, instance=True)
+        mock_session = create_autospec(aiohttp.ClientSession, instance=True)
+        mock_session.closed = False
+        mock_fs.session = mock_session
+        if loop_running:
+            mock_fs.loop = fsspec.asyn.get_loop()
+        else:
+            mock_loop = MagicMock()
+            mock_loop.is_running.return_value = False
+            mock_fs.loop = mock_loop
+        return mock_fs
+
     def fake_ctor(**kwargs):
         created_kwargs.append(kwargs)
-        mock_fs = create_autospec(real_cls, instance=True)
-        mock_fs.loop = fsspec.asyn.get_loop()
+        mock_fs = _make_mock_fs()
         mocks.append(mock_fs)
         return mock_fs
 
     monkeypatch.setattr(gcsfs, "GCSFileSystem", fake_ctor)
 
-    # Success path closes owned filesystem.
+    # Success path closes owned filesystem's gRPC resources and HTTP session.
     preflight.check("my-project", "us-central1", "ssb-own", set())
     assert created_kwargs == [{"project": "my-project", "skip_instance_cache": True}]
     owned = mocks[-1]
     if hasattr(owned, "_close_resources"):
         owned._close_resources.assert_awaited_once()
-    owned.close_session.assert_called_once_with(owned.loop, owned.session)
+    owned.session.close.assert_awaited_once()
 
     # Failure path still closes owned filesystem.
     def fail_ctor(**kwargs):
-        mock_fs = create_autospec(real_cls, instance=True)
-        mock_fs.loop = fsspec.asyn.get_loop()
+        mock_fs = _make_mock_fs()
         mock_fs.mkdir.side_effect = PermissionError("denied")
         mocks.append(mock_fs)
         return mock_fs
@@ -375,17 +387,37 @@ def test_preflight_closes_owned_filesystem(monkeypatch):
     failed_owned = mocks[-1]
     if hasattr(failed_owned, "_close_resources"):
         failed_owned._close_resources.assert_awaited_once()
-    failed_owned.close_session.assert_called_once_with(
-        failed_owned.loop, failed_owned.session
+    failed_owned.session.close.assert_awaited_once()
+
+    # Non-running loop falls back to fs.close_session(loop, session).
+    stopped_fs = _make_mock_fs(loop_running=False)
+    preflight._close_fs(stopped_fs)
+    stopped_fs.close_session.assert_called_once_with(
+        stopped_fs.loop, stopped_fs.session
     )
 
     # Caller-provided filesystem is NOT closed.
-    caller_fs = create_autospec(real_cls, instance=True)
-    caller_fs.loop = fsspec.asyn.get_loop()
+    caller_fs = _make_mock_fs()
     preflight.check("my-project", "us-central1", "ssb-own", set(), fs=caller_fs)
     if hasattr(caller_fs, "_close_resources"):
         caller_fs._close_resources.assert_not_awaited()
+    caller_fs.session.close.assert_not_awaited()
     caller_fs.close_session.assert_not_called()
+
+
+def test_close_fs_actually_closes_real_gcsfs_session():
+    import fsspec
+
+    import gcsfs
+
+    fs = gcsfs.GCSFileSystem(token="anon", skip_instance_cache=True)
+    fsspec.asyn.sync(fs.loop, fs._set_session)
+    assert fs.session is not None
+    assert fs.session.closed is False
+
+    preflight._close_fs(fs)
+
+    assert fs.session.closed is True
 
 
 def test_config_model_ids_respects_sweep_axes_and_filters(monkeypatch, tmp_path):
@@ -402,9 +434,22 @@ def test_config_model_ids_respects_sweep_axes_and_filters(monkeypatch, tmp_path)
     assert preflight.config_model_ids(save_dir) == {llama}
     monkeypatch.delenv("GCSFS_SUBSYSTEM_SWEEP_AXES")
 
-    # --filter / -k expression selects only matching cases' models.
+    # --filter / -k expressions (case tokens, bracketed node names, path parts).
     assert preflight.config_model_ids(save_dir, filter_expr="olmoe") == {olmoe}
     assert preflight.config_model_ids(save_dir, filter_expr="not olmoe") == {llama}
+    assert preflight.config_model_ids(
+        save_dir, filter_expr="test_checkpoint_save[save-llama_3_1_8b-fsdp-ws8-reg]"
+    ) == {llama}
+    assert preflight.config_model_ids(
+        save_dir, filter_expr="test_checkpoint_save[save-olmoe_1b_7b_0924-fsdp-ws8-reg]"
+    ) == {olmoe}
+    assert preflight.config_model_ids(save_dir, filter_expr="checkpointing") == {
+        llama,
+        olmoe,
+    }
+    assert preflight.config_model_ids(save_dir, filter_expr="write and not olmoe") == {
+        llama
+    }
 
     # --cases exact case IDs select only those cases' models.
     assert preflight.config_model_ids(

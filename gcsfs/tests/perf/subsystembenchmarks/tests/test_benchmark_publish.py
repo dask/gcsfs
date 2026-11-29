@@ -97,6 +97,27 @@ def test_publish_case_metadata_sets_nodes(monkeypatch):
     assert bench_stub.extra_info["nodes"] == 1
 
 
+def test_publish_case_metadata_reports_one_node_on_single_node_job(monkeypatch):
+    monkeypatch.setenv(accelerator.DEVICE_ENV, "cpu")
+    monkeypatch.setenv(placement.DEVICES_PER_NODE_ENV, "8")
+
+    # Unset NODES_ENV -> single-node run always publishes nodes == 1.
+    monkeypatch.delenv(placement.NODES_ENV, raising=False)
+    bench_unset = types.SimpleNamespace(extra_info={}, group=None)
+    benchmark_publish.publish_case_metadata(
+        bench_unset, _case_params(world_size=16), 100.0, 200.0
+    )
+    assert bench_unset.extra_info["nodes"] == 1
+
+    # Explicit NODES_ENV=1 -> single-node run publishes nodes == 1.
+    monkeypatch.setenv(placement.NODES_ENV, "1")
+    bench_one = types.SimpleNamespace(extra_info={}, group=None)
+    benchmark_publish.publish_case_metadata(
+        bench_one, _case_params(world_size=16), 100.0, 200.0
+    )
+    assert bench_one.extra_info["nodes"] == 1
+
+
 def test_schema_has_nodes_column():
     root = pathlib.Path(__file__).resolve().parents[5]
     schema_path = (
