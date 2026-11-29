@@ -1,14 +1,15 @@
 from __future__ import annotations
 
+import os
 from typing import TYPE_CHECKING
 
-from gcsfs.tests.perf.subsystembenchmarks._common import accelerator
+from gcsfs.tests.perf.subsystembenchmarks.checkpointing._dist import MAX_RANKS
 
 if TYPE_CHECKING:
     import torch
 
-DEVICE_ENV = accelerator.DEVICE_ENV
-_DEVICES = ("cpu", "cuda", "tpu")
+DEVICE_ENV = "GCSFS_SUBSYSTEM_DEVICE"
+_DEVICES = ("cpu", "cuda")
 
 
 def _validate_device(device: str) -> str:
@@ -18,16 +19,25 @@ def _validate_device(device: str) -> str:
 
 
 def run_device() -> str:
-    """Return the active execution device kind."""
-    return accelerator.device_kind()
+    return _validate_device(os.environ.get(DEVICE_ENV, "cpu"))
+
+
+def device_capacity(device: str) -> int:
+    _validate_device(device)
+    if device == "cpu":
+        return MAX_RANKS
+    import torch
+
+    count = torch.cuda.device_count()
+    if count == 0:
+        raise RuntimeError(f"{DEVICE_ENV}=cuda but torch.cuda.device_count() == 0")
+    return count
 
 
 def backend_for(device: str) -> str:
     _validate_device(device)
     if device == "cpu":
         return "gloo"
-    if device == "tpu":
-        return "tpu_dist"
     return "cpu:gloo,cuda:nccl"
 
 
@@ -37,7 +47,5 @@ def rank_device(device: str, local_rank: int) -> torch.device:
     _validate_device(device)
     if device == "cpu":
         return torch.device("cpu")
-    if device == "tpu":
-        return torch.device("tpu")
     torch.cuda.set_device(local_rank)
     return torch.device("cuda", local_rank)
