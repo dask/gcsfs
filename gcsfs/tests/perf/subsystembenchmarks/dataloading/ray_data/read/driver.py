@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import logging
 import os
 import time
@@ -415,13 +416,14 @@ def _run_read_in_process(prefix, params) -> ReadResult:
 
 def _run_read_isolated(prefix, params) -> ReadResult:
     """Run non-CPU Ray Data read in an isolated subprocess so parent never touches Ray/devices."""
-    with dl_driver.worker_files(prefix, params) as (spec_file, result_file):
-        launcher.run_subprocess(
+    return ReadResult(
+        *dl_driver.run_worker(
+            functools.partial(launcher.run_subprocess, cpu_only=params.host_only()),
             _WORKER_MODULE,
-            ["--spec-file", spec_file, "--result-file", result_file],
-            cpu_only=params.host_only(),
+            prefix,
+            params,
         )
-        return ReadResult(*dl_driver.read_worker_result(result_file))
+    )
 
 
 class RayDataReadDriver:

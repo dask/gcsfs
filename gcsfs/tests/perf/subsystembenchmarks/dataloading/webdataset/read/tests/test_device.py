@@ -405,13 +405,14 @@ def test_worker_runs_the_entry_with_rebuilt_params(
     """The single-rank worker rebuilds the params dataclass and omits RANK/WORLD_SIZE."""
     from gcsfs.tests.perf.subsystembenchmarks.dataloading import _worker
     from gcsfs.tests.perf.subsystembenchmarks.dataloading import driver as dl_driver
+    from gcsfs.tests.perf.subsystembenchmarks.dataloading.tests import _worker_entries
 
     monkeypatch.delenv("RANK", raising=False)
     monkeypatch.delenv("WORLD_SIZE", raising=False)
     spec_file = str(tmp_path / "spec.json")
     result_file = str(tmp_path / "result.json")
     params = _params(access="shuffled", decode=True, rounds=1)
-    dl_driver.write_worker_spec(
+    _worker_entries.write_spec(
         spec_file, prefix, params, {"cache_root": None, "sample_count": _FILES * _ROWS}
     )
 
@@ -426,7 +427,7 @@ def test_worker_runs_the_entry_with_rebuilt_params(
         ]
     )
 
-    _, rows, _, _ = dl_driver.read_worker_result(result_file)
+    _, rows, _, _ = _worker_entries.read_result(result_file)
     assert rows == [_FILES * _ROWS]
     assert ranks_on_fake_gpu == [0]
     assert sync_calls == [FAKE_GPU]

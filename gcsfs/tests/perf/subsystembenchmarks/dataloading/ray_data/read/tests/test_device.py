@@ -22,13 +22,15 @@ from gcsfs.tests.perf.subsystembenchmarks._common import (  # noqa: E402
 )
 from gcsfs.tests.perf.subsystembenchmarks.dataloading.driver import (  # noqa: E402
     ReadResult,
-    write_worker_spec,
 )
 from gcsfs.tests.perf.subsystembenchmarks.dataloading.ray_data.parameters import (  # noqa: E402
     RayDataReadParameters,
 )
 from gcsfs.tests.perf.subsystembenchmarks.dataloading.ray_data.read import (  # noqa: E402
     driver,
+)
+from gcsfs.tests.perf.subsystembenchmarks.dataloading.tests._worker_entries import (  # noqa: E402
+    write_spec,
 )
 from gcsfs.tests.perf.subsystembenchmarks.tests._device import (  # noqa: E402
     fake_device,
@@ -753,7 +755,7 @@ def test_worker_multi_rank_tpu_sets_launch_env_after_ray_init_and_shuts_down(
 
     spec_file = tmp_path / "spec.json"
     result_file = tmp_path / "result.json"
-    write_worker_spec(
+    write_spec(
         str(spec_file), "gs://b/p/", _params(split_by_node=True, world_size=4), None
     )
 
@@ -824,7 +826,7 @@ def test_isolated_worker_sets_master_for_multi_rank_tpu(
 
     spec_file = tmp_path / "spec.json"
     result_file = tmp_path / "result.json"
-    write_worker_spec(
+    write_spec(
         str(spec_file),
         "gs://b/p/",
         _params(split_by_node=split_by_node, world_size=world_size),
@@ -874,7 +876,7 @@ def test_ray_tpu_master_port_comes_from_port_block(tmp_path, monkeypatch):
 
     spec_file = tmp_path / "spec.json"
     result_file = tmp_path / "result.json"
-    write_worker_spec(
+    write_spec(
         str(spec_file), "gs://b/p/", _params(split_by_node=True, world_size=4), None
     )
 
@@ -912,7 +914,7 @@ def test_worker_single_rank_tpu_skips_set_tpu_launch_env(tmp_path, monkeypatch):
 
     spec_file = tmp_path / "spec.json"
     result_file = tmp_path / "result.json"
-    write_worker_spec(
+    write_spec(
         str(spec_file), "gs://b/p/", _params(split_by_node=False, world_size=1), None
     )
 
@@ -934,7 +936,7 @@ def test_worker_tpu_rejects_world_size_above_host_tpus(tmp_path, monkeypatch):
 
     spec_file = tmp_path / "spec.json"
     result_file = tmp_path / "result.json"
-    write_worker_spec(
+    write_spec(
         str(spec_file), "gs://b/p/", _params(split_by_node=True, world_size=8), None
     )
 
@@ -960,7 +962,7 @@ def test_worker_shuts_down_ray_on_run_error(tmp_path, monkeypatch):
 
     spec_file = tmp_path / "spec.json"
     result_file = tmp_path / "result.json"
-    write_worker_spec(
+    write_spec(
         str(spec_file), "gs://b/p/", _params(split_by_node=False, world_size=1), None
     )
 

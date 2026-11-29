@@ -5,6 +5,7 @@ same way it resolves the real HF and WebDataset entry points.
 """
 
 import dataclasses
+import json
 
 from gcsfs.tests.perf.subsystembenchmarks.dataloading import driver
 
@@ -27,3 +28,16 @@ def record(rank, world_size, prefix, params, barrier, extra):
     calls.append((rank, world_size, prefix, params, barrier, extra))
     driver.await_round(barrier)
     return [(10.0, 11.5, params.total_rows)], 0.25, 0.5
+
+
+def write_spec(path, prefix, params, extra=None):
+    """Write the spec file ``driver.run_worker`` gives a worker."""
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(driver.worker_spec(prefix, params, extra), f)
+
+
+def read_result(path):
+    """Return ``(durations, rows, ttfb, build_seconds)`` a worker wrote."""
+    with open(path, encoding="utf-8") as f:
+        data = json.load(f)
+    return data["durations"], data["rows"], data["ttfb"], data["build_seconds"]

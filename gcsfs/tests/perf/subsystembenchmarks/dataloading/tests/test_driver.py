@@ -9,6 +9,8 @@ from gcsfs.tests.perf.subsystembenchmarks.dataloading import driver
 from gcsfs.tests.perf.subsystembenchmarks.dataloading.tests import _worker_entries
 from gcsfs.tests.perf.subsystembenchmarks.dataloading.tests._worker_entries import (
     RecordParams,
+    read_result,
+    write_spec,
 )
 
 _WORKER_MODULE = "gcsfs.tests.perf.subsystembenchmarks.dataloading._worker"
@@ -179,7 +181,7 @@ def test_worker_spec_round_trips_the_params_dataclass(tmp_path):
     spec_file = str(tmp_path / "spec.json")
     params = RecordParams(world_size=2, rounds=3, batch_size=5)
 
-    driver.write_worker_spec(spec_file, "gs://b/p/", params)
+    write_spec(spec_file, "gs://b/p/", params)
     prefix, rebuilt, extra = driver.read_worker_spec(spec_file)
 
     assert (prefix, rebuilt, extra) == ("gs://b/p/", params, {})
@@ -187,9 +189,9 @@ def test_worker_spec_round_trips_the_params_dataclass(tmp_path):
     assert rebuilt.total_rows == 15
 
 
-def test_write_worker_spec_rejects_non_dataclass_params(tmp_path):
+def test_worker_spec_rejects_non_dataclass_params():
     with pytest.raises(TypeError, match="dataclass instance"):
-        driver.write_worker_spec(str(tmp_path / "spec.json"), "gs://b/p/", object())
+        driver.worker_spec("gs://b/p/", object())
 
 
 def test_qualified_names_resolve_module_level_objects_only():
@@ -208,7 +210,7 @@ def test_qualified_names_resolve_module_level_objects_only():
 def _worker_args(tmp_path, params, extra=None, *, distributed=False):
     spec_file = tmp_path / "spec.json"
     result_file = tmp_path / "result.json"
-    driver.write_worker_spec(str(spec_file), "file:///data", params, extra)
+    write_spec(str(spec_file), "file:///data", params, extra)
     args = ["--entry", _ENTRY, "--spec-file", str(spec_file)]
     args += ["--result-file", str(result_file)]
     if distributed:
@@ -226,7 +228,7 @@ def test_worker_main_single_rank_runs_the_entry(tmp_path, entry_calls):
 
     assert entry_calls == [(0, 1, "file:///data", params, None, {"tag": "ok"})]
     assert type(entry_calls[0][3]) is RecordParams
-    assert driver.read_worker_result(str(result_file)) == ([1.5], [20], 0.25, 0.5)
+    assert read_result(str(result_file)) == ([1.5], [20], 0.25, 0.5)
 
 
 def test_worker_main_distributed_uses_gloo_barrier_and_gather(
@@ -260,4 +262,4 @@ def test_worker_main_distributed_uses_gloo_barrier_and_gather(
     assert [call[:2] for call in entry_calls] == [(0, 2)]
     assert events == [("init", "gloo"), ("barrier",), ("gather", 0), ("destroy",)]
     # Rank 0 spans 10.0-11.5 with first batch at 10.25; rank 1 spans 1.0-4.0.
-    assert driver.read_worker_result(str(result_file)) == ([10.5], [15], 9.25, 2.0)
+    assert read_result(str(result_file)) == ([10.5], [15], 9.25, 2.0)

@@ -5,12 +5,10 @@ Drivers execute engine-specific reads through gcsfs. All drivers must route thro
 
 from __future__ import annotations
 
-import contextlib
 import dataclasses
+import functools
 import importlib
 import json
-import os
-import tempfile
 import time
 import uuid
 from typing import Protocol, runtime_checkable
@@ -123,20 +121,16 @@ def resolve_qualified_name(name: str):
     return obj
 
 
-def write_worker_spec(
-    path: str, prefix: str, params, extra: dict | None = None
-) -> None:
-    """Write a rank worker's inputs; ``params`` must be a dataclass instance."""
+def worker_spec(prefix: str, params, extra: dict | None = None) -> dict:
+    """Return a rank worker's JSON inputs; ``params`` must be a dataclass instance."""
     if not dataclasses.is_dataclass(params) or isinstance(params, type):
         raise TypeError(f"params must be a dataclass instance, got {type(params)!r}")
-    payload = {
+    return {
         "prefix": str(prefix),
         "params_cls": qualified_name(type(params)),
         "params": dataclasses.asdict(params),
         "extra": dict(extra) if extra is not None else {},
     }
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(payload, f)
 
 
 def read_worker_spec(path: str) -> tuple[str, object, dict]:
@@ -167,26 +161,25 @@ def write_worker_result(
         json.dump(payload, f)
 
 
-def read_worker_result(path: str) -> tuple[list[float], list[int], float, float]:
-    """Return ``(durations, rows, ttfb, build_seconds)`` written by a worker."""
-    with open(path, encoding="utf-8") as f:
-        data = json.load(f)
-    return (
-        list(data["durations"]),
-        list(data["rows"]),
-        float(data["ttfb"]),
-        float(data["build_seconds"]),
+def run_worker(launch, module: str, prefix: str, params, args=(), *, extra=None):
+    """Run a JSON rank worker; return ``(durations, rows, ttfb, build_seconds)``.
+
+    ``launch(module, args)`` is ``launcher.run_subprocess`` or a
+    ``launcher.run_torchrun`` partial.
+    """
+    result = launcher.run_json_worker(
+        launch,
+        module,
+        list(args),
+        worker_spec(prefix, params, extra),
+        expect_result=True,
     )
-
-
-@contextlib.contextmanager
-def worker_files(prefix: str, params, extra: dict | None = None):
-    """Yield ``(spec_file, result_file)`` in a private temp dir with the spec written."""
-    with tempfile.TemporaryDirectory(prefix="gcsfs_dl_worker_") as tmpdir:
-        spec_file = os.path.join(tmpdir, "spec.json")
-        result_file = os.path.join(tmpdir, "result.json")
-        write_worker_spec(spec_file, prefix, params, extra)
-        yield spec_file, result_file
+    return (
+        list(result["durations"]),
+        list(result["rows"]),
+        float(result["ttfb"]),
+        float(result["build_seconds"]),
+    )
 
 
 def run_rank_epochs_distributed(
@@ -197,30 +190,26 @@ def run_rank_epochs_distributed(
     extra: dict | None = None,
     cpu_only: bool = False,
 ) -> tuple[list[float], list[int], float, float]:
-    """Run ``entry`` on ``params.world_size`` torchrun ranks.
+    """Run ``entry`` on ``params.world_size`` torchrun ranks (accelerator runs only).
 
     ``entry`` is a module-level ``(rank, world_size, prefix, params, barrier,
     extra) -> (per_epoch, ttfb, build_seconds)`` function; ``cpu_only`` runs
     the ranks on CPU for work that never touches an accelerator. Returns
     ``(durations, rows, ttfb, build_seconds)``.
     """
-    with worker_files(prefix, params, extra) as (spec_file, result_file):
-        launcher.run_torchrun(
-            _WORKER_MODULE,
-            [
-                "--entry",
-                qualified_name(entry),
-                "--spec-file",
-                spec_file,
-                "--result-file",
-                result_file,
-                "--distributed",
-            ],
+    return run_worker(
+        functools.partial(
+            launcher.run_torchrun,
             world_size=params.world_size,
             rdzv_id=f"dl-{uuid.uuid4().hex[:8]}",
             cpu_only=cpu_only,
-        )
-        return read_worker_result(result_file)
+        ),
+        _WORKER_MODULE,
+        prefix,
+        params,
+        ["--entry", qualified_name(entry), "--distributed"],
+        extra=extra,
+    )
 
 
 def run_single_rank_isolated(
@@ -233,23 +222,17 @@ def run_single_rank_isolated(
 ) -> tuple[list[float], list[int], float, float]:
     """Run ``entry`` as rank 0 of 1 in an isolated subprocess and return metrics.
 
-    ``cpu_only`` pins the child to CPU for host-only work that never touches an
-    accelerator.
+    For accelerator runs, so the benchmark parent never initializes a device;
+    ``cpu_only`` pins the child to CPU for host-only work.
     """
-    with worker_files(prefix, params, extra) as (spec_file, result_file):
-        launcher.run_subprocess(
-            _WORKER_MODULE,
-            [
-                "--entry",
-                qualified_name(entry),
-                "--spec-file",
-                spec_file,
-                "--result-file",
-                result_file,
-            ],
-            cpu_only=cpu_only,
-        )
-        return read_worker_result(result_file)
+    return run_worker(
+        functools.partial(launcher.run_subprocess, cpu_only=cpu_only),
+        _WORKER_MODULE,
+        prefix,
+        params,
+        ["--entry", qualified_name(entry)],
+        extra=extra,
+    )
 
 
 def assert_fsspec_gcsfs(prefix):
