@@ -117,9 +117,10 @@ def bind_rank(local_rank: int) -> "torch.device":
     Refuses non-CPU binding outside a launched child process so the benchmark
     parent never initializes CUDA or claims libtpu. Never mutates ``os.environ``.
 
-    CUDA ranks map to ``local_rank % device_count`` so several ranks may share
-    a GPU; TorchTPU reads rank/world-size env set by ``torchrun`` or
-    ``child_env.rank_env`` and owns one TensorCore per process.
+    CUDA ranks map to ``local_rank % device_count``; placement keeps a host's
+    world size within its GPU count, so each rank owns one GPU. TorchTPU reads
+    rank/world-size env set by ``torchrun`` or ``child_env.rank_env`` and owns
+    one TensorCore per process.
     """
     kind = device_kind()
     if kind != "cpu" and os.environ.get(CHILD_MARKER_ENV) != "1":

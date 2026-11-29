@@ -35,7 +35,7 @@ _RANK_AND_RENDEZVOUS_KEYS = (
     "NNODES",
 )
 
-# Verified in Spike S1 on 2-host GKE tpu7x: removing these five GKE multi-host
+# Checked on a 2-host GKE tpu7x slice: removing these GKE multi-host
 # TPU vars lets single-host TorchTPU launches stay local without touching
 # TPU_TOPOLOGY, TPU_HOST_BOUNDS, TPU_CHIPS_PER_HOST_BOUNDS, or
 # TPU_ACCELERATOR_TYPE.
