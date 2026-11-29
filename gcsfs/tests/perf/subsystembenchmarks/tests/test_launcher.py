@@ -10,8 +10,10 @@ import pytest
 from gcsfs.tests.perf.subsystembenchmarks._common import (
     _tpu_torchrun,
     accelerator,
+    child_env,
     launcher,
     nodes,
+    placement,
 )
 
 
@@ -19,6 +21,7 @@ from gcsfs.tests.perf.subsystembenchmarks._common import (
 def _clean_env(monkeypatch):
     accelerator.reset_cache()
     launcher.reset_rdzv_step()
+    monkeypatch.setattr(child_env, "_is_dual_stack_ipv6_first", lambda: False)
     for key in (
         accelerator.DEVICE_ENV,
         accelerator._PROBED_ACCELERATOR_ENV,
@@ -26,8 +29,10 @@ def _clean_env(monkeypatch):
         "TORCH_TPU_TOPOLOGY",
         "TORCH_TPU_SLICEBUILDER_ADDRESSES",
         "TORCH_TPU_DEVICES_PER_HOST",
+        "GLOO_SOCKET_IFNAME",
         launcher.TPU_SLICE_TOPOLOGY_ENV,
         launcher.TPU_SLICE_ADDRESSES_ENV,
+        placement.DEVICES_PER_NODE_ENV,
         nodes.NODES_ENV,
         nodes.NODE_RANK_ENV,
         nodes.LEADER_ADDR_ENV,
@@ -148,7 +153,7 @@ def test_run_torchrun_multinode_c10d_increments_port_and_sets_timeouts(
         "--rdzv_backend=c10d",
         "--rdzv_endpoint=leader:29400",
         "--rdzv_id=case-1",
-        "--rdzv_conf=read_timeout=1800,join_timeout=7200",
+        "--rdzv_conf=read_timeout=7200,join_timeout=7200",
         "-m",
         "pkg.worker",
         "--step",
@@ -285,15 +290,17 @@ def test_run_torchrun_1node_tpu_uses_tpu_torchrun_wrapper_when_world_size_gt_1(
 
     launcher.run_torchrun("pkg.worker", ["--a"], world_size=4, rdzv_id="tpu-4")
     call_4 = capture_popen[-1]
-    assert call_4["cmd"][:6] == [
+    assert call_4["cmd"][:8] == [
         sys.executable,
         "-m",
         "gcsfs.tests.perf.subsystembenchmarks._common._tpu_torchrun",
+        "--nnodes",
+        "1",
         "--nproc-per-node",
         "4",
         "--",
     ]
-    assert "--standalone" in call_4["cmd"][6:]
+    assert "--standalone" in call_4["cmd"][8:]
     assert not [k for k in call_4["env"] if k.startswith("TORCH_TPU_")]
 
     launcher.run_torchrun("pkg.worker", ["--b"], world_size=1, rdzv_id="tpu-1")
@@ -365,7 +372,7 @@ def test_run_torchrun_multinode_tpu_forwards_slice_env_and_fails_if_missing(
 
 
 def test_launcher_strips_inherited_torch_device_backend_autoload(
-    on_cpu, capture_popen, monkeypatch
+    on_tpu_4, capture_popen, monkeypatch
 ):
     monkeypatch.setenv("TORCH_DEVICE_BACKEND_AUTOLOAD", "0")
 
@@ -377,7 +384,7 @@ def test_launcher_strips_inherited_torch_device_backend_autoload(
     assert "TORCH_DEVICE_BACKEND_AUTOLOAD" not in capture_popen[-1]["env"]
     assert "TORCH_TPU_TOPOLOGY" not in capture_popen[-1]["env"]
     assert capture_popen[-1]["cmd"] == [sys.executable, "-m", "pkg.setup", "--flag"]
-    assert capture_popen[-1]["env"][accelerator.DEVICE_ENV] == "cpu"
+    assert capture_popen[-1]["env"][accelerator.DEVICE_ENV] == "tpu"
 
 
 def test_launcher_terminates_process_group_on_keyboard_interrupt(on_cpu, monkeypatch):
@@ -410,7 +417,8 @@ def test_launcher_terminates_process_group_on_keyboard_interrupt(on_cpu, monkeyp
 def test_tpu_torchrun_sets_launch_env_and_execs(monkeypatch):
     recorded: dict = {}
 
-    def fake_set_tpu_launch_env(*, nproc_per_node):
+    def fake_set_tpu_launch_env(*, nnodes, nproc_per_node):
+        recorded["nnodes"] = nnodes
         recorded["nproc_per_node"] = nproc_per_node
 
     fake_dist = types.SimpleNamespace(set_tpu_launch_env=fake_set_tpu_launch_env)
@@ -429,6 +437,7 @@ def test_tpu_torchrun_sets_launch_env_and_execs(monkeypatch):
         ["--nproc-per-node", "4", "--", "--standalone", "--nproc_per_node=4", "-m", "m"]
     )
 
+    assert recorded["nnodes"] == 1
     assert recorded["nproc_per_node"] == 4
     assert recorded["execv"] == (
         sys.executable,
@@ -451,16 +460,19 @@ def test_tpu_torchrun_sets_launch_env_and_execs(monkeypatch):
         ("tpu", 4, "v6e"),
     ],
 )
-def test_child_env_skips_probe_subprocess_in_worker(monkeypatch, kind, count, model):
+def test_child_env_skips_probe_subprocess_in_worker(
+    monkeypatch, capture_popen, kind, count, model
+):
     with monkeypatch.context() as mp:
         mp.setattr(accelerator, "_probe_accelerator", lambda: (kind, count, model))
-        child_env = launcher._build_child_env(kind)
+        launcher.run_subprocess("pkg.worker", [])
+        forwarded = capture_popen[-1]["env"]
 
     accelerator.reset_cache()
-    monkeypatch.setenv(accelerator.DEVICE_ENV, child_env[accelerator.DEVICE_ENV])
+    monkeypatch.setenv(accelerator.DEVICE_ENV, forwarded[accelerator.DEVICE_ENV])
     monkeypatch.setenv(
         accelerator._PROBED_ACCELERATOR_ENV,
-        child_env[accelerator._PROBED_ACCELERATOR_ENV],
+        forwarded[accelerator._PROBED_ACCELERATOR_ENV],
     )
     monkeypatch.setattr(
         subprocess,
@@ -538,3 +550,294 @@ def test_multinode_tpu_keeps_inherited_torchtpu_settings(
     assert env["TORCH_TPU_DEVICES_PER_HOST"] == "4"
     assert env["TORCH_TPU_TOPOLOGY"] == "2x4"
     assert "TORCH_DEVICE_BACKEND_AUTOLOAD" not in env
+
+
+def test_rdzv_timeouts_equal(on_cuda_8, capture_popen):
+    assert launcher.RDZV_READ_TIMEOUT_S == 7200
+    assert launcher.RDZV_JOIN_TIMEOUT_S == 7200
+    group = nodes.NodeGroup(
+        node_rank=0, num_nodes=2, leader_addr="leader", rdzv_port=29400
+    )
+
+    assert (
+        launcher.run_torchrun(
+            "pkg.worker",
+            [],
+            world_size=16,
+            rdzv_id="timeouts",
+            node_group=group,
+            devices_per_node=8,
+        )
+        is True
+    )
+    assert "--rdzv_conf=read_timeout=7200,join_timeout=7200" in capture_popen[-1]["cmd"]
+
+
+def test_next_rdzv_port_rejects_overflow():
+    group = nodes.NodeGroup(
+        node_rank=0, num_nodes=2, leader_addr="leader", rdzv_port=65535
+    )
+
+    assert launcher.next_rdzv_port(group) == 65535
+    with pytest.raises(ValueError, match="65535"):
+        launcher.next_rdzv_port(group)
+
+
+def test_ipv6_leader_is_bracketed(on_cuda_8, capture_popen):
+    bare = nodes.NodeGroup(node_rank=0, num_nodes=2, leader_addr="::1", rdzv_port=29400)
+    launcher.run_torchrun(
+        "pkg.worker",
+        [],
+        world_size=16,
+        rdzv_id="ipv6-bare",
+        node_group=bare,
+        devices_per_node=8,
+    )
+    assert "--rdzv_endpoint=[::1]:29400" in capture_popen[-1]["cmd"]
+
+    already_bracketed = nodes.NodeGroup(
+        node_rank=0, num_nodes=2, leader_addr="[::1]", rdzv_port=29400
+    )
+    launcher.run_torchrun(
+        "pkg.worker",
+        [],
+        world_size=16,
+        rdzv_id="ipv6-bracketed",
+        node_group=already_bracketed,
+        devices_per_node=8,
+    )
+    assert "--rdzv_endpoint=[::1]:29401" in capture_popen[-1]["cmd"]
+
+    ipv4 = nodes.NodeGroup(
+        node_rank=0, num_nodes=2, leader_addr="10.0.0.1", rdzv_port=29400
+    )
+    launcher.run_torchrun(
+        "pkg.worker",
+        [],
+        world_size=16,
+        rdzv_id="ipv4",
+        node_group=ipv4,
+        devices_per_node=8,
+    )
+    assert "--rdzv_endpoint=10.0.0.1:29402" in capture_popen[-1]["cmd"]
+
+
+def test_port_steps_once_per_launch_active_or_inactive(
+    on_cuda_8, capture_popen, monkeypatch
+):
+    # Post-planning validation failure (dual-stack without GLOO_SOCKET_IFNAME):
+    # neither active nor inactive node advances the rendezvous port counter.
+    monkeypatch.delenv("GLOO_SOCKET_IFNAME", raising=False)
+    monkeypatch.setattr(child_env, "_is_dual_stack_ipv6_first", lambda: True)
+    for rank in (0, 2):
+        group = nodes.NodeGroup(
+            node_rank=rank, num_nodes=4, leader_addr="leader", rdzv_port=29400
+        )
+        launcher.reset_rdzv_step()
+        with pytest.raises(child_env.NetworkSetupError):
+            launcher.run_torchrun(
+                "pkg.worker",
+                [],
+                world_size=16,
+                rdzv_id="fail-after-plan",
+                node_group=group,
+                devices_per_node=8,
+            )
+        assert launcher.next_rdzv_port(group) == 29400
+
+    # Planning validation failure (non-divisible world_size): neither advances.
+    monkeypatch.setattr(child_env, "_is_dual_stack_ipv6_first", lambda: False)
+    for rank in (0, 2):
+        group = nodes.NodeGroup(
+            node_rank=rank, num_nodes=4, leader_addr="leader", rdzv_port=29400
+        )
+        launcher.reset_rdzv_step()
+        with pytest.raises(ValueError):
+            launcher.run_torchrun(
+                "pkg.worker",
+                [],
+                world_size=12,
+                rdzv_id="fail-plan",
+                node_group=group,
+                devices_per_node=8,
+            )
+        assert launcher.next_rdzv_port(group) == 29400
+
+    # Valid multi-node subset: both active and inactive nodes step exactly once.
+    for rank in (0, 2):
+        group = nodes.NodeGroup(
+            node_rank=rank, num_nodes=4, leader_addr="leader", rdzv_port=29400
+        )
+        launcher.reset_rdzv_step()
+        ran = launcher.run_torchrun(
+            "pkg.worker",
+            [],
+            world_size=16,
+            rdzv_id="ok-subset",
+            node_group=group,
+            devices_per_node=8,
+        )
+        assert ran is (rank == 0)
+        assert launcher.next_rdzv_port(group) == 29401
+
+
+def test_tpu_torchrun_child_passes_nnodes_1(on_tpu_4, capture_popen, monkeypatch):
+    launcher.run_torchrun("pkg.worker", ["--x"], world_size=4, rdzv_id="tpu-nnodes")
+    cmd = capture_popen[-1]["cmd"]
+    sep = cmd.index("--")
+    assert cmd[:sep] == [
+        sys.executable,
+        "-m",
+        "gcsfs.tests.perf.subsystembenchmarks._common._tpu_torchrun",
+        "--nnodes",
+        "1",
+        "--nproc-per-node",
+        "4",
+    ]
+
+    gke_vars = {
+        "TPU_WORKER_HOSTNAMES": "pod-0,pod-1",
+        "TPU_WORKER_ID": "0",
+        "TPU_PROCESS_ADDRESSES": "10.0.0.1:8476,10.0.0.2:8476",
+        "TPU_PROCESS_PORT": "8476",
+        "JOB_COMPLETION_INDEX": "0",
+    }
+    for key, val in gke_vars.items():
+        monkeypatch.setenv(key, val)
+    monkeypatch.setenv("TPU_TOPOLOGY", "2x2x2")
+
+    recorded: dict = {}
+
+    def fake_set_tpu_launch_env(*, nnodes, nproc_per_node):
+        recorded["nnodes"] = nnodes
+        recorded["nproc_per_node"] = nproc_per_node
+        recorded["gke_vars_present"] = [k for k in gke_vars if k in os.environ]
+        recorded["tpu_topology"] = os.environ.get("TPU_TOPOLOGY")
+
+    fake_dist = types.SimpleNamespace(set_tpu_launch_env=fake_set_tpu_launch_env)
+    fake_tpu = types.SimpleNamespace(distributed=fake_dist)
+    fake_torch = types.SimpleNamespace(tpu=fake_tpu)
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setitem(sys.modules, "torch.tpu", fake_tpu)
+    monkeypatch.setitem(sys.modules, "torch.tpu.distributed", fake_dist)
+    monkeypatch.setattr(
+        os, "execv", lambda exe, argv: recorded.setdefault("execv", argv)
+    )
+
+    _tpu_torchrun.main(
+        [
+            "--nnodes",
+            "1",
+            "--nproc-per-node",
+            "4",
+            "--",
+            "--standalone",
+            "--nproc_per_node=4",
+            "-m",
+            "pkg.worker",
+        ]
+    )
+
+    assert recorded["nnodes"] == 1
+    assert recorded["nproc_per_node"] == 4
+    assert recorded["gke_vars_present"] == []
+    assert recorded["tpu_topology"] == "2x2x2"
+
+    # Multi-node (--nnodes > 1) keeps GKE multi-host vars untouched.
+    for key, val in gke_vars.items():
+        monkeypatch.setenv(key, val)
+    recorded.clear()
+    _tpu_torchrun.main(
+        [
+            "--nnodes",
+            "2",
+            "--nproc-per-node",
+            "4",
+            "--",
+            "--nnodes=2",
+            "--nproc_per_node=4",
+            "-m",
+            "pkg.worker",
+        ]
+    )
+    assert recorded["nnodes"] == 2
+    assert set(recorded["gke_vars_present"]) == set(gke_vars)
+
+    with pytest.raises(SystemExit):
+        _tpu_torchrun.main(["--nnodes", "0", "--nproc-per-node", "4", "--", "-m", "m"])
+
+
+def test_run_subprocess_cpu_only_sets_autoload_0(capture_popen, monkeypatch):
+    monkeypatch.setattr(
+        accelerator,
+        "_probe_accelerator",
+        lambda: pytest.fail("cpu_only run_subprocess must not probe accelerators"),
+    )
+    monkeypatch.setenv("TORCH_TPU_TOPOLOGY", "stale-topo")
+    monkeypatch.setenv("TPU_WORKER_HOSTNAMES", "pod-0,pod-1")
+
+    launcher.run_subprocess("pkg.setup", ["--flag"], cpu_only=True)
+    call = capture_popen[-1]
+    assert call["cmd"] == [sys.executable, "-m", "pkg.setup", "--flag"]
+    assert call["env"][accelerator.DEVICE_ENV] == "cpu"
+    assert call["env"]["TORCH_DEVICE_BACKEND_AUTOLOAD"] == "0"
+    assert accelerator._PROBED_ACCELERATOR_ENV not in call["env"]
+    assert "TORCH_TPU_TOPOLOGY" not in call["env"]
+    assert "TPU_WORKER_HOSTNAMES" not in call["env"]
+
+    # Caller env= overrides last.
+    launcher.run_subprocess(
+        "pkg.setup",
+        [],
+        env={"TORCH_DEVICE_BACKEND_AUTOLOAD": "1", "CUSTOM": "yes"},
+        cpu_only=True,
+    )
+    override_env = capture_popen[-1]["env"]
+    assert override_env["TORCH_DEVICE_BACKEND_AUTOLOAD"] == "1"
+    assert override_env["CUSTOM"] == "yes"
+
+
+def test_run_torchrun_cpu_only_never_probes_hardware(capture_popen, monkeypatch):
+    monkeypatch.setattr(
+        accelerator,
+        "_probe_accelerator",
+        lambda: pytest.fail("cpu_only run_torchrun must not probe accelerators"),
+    )
+    # Without DEVICES_PER_NODE_ENV, cpu_only falls back to CPU_MAX_RANKS without probing.
+    monkeypatch.delenv(placement.DEVICES_PER_NODE_ENV, raising=False)
+    group = nodes.NodeGroup(
+        node_rank=0, num_nodes=2, leader_addr="leader", rdzv_port=29400
+    )
+    assert (
+        launcher.run_torchrun(
+            "pkg.worker",
+            [],
+            world_size=4,
+            rdzv_id="cpu-single-no-env",
+            node_group=group,
+            cpu_only=True,
+        )
+        is True
+    )
+    assert "--standalone" in capture_popen[-1]["cmd"]
+    assert "--nproc_per_node=4" in capture_popen[-1]["cmd"]
+
+    # With DEVICES_PER_NODE_ENV set, cpu_only respects it for multi-node sizing.
+    monkeypatch.setenv(placement.DEVICES_PER_NODE_ENV, "4")
+    ran = launcher.run_torchrun(
+        "pkg.worker",
+        [],
+        world_size=8,
+        rdzv_id="cpu-multi",
+        node_group=group,
+        cpu_only=True,
+    )
+    assert ran is True
+    assert "--nnodes=2" in capture_popen[-1]["cmd"]
+    assert "--nproc_per_node=4" in capture_popen[-1]["cmd"]
+    assert capture_popen[-1]["env"]["TORCH_DEVICE_BACKEND_AUTOLOAD"] == "0"
+
+
+def test_deleted_legacy_helpers_are_removed():
+    assert not hasattr(launcher, "local_nprocs_for_world_size")
+    assert not hasattr(accelerator, "single_host_env")

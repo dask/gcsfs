@@ -49,17 +49,18 @@ print(json.dumps({"kind": kind, "count": count, "name": name}))
 """.strip()
 
 
-def single_host_env() -> dict[str, str]:
-    """Return ``os.environ`` without settings that must not leak into a child.
+def _probe_env() -> dict[str, str]:
+    """Return ``os.environ`` without vars that could skew the accelerator probe.
 
-    ``TORCH_DEVICE_BACKEND_AUTOLOAD=0`` (set around TPU DataLoader workers) would
-    hide TorchTPU, and inherited ``TORCH_TPU_*`` launch/slice settings would make
-    TorchTPU wait for peers that are not part of a single-host process tree.
+    ``TORCH_DEVICE_BACKEND_AUTOLOAD=0`` would hide TorchTPU, inherited
+    ``TORCH_TPU_*`` launch/slice settings would make TorchTPU wait for peers,
+    and ``_GCSFS_SUBSYSTEM_PROBED_ACCELERATOR`` must not leak into a fresh probe.
     """
     return {
         key: value
         for key, value in os.environ.items()
-        if key != _TORCH_AUTOLOAD_ENV and not key.startswith(_TPU_ENV_PREFIX)
+        if key not in (_TORCH_AUTOLOAD_ENV, _PROBED_ACCELERATOR_ENV)
+        and not key.startswith(_TPU_ENV_PREFIX)
     }
 
 
@@ -81,8 +82,7 @@ def _probe_accelerator() -> tuple[str, int, str]:
     forwarded = os.environ.get(_PROBED_ACCELERATOR_ENV, "").strip()
     if forwarded:
         return _parse_probe(forwarded)
-    env = single_host_env()
-    env.pop(_PROBED_ACCELERATOR_ENV, None)
+    env = _probe_env()
     try:
         proc = subprocess.run(
             [sys.executable, "-c", _PROBE_SNIPPET],

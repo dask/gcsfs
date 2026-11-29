@@ -2,81 +2,33 @@
 
 from __future__ import annotations
 
-import math
+import ipaddress
 import os
 import signal
 import subprocess
 import sys
 from collections.abc import Mapping, Sequence
 
-from gcsfs.tests.perf.subsystembenchmarks._common import accelerator
-from gcsfs.tests.perf.subsystembenchmarks._common.child_env import (
+from gcsfs.tests.perf.subsystembenchmarks._common import (
+    accelerator,
+    child_env,
+    nodes,
+    placement,
+)
+from gcsfs.tests.perf.subsystembenchmarks._common.child_env import (  # noqa: F401
     TPU_SLICE_ADDRESSES_ENV,
     TPU_SLICE_TOPOLOGY_ENV,
 )
 from gcsfs.tests.perf.subsystembenchmarks._common.nodes import NodeGroup
 
-RDZV_READ_TIMEOUT_S = 1800
+# read_timeout bounds how long followers wait during leader setup (up to 3600s
+# Rapid Cache wait + save_source); GKE backoffLimit: 0 bounds dead-follower wait.
+RDZV_READ_TIMEOUT_S = 7200
 RDZV_JOIN_TIMEOUT_S = 7200
 
-_TORCH_AUTOLOAD_ENV = "TORCH_DEVICE_BACKEND_AUTOLOAD"
-_TPU_TOPOLOGY_ENV = "TORCH_TPU_TOPOLOGY"
-_TPU_SLICEBUILDER_ADDRESSES_ENV = "TORCH_TPU_SLICEBUILDER_ADDRESSES"
 _TPU_TORCHRUN_MODULE = "gcsfs.tests.perf.subsystembenchmarks._common._tpu_torchrun"
 
 _rdzv_step = 0
-
-
-def _placement_for_world_size(
-    world_size: int,
-    node_group: NodeGroup | None = None,
-    *,
-    devices_per_node: int | None = None,
-) -> tuple[int, int]:
-    """Return ``(active_nodes, local_nprocs)`` for ``world_size`` on this node."""
-    if world_size <= 0:
-        raise ValueError(f"world_size must be positive, got {world_size}")
-    if node_group is None:
-        return 1, world_size
-
-    if devices_per_node is None:
-        from gcsfs.tests.perf.subsystembenchmarks._common import placement
-
-        per_node = placement.devices_per_node()
-    else:
-        per_node = devices_per_node
-    if per_node <= 0:
-        raise ValueError(f"devices_per_node must be positive, got {per_node}")
-
-    if world_size <= per_node:
-        return 1, world_size if node_group.is_leader else 0
-
-    active_nodes = math.ceil(world_size / per_node)
-    if active_nodes > node_group.num_nodes:
-        raise ValueError(
-            f"world_size={world_size} requires {active_nodes} nodes at "
-            f"{per_node} devices/node, but job has {node_group.num_nodes}"
-        )
-    if world_size % active_nodes != 0:
-        raise ValueError(
-            f"world_size={world_size} is not evenly divisible across "
-            f"{active_nodes} nodes"
-        )
-    if node_group.node_rank >= active_nodes:
-        return active_nodes, 0
-    return active_nodes, world_size // active_nodes
-
-
-def local_nprocs_for_world_size(
-    world_size: int,
-    node_group: NodeGroup | None = None,
-    *,
-    devices_per_node: int | None = None,
-) -> int:
-    """Return how many ranks this node should launch for ``world_size``."""
-    return _placement_for_world_size(
-        world_size, node_group, devices_per_node=devices_per_node
-    )[1]
 
 
 def next_rdzv_port(node_group: NodeGroup) -> int:
@@ -90,6 +42,13 @@ def next_rdzv_port(node_group: NodeGroup) -> int:
     """
     global _rdzv_step
     port = node_group.rdzv_port + _rdzv_step
+    if port > 65535:
+        raise ValueError(
+            f"Rendezvous port overflow: base {node_group.rdzv_port} + "
+            f"step {_rdzv_step} = {port} exceeds 65535"
+        )
+    if port < 1:
+        raise ValueError(f"Rendezvous port must be in [1, 65535], got {port}")
     _rdzv_step += 1
     return port
 
@@ -100,54 +59,36 @@ def reset_rdzv_step() -> None:
     _rdzv_step = 0
 
 
-def _tpu_slice_env() -> dict[str, str]:
-    """Return the TorchTPU slice env a multi-host TPU launch needs."""
-    topology = (
-        os.environ.get(TPU_SLICE_TOPOLOGY_ENV, "").strip()
-        or os.environ.get(_TPU_TOPOLOGY_ENV, "").strip()
-    )
-    addresses = (
-        os.environ.get(TPU_SLICE_ADDRESSES_ENV, "").strip()
-        or os.environ.get(_TPU_SLICEBUILDER_ADDRESSES_ENV, "").strip()
-    )
-    if not topology or not addresses:
-        raise accelerator.AcceleratorSetupError(
-            f"Multi-node TPU launch requires {TPU_SLICE_TOPOLOGY_ENV} "
-            f"(or {_TPU_TOPOLOGY_ENV}) and {TPU_SLICE_ADDRESSES_ENV} "
-            f"(or {_TPU_SLICEBUILDER_ADDRESSES_ENV})"
-        )
-    return {_TPU_TOPOLOGY_ENV: topology, _TPU_SLICEBUILDER_ADDRESSES_ENV: addresses}
+def _format_rdzv_endpoint(host: str, port: int) -> str:
+    """Format ``host:port``, bracketing IPv6 address literals for torchrun."""
+    candidate = host[1:-1] if host.startswith("[") and host.endswith("]") else host
+    try:
+        addr = ipaddress.ip_address(candidate)
+    except ValueError:
+        return f"{host}:{port}"
+    if isinstance(addr, ipaddress.IPv6Address):
+        return f"[{candidate}]:{port}"
+    return f"{host}:{port}"
 
 
-def _build_child_env(
-    kind: str,
-    env: Mapping[str, str] | None = None,
-    *,
-    multi_host_tpu: bool = False,
-    cpu_only: bool = False,
-) -> dict[str, str]:
-    """Return the environment for a child process running on ``kind``.
-
-    Single-host children start from ``accelerator.single_host_env()`` (no
-    inherited ``TORCH_TPU_*``; ``_tpu_torchrun`` or the worker sets what it
-    needs). Multi-host TPU launches keep the inherited TorchTPU settings and get
-    the slice topology/addresses explicitly.
-    """
-    if multi_host_tpu:
-        child_env = dict(os.environ)
-        child_env.pop(_TORCH_AUTOLOAD_ENV, None)
-        child_env.update(_tpu_slice_env())
-    else:
-        child_env = accelerator.single_host_env()
-    child_env[accelerator.DEVICE_ENV] = kind
-    child_env.update(accelerator.child_probe_env(kind))
+def _resolve_devices_per_node(devices_per_node: int | None, *, cpu_only: bool) -> int:
+    if devices_per_node is not None:
+        return devices_per_node
     if cpu_only:
-        # Prevent torch_tpu autoload in CPU-only children and their DataLoader
-        # workers on TPU hosts; caller env overrides still win below.
-        child_env[_TORCH_AUTOLOAD_ENV] = "0"
-    if env:
-        child_env.update(env)
-    return child_env
+        return (
+            nodes.int_env(placement.DEVICES_PER_NODE_ENV) or accelerator.CPU_MAX_RANKS
+        )
+    return placement.devices_per_node()
+
+
+def _launch_env(
+    spec: child_env.LaunchSpec, env: Mapping[str, str] | None
+) -> dict[str, str]:
+    if not env:
+        return child_env.child_env(spec)
+    resolved = child_env.child_env(spec, base={**os.environ, **env})
+    resolved.update(env)
+    return resolved
 
 
 def _run_managed(cmd: Sequence[str], env: Mapping[str, str]) -> None:
@@ -190,60 +131,66 @@ def run_torchrun(
     for ranks that never touch a device. Multi-node launches allocate rendezvous
     ports with ``next_rdzv_port`` (see its lockstep contract).
     """
-    active_nodes, local_nprocs = _placement_for_world_size(
-        world_size, node_group, devices_per_node=devices_per_node
-    )
-    if local_nprocs == 0:
-        if active_nodes > 1:
-            next_rdzv_port(node_group)
-        return False
-
     kind = "cpu" if cpu_only else accelerator.device_kind()
-    if kind == "tpu":
-        # TorchTPU owns one chip per process; CUDA ranks may share a GPU.
-        capacity = accelerator.local_device_count()
-        if local_nprocs > capacity:
-            raise accelerator.AcceleratorSetupError(
-                f"local_nprocs={local_nprocs} exceeds local tpu device count "
-                f"{capacity}"
-            )
+    per_node = _resolve_devices_per_node(devices_per_node, cpu_only=cpu_only)
+    plan = placement.plan_world_size(world_size, kind, per_node, node_group)
 
-    child_env = _build_child_env(
-        kind,
-        env,
-        multi_host_tpu=(kind == "tpu" and active_nodes > 1),
-        cpu_only=cpu_only,
-    )
-
-    if active_nodes == 1:
-        torchrun_args = ["--standalone", f"--nproc_per_node={local_nprocs}"]
+    if plan.active_nodes == 1:
+        if plan.local_nprocs == 0:
+            return False
+        spec = child_env.LaunchSpec(
+            kind=kind,
+            world_size=world_size,
+            local_nprocs=plan.local_nprocs,
+            active_nodes=1,
+            node_group=node_group,
+        )
+        launch_env = _launch_env(spec, env)
+        torchrun_args = ["--standalone", f"--nproc_per_node={plan.local_nprocs}"]
     else:
+        assert node_group is not None
+        # Validate child env before stepping the rendezvous port on both active
+        # and inactive nodes so validation errors never drift ports out of step.
+        spec = child_env.LaunchSpec(
+            kind=kind,
+            world_size=world_size,
+            local_nprocs=plan.local_nprocs or plan.devices_needed,
+            active_nodes=plan.active_nodes,
+            node_group=node_group,
+        )
+        launch_env = _launch_env(spec, env)
+        port = next_rdzv_port(node_group)
+        if plan.local_nprocs == 0:
+            return False
+        endpoint = _format_rdzv_endpoint(node_group.leader_addr, port)
         torchrun_args = [
-            f"--nnodes={active_nodes}",
-            f"--nproc_per_node={local_nprocs}",
+            f"--nnodes={plan.active_nodes}",
+            f"--nproc_per_node={plan.local_nprocs}",
             f"--node_rank={node_group.node_rank}",
             "--rdzv_backend=c10d",
-            f"--rdzv_endpoint={node_group.leader_addr}:{next_rdzv_port(node_group)}",
+            f"--rdzv_endpoint={endpoint}",
             f"--rdzv_id={rdzv_id}",
             f"--rdzv_conf=read_timeout={RDZV_READ_TIMEOUT_S},"
             f"join_timeout={RDZV_JOIN_TIMEOUT_S}",
         ]
     torchrun_args += ["-m", module, *args]
 
-    if kind == "tpu" and active_nodes == 1 and local_nprocs > 1:
+    if kind == "tpu" and plan.active_nodes == 1 and plan.local_nprocs > 1:
         cmd = [
             sys.executable,
             "-m",
             _TPU_TORCHRUN_MODULE,
+            "--nnodes",
+            "1",
             "--nproc-per-node",
-            str(local_nprocs),
+            str(plan.local_nprocs),
             "--",
             *torchrun_args,
         ]
     else:
         cmd = [sys.executable, "-m", "torch.distributed.run", *torchrun_args]
 
-    _run_managed(cmd, child_env)
+    _run_managed(cmd, launch_env)
     return True
 
 
@@ -252,7 +199,18 @@ def run_subprocess(
     args: Sequence[str],
     *,
     env: Mapping[str, str] | None = None,
+    cpu_only: bool = False,
 ) -> None:
-    """Launch ``module`` in an isolated single-host Python subprocess."""
-    child_env = _build_child_env(accelerator.device_kind(), env)
-    _run_managed([sys.executable, "-m", module, *args], child_env)
+    """Launch ``module`` in an isolated single-host Python subprocess.
+
+    ``cpu_only`` pins the child to CPU (disabling Torch device backend autoload)
+    without probing host accelerators.
+    """
+    kind = "cpu" if cpu_only else accelerator.device_kind()
+    spec = child_env.LaunchSpec(
+        kind=kind,
+        world_size=1,
+        local_nprocs=1,
+        active_nodes=1,
+    )
+    _run_managed([sys.executable, "-m", module, *args], _launch_env(spec, env))
