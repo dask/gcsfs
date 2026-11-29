@@ -125,7 +125,7 @@ def test_preflight_uses_gcsfs_even_when_storage_emulator_host_set(monkeypatch):
     import gcsfs
 
     monkeypatch.setattr(gcsfs, "GCSFileSystem", fake_ctor)
-    preflight.check("my-project", "europe-west1", "ssb-gpu", set())
+    preflight.check("my-project", "us-central1", "ssb-gpu", set())
     assert created_with == [("my-project", True)]
     fake_fs.mkdir.assert_called_once()
     fake_fs.rmdir.assert_called_once()
