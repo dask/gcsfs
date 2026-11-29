@@ -1,6 +1,9 @@
+import contextlib
 import json
 import os
+import queue
 import struct
+from unittest.mock import MagicMock
 
 import fsspec
 import pytest
@@ -12,7 +15,9 @@ from torch.distributed.checkpoint.metadata import (  # noqa: E402
     MetadataIndex,
     TensorStorageMetadata,
 )
+from torch.multiprocessing.spawn import ProcessRaisedException  # noqa: E402
 
+from gcsfs.tests.perf.subsystembenchmarks._common import launcher  # noqa: E402
 from gcsfs.tests.perf.subsystembenchmarks.checkpointing.driver import (  # noqa: E402
     ResourceSnapshot,
 )
@@ -24,7 +29,12 @@ from gcsfs.tests.perf.subsystembenchmarks.checkpointing.pytorch.reference import
     load_weights,
 )
 from gcsfs.tests.perf.subsystembenchmarks.checkpointing.pytorch.tests.tiny import (  # noqa: E402
+    PATHS,
     make_params,
+    select_path,
+)
+from gcsfs.tests.perf.subsystembenchmarks.checkpointing.pytorch.write import (  # noqa: E402
+    driver as write_driver_mod,
 )
 from gcsfs.tests.perf.subsystembenchmarks.checkpointing.pytorch.write.driver import (  # noqa: E402
     PyTorchCheckpointWriteDriver,
@@ -44,8 +54,10 @@ _SAVE_CASES_4RANK = [
 ]
 
 
+@pytest.mark.parametrize("path", PATHS)
 @pytest.mark.parametrize("model_kind, sizes", _SAVE_CASES_4RANK)
-def test_save_roundtrip(tmp_path, tiny_models, monkeypatch, model_kind, sizes):
+def test_save_roundtrip(tmp_path, tiny_models, monkeypatch, model_kind, sizes, path):
+    select_path(monkeypatch, path)
     FsspecReader, _ = common.import_fsspec_filesystem()
     params = _params(tiny_models[model_kind], world_size=4, rounds=3, **sizes)
     params.target_layout().validate()
@@ -62,7 +74,15 @@ def test_save_roundtrip(tmp_path, tiny_models, monkeypatch, model_kind, sizes):
             captured_bytes_written.extend(s["bytes_written"] for s in data["stats"])
         return data
 
+    orig_read_stats = common.read_stats
+
+    def _spy_read_stats(stats_dir):
+        stats = orig_read_stats(stats_dir)
+        captured_bytes_written.extend(s["bytes_written"] for s in stats)
+        return stats
+
     monkeypatch.setattr(common, "run_worker", _spy_run_worker)
+    monkeypatch.setattr(common, "read_stats", _spy_read_stats)
 
     driver.setup(prefix, params)
     result = driver.run(prefix, params)
@@ -81,9 +101,13 @@ def test_save_roundtrip(tmp_path, tiny_models, monkeypatch, model_kind, sizes):
     assert len(result.durations) == 3
     assert all(d > 0 for d in result.durations)
     assert result.bytes_transferred is None
-    assert result.window is not None and result.window[0] <= result.window[1]
-    assert isinstance(result.resource_metrics, ResourceSnapshot)
-    assert result.resource_metrics.vcpus >= 1
+    if path == "torchrun":
+        assert result.window is not None and result.window[0] <= result.window[1]
+        assert isinstance(result.resource_metrics, ResourceSnapshot)
+        assert result.resource_metrics.vcpus >= 1
+    else:
+        # Main's window and ResourceMonitor scope stay in the case process.
+        assert result.window is None and result.resource_metrics is None
     assert result.extra_columns.keys() == {"dcp_write_bytes_per_rank_max"}
     assert len(captured_bytes_written) == 4
     assert result.extra_columns["dcp_write_bytes_per_rank_max"] == max(
@@ -113,7 +137,11 @@ def test_save_roundtrip(tmp_path, tiny_models, monkeypatch, model_kind, sizes):
     result.verify()
 
 
-def test_save_verify_detects_corruption(tmp_path, tiny_models, capfd):
+@pytest.mark.parametrize("path", PATHS)
+def test_save_verify_detects_corruption(
+    tmp_path, tiny_models, capfd, monkeypatch, path
+):
+    select_path(monkeypatch, path)
     FsspecReader, _ = common.import_fsspec_filesystem()
     params = _params(
         tiny_models["llama"], strategy="fsdp", dp=2, world_size=2, rounds=2
@@ -141,13 +169,15 @@ def test_save_verify_detects_corruption(tmp_path, tiny_models, capfd):
     blob[pos : pos + 4] = struct.pack("<f", corrupted_val)
     distcp_path.write_bytes(bytes(blob))
 
+    message = "rank 0: value mismatch in 1 entries, e.g. model.embed_tokens.weight"
     capfd.readouterr()
+    if path == "mp_spawn":
+        with pytest.raises((ProcessRaisedException, RuntimeError), match=message):
+            result.verify()
+        return
     with pytest.raises(RuntimeError, match="Subprocess exited with status"):
         result.verify()
-    stderr = capfd.readouterr().err
-    assert (
-        "rank 0: value mismatch in 1 entries, e.g. model.embed_tokens.weight" in stderr
-    )
+    assert message in capfd.readouterr().err
 
 
 @pytest.mark.parametrize(
@@ -160,16 +190,16 @@ def test_save_verify_detects_corruption(tmp_path, tiny_models, capfd):
 )
 def test_verify_reader_uses_blockcache_on_gcs_only(monkeypatch, prefix, kwargs):
     monkeypatch.setattr(
-        _worker,
+        common,
         "import_fsspec_filesystem",
         lambda: (lambda p, **kw: (p, kw), None),
     )
-    assert _worker._reader_for(prefix) == (prefix, kwargs)
+    assert common.reader_for(prefix) == (prefix, kwargs)
 
 
 @pytest.mark.parametrize("prefix", ["gcs://b/ckpt", "gcs://b/ckpt/"])
 def test_step_prefix_is_normalized(prefix):
-    assert _worker.step_prefix(prefix, 1) == "gcs://b/ckpt/step-1/"
+    assert common.step_prefix(prefix, 1) == "gcs://b/ckpt/step-1/"
 
 
 @pytest.mark.parametrize("rounds", [1, 3])
@@ -230,3 +260,112 @@ def test_worker_save_deletes_earlier_steps_after_the_monitored_window(
     assert len(barriers) == 2 * rounds + 2
     assert steps_at_window_end == [f"step-{r}" for r in range(rounds)]
     assert [p.name for p in ckpt_dir.iterdir()] == [f"step-{rounds - 1}"]
+
+
+@pytest.mark.parametrize("rounds, expected_barriers", [(1, 2), (3, 8)])
+def test_rank_save_skips_post_round_barrier_on_round_zero(
+    tmp_path, monkeypatch, rounds, expected_barriers
+):
+    barriers = []
+    monkeypatch.setattr(
+        write_driver_mod,
+        "rank_session",
+        lambda *a, **kw: contextlib.nullcontext(torch.device("cpu")),
+    )
+    monkeypatch.setattr(write_driver_mod, "build_state", lambda *a, **kw: {})
+    monkeypatch.setattr(write_driver_mod, "warm_up", lambda *a, **kw: None)
+    monkeypatch.setattr(write_driver_mod.dist, "barrier", lambda: barriers.append(1))
+
+    ckpt_dir = tmp_path / f"ckpt-r{rounds}"
+    steps_after_each_save = []
+
+    def fake_dcp_save(state, *, storage_writer, planner):
+        fs, root = fsspec.core.url_to_fs(storage_writer.path)
+        os.makedirs(root, exist_ok=True)
+        with open(os.path.join(root, ".metadata"), "wb") as f:
+            f.write(b"ok")
+        steps_after_each_save.append(sorted(p.name for p in ckpt_dir.iterdir()))
+
+    monkeypatch.setattr(write_driver_mod.dcp, "save", fake_dcp_save)
+
+    stats_dir = tmp_path / f"stats-r{rounds}"
+    stats_dir.mkdir()
+    q = queue.Queue()
+    params = _params("fake", strategy="fsdp", dp=2, world_size=2, rounds=rounds)
+
+    write_driver_mod._rank_save(
+        0,
+        2,
+        29500,
+        ckpt_dir.as_uri(),
+        params,
+        q,
+        weights={},
+        stats_dir=str(stats_dir),
+    )
+
+    assert len(q.get_nowait()) == rounds
+    assert len(barriers) == expected_barriers
+    # Main deletes step r-1 inside round r, so the deletes stay in the window.
+    assert steps_after_each_save == [
+        [f"step-{r - 1}", f"step-{r}"] if r else ["step-0"] for r in range(rounds)
+    ]
+    assert [p.name for p in ckpt_dir.iterdir()] == [f"step-{rounds - 1}"]
+
+
+def test_write_driver_close_clears_weights_without_verify(
+    tmp_path, tiny_models, monkeypatch
+):
+    params = _params(
+        tiny_models["llama"], strategy="fsdp", dp=2, world_size=2, rounds=1
+    )
+    prefix = (tmp_path / "ckpt_close").as_uri()
+    driver = PyTorchCheckpointWriteDriver()
+    driver.setup(prefix, params)
+
+    captured_weights = []
+    orig_load_shared_weights = write_driver_mod.load_shared_weights
+
+    def spy_load_shared_weights(mid):
+        w = orig_load_shared_weights(mid)
+        captured_weights.append(w)
+        return w
+
+    verify_spawns = []
+    orig_run_split = write_driver_mod.run_split
+
+    def spy_run_split(*args, **kwargs):
+        verify_spawns.append(args)
+        return orig_run_split(*args, **kwargs)
+
+    monkeypatch.setattr(
+        write_driver_mod, "load_shared_weights", spy_load_shared_weights
+    )
+    monkeypatch.setattr(write_driver_mod, "run_split", spy_run_split)
+
+    monkeypatch.setattr(
+        launcher, "run_torchrun", lambda *a, **k: pytest.fail("CPU uses mp.spawn")
+    )
+    result = driver.run(prefix, params)
+    assert getattr(result, "close", None) is not None
+    assert len(captured_weights) == 1 and len(captured_weights[0]) > 0
+    result.close()
+    result.close()
+    assert captured_weights == [{}]
+    assert verify_spawns == []
+
+    # Error after load_shared_weights before CheckpointResult return also clears weights.
+    weights_err = {"w": 1}
+    fake_ranks = MagicMock()
+    monkeypatch.setattr(
+        write_driver_mod, "load_shared_weights", lambda mid: weights_err
+    )
+    monkeypatch.setattr(
+        write_driver_mod,
+        "spawn_with_stats",
+        lambda *a, **kw: (fake_ranks, [{"corrupt": 1}]),
+    )
+    with pytest.raises(KeyError):
+        driver.run(prefix, params)
+    fake_ranks.join.assert_called_once_with()
+    assert weights_err == {}

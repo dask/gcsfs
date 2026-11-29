@@ -11,6 +11,9 @@ from torch.distributed.tensor import DTensor
 from torch.distributed.tensor._utils import compute_local_shape_and_global_offset
 from transformers import AutoModelForCausalLM
 
+from gcsfs.tests.perf.subsystembenchmarks.checkpointing._dist import (
+    _ensure_open_file_limit,
+)
 from gcsfs.tests.perf.subsystembenchmarks.checkpointing.model_staging import (
     model_dir,
     safetensors_files,
@@ -237,7 +240,7 @@ def ensure_canonical_weights(model_id: str) -> str:
 def load_weights(model_id: str) -> MmapWeightStore:
     """Open the staged weights read-only, preferring the canonical copy.
 
-    Ranks only open files: the benchmark parent runs ``ensure_canonical_weights``
+    Ranks only open files: the launching process runs ``ensure_canonical_weights``
     once (``DCPDriver.prepare``) before launching them.
     """
     staged_dir = model_dir(model_id)
@@ -245,6 +248,19 @@ def load_weights(model_id: str) -> MmapWeightStore:
     if os.path.isfile(canonical_path):
         return MmapWeightStore([canonical_path])
     return MmapWeightStore(_source_safetensors(staged_dir))
+
+
+def load_shared_weights(model_id: str) -> dict[str, torch.Tensor]:
+    """Main's CPU loader: the full state dict in shared memory for ``mp.spawn`` ranks."""
+    _ensure_open_file_limit()
+    model = AutoModelForCausalLM.from_pretrained(
+        model_dir(model_id), dtype=torch.bfloat16, local_files_only=True
+    )
+    state = model.state_dict()
+    del model
+    for tensor in state.values():
+        tensor.share_memory_()
+    return state
 
 
 def _random_slice(

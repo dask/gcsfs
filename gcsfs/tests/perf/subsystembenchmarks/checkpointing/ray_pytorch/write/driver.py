@@ -11,6 +11,7 @@ import ray
 import torch.distributed as dist
 
 from gcsfs.tests.perf.subsystembenchmarks.checkpointing._dist import (
+    cpu_main_path,
     reduce_durations,
     setup_distributed_env,
 )
@@ -26,6 +27,7 @@ from gcsfs.tests.perf.subsystembenchmarks.checkpointing.ray_pytorch.common impor
     run_ray_workers,
     run_subprocess_worker,
     setup_model_and_optimizer,
+    shutdown_ray,
     stage_checkpoint_locally,
     upload_checkpoint,
 )
@@ -116,10 +118,17 @@ class RayCheckpointWriteDriver(CheckpointDriver):
     """Driver for Ray checkpoint save benchmarks."""
 
     def setup(self, prefix: str, params):
-        """Stage GCS model weights outside the timed/monitored save window."""
-        stage_gcs_model(params.model_id)
+        """Stages GCS model weights for the accelerator path (CPU: pre-staged)."""
+        if not cpu_main_path():
+            stage_gcs_model(params.model_id)
 
     def run(self, prefix: str, params) -> CheckpointResult:
         """Executes the checkpoint save benchmark across Ray actor workers."""
-        data = run_subprocess_worker("save", prefix, params, expect_result=True)
-        return CheckpointResult(durations=data["durations"])
+        if not cpu_main_path():
+            data = run_subprocess_worker("save", prefix, params, expect_result=True)
+            return CheckpointResult(durations=data["durations"])
+        try:
+            durations = run_ray_save(prefix, params)
+            return CheckpointResult(durations=durations)
+        finally:
+            shutdown_ray()

@@ -109,6 +109,7 @@ def test_parallelize_model_uses_device_type(monkeypatch):
 def test_drivers_run_inside_launcher_subprocess(monkeypatch):
     staged = []
     calls = []
+    monkeypatch.setattr(accelerator, "device_kind", lambda: "cuda")
     monkeypatch.setattr(write_driver, "stage_gcs_model", lambda m: staged.append(m))
     monkeypatch.setattr(read_driver, "stage_gcs_model", lambda m: staged.append(m))
 
@@ -144,6 +145,97 @@ def test_drivers_run_inside_launcher_subprocess(monkeypatch):
     assert ops == ["save", "setup_load", "load"]
 
 
+def test_cpu_drivers_keep_main_in_process_ray(monkeypatch):
+    """CPU without --nodes: main's in-process ray.init + default actors, no TMPDIR."""
+    for name in ("run_subprocess", "run_torchrun"):
+        monkeypatch.setattr(
+            launcher,
+            name,
+            lambda *a, _n=name, **k: pytest.fail(f"CPU main path called {_n}"),
+        )
+    for mod in (write_driver, read_driver):
+        monkeypatch.setattr(
+            mod,
+            "stage_gcs_model",
+            lambda m: pytest.fail("CPU uses the pre-staged model"),
+        )
+    events = []
+    ray_started = False
+    monkeypatch.setattr(common.ray, "is_initialized", lambda: ray_started)
+
+    def fake_init(**kwargs):
+        nonlocal ray_started
+        ray_started = True
+        events.append(("init", kwargs))
+
+    def fake_shutdown():
+        nonlocal ray_started
+        ray_started = False
+        events.append("shutdown")
+
+    monkeypatch.setattr(common.ray, "init", fake_init)
+    monkeypatch.setattr(common.ray, "shutdown", fake_shutdown)
+    monkeypatch.setattr(common.ray, "get", lambda refs: refs)
+    monkeypatch.setattr(common, "find_free_port", lambda: 29600)
+    monkeypatch.setattr(
+        common, "kill_actors", lambda w: pytest.fail("main does not kill actors")
+    )
+
+    class _Handle:
+        def __getattr__(self, name):
+            return SimpleNamespace(
+                remote=lambda: [(1.0, 2.0)] if "rounds" in name else None
+            )
+
+    class _FakeWorkerCls:
+        def __init__(self, label):
+            self.label = label
+
+        def options(self, **kwargs):
+            pytest.fail("main creates actors without .options()")
+
+        def remote(self, *args):
+            events.append((self.label, args[:3]))
+            return _Handle()
+
+    monkeypatch.setattr(write_driver, "RayCheckpointSaveWorker", _FakeWorkerCls("save"))
+    monkeypatch.setattr(
+        read_driver, "RayCheckpointSetupWorker", _FakeWorkerCls("setup")
+    )
+    monkeypatch.setattr(read_driver, "RayCheckpointLoadWorker", _FakeWorkerCls("load"))
+    tmpdir = os.environ.get("TMPDIR")
+
+    params = _make_params(world_size=2, rounds=1, setup_world_size=1)
+    write_driver.RayCheckpointWriteDriver().setup("gs://b/ckpt", params)
+    assert write_driver.RayCheckpointWriteDriver().run(
+        "gs://b/ckpt", params
+    ).durations == [1.0]
+    read_driver.RayCheckpointReadDriver().setup("gs://b/ckpt", params)
+    assert read_driver.RayCheckpointReadDriver().run(
+        "gs://b/ckpt", params
+    ).durations == [1.0]
+
+    main_init = {
+        "include_dashboard": False,
+        "ignore_reinit_error": True,
+        "logging_level": common.logging.WARNING,
+    }
+    assert events == [
+        ("init", main_init),
+        ("save", (0, 2, 29600)),
+        ("save", (1, 2, 29600)),
+        "shutdown",
+        ("init", main_init),
+        ("setup", (0, 1, 29600)),
+        "shutdown",
+        ("init", main_init),
+        ("load", (0, 2, 29600)),
+        ("load", (1, 2, 29600)),
+        "shutdown",
+    ]
+    assert os.environ.get("TMPDIR") == tmpdir
+
+
 @pytest.mark.parametrize("use_ram_root", [True, False])
 def test_ray_tmpdir_is_per_run_and_removed(monkeypatch, tmp_path, use_ram_root):
     ram_root = str(tmp_path / "ramdisk") if use_ram_root else None
@@ -154,10 +246,10 @@ def test_ray_tmpdir_is_per_run_and_removed(monkeypatch, tmp_path, use_ram_root):
     monkeypatch.setenv("TMPDIR", fallback_tmp)
 
     monkeypatch.setattr(common, "_ram_staging_root", lambda: ram_root)
-    monkeypatch.setattr(common, "ensure_ray_initialized", lambda ws: None)
+    monkeypatch.setattr(common, "_init_isolated_ray", lambda ws: None)
     monkeypatch.setattr(common, "find_free_port", lambda: 29500)
     monkeypatch.setattr(accelerator, "device_kind", lambda: "cuda")
-    monkeypatch.setattr(accelerator, "ray_resources", lambda ws: {"num_gpus": 0.5})
+    monkeypatch.setattr(accelerator, "ray_resources", lambda ws: {"num_gpus": 1})
     monkeypatch.setenv(child_env.CHILD_MARKER_ENV, "1")
 
     seen_tmpdirs: list[str] = []
@@ -217,7 +309,7 @@ def test_ray_tmpdir_is_per_run_and_removed(monkeypatch, tmp_path, use_ram_root):
     expected_env_vars = {"TMPDIR": first_tmpdir, MODEL_CACHE_DIR_ENV: expected_cache}
     assert (
         recorded_options
-        == [{"num_gpus": 0.5, "runtime_env": {"env_vars": expected_env_vars}}] * 2
+        == [{"num_gpus": 1, "runtime_env": {"env_vars": expected_env_vars}}] * 2
     )
     # Each actor receives its explicit rank_env as the 6th arg.
     assert [a[5] for a in recorded_args] == [
@@ -279,11 +371,6 @@ def test_tpu_bootstrap_calls_ray_init_before_set_tpu_launch_env_and_forwards_ran
     monkeypatch.setenv("TORCH_DEVICE_BACKEND_AUTOLOAD", "0")
     monkeypatch.setenv("TPU_WORKER_HOSTNAMES", "pod-0,pod-1")
     monkeypatch.setenv("JOB_COMPLETION_INDEX", "0")
-    monkeypatch.setenv(
-        accelerator._PROBED_ACCELERATOR_ENV,
-        json.dumps({"kind": "tpu", "count": 8, "name": "tpu7x"}),
-    )
-
     monkeypatch.setattr(accelerator, "device_kind", lambda: "tpu")
     monkeypatch.setattr(accelerator, "local_device_count", lambda: 8)
     monkeypatch.setattr(common, "_ram_staging_root", lambda: str(tmp_path))
@@ -393,11 +480,6 @@ def test_tpu_single_rank_skips_set_tpu_launch_env_and_leaves_world_size_unset(
     monkeypatch.setenv("RANK", "0")
     monkeypatch.setenv("TORCH_TPU_TOPOLOGY", "stale")
     monkeypatch.setenv("TPU_WORKER_HOSTNAMES", "pod-0,pod-1")
-    monkeypatch.setenv(
-        accelerator._PROBED_ACCELERATOR_ENV,
-        json.dumps({"kind": "tpu", "count": 8, "name": "tpu7x"}),
-    )
-
     monkeypatch.setattr(accelerator, "device_kind", lambda: "tpu")
     monkeypatch.setattr(accelerator, "local_device_count", lambda: 8)
     monkeypatch.setattr(common, "_ram_staging_root", lambda: str(tmp_path))
@@ -449,7 +531,7 @@ def test_tpu_single_rank_skips_set_tpu_launch_env_and_leaves_world_size_unset(
     assert actor_envs[0] == {child_env.CHILD_MARKER_ENV: "1"}
 
 
-def test_ensure_ray_initialized_rejects_world_size_above_tpu_count(monkeypatch):
+def test_isolated_ray_rejects_world_size_above_tpu_count(monkeypatch):
     monkeypatch.setattr(common.ray, "is_initialized", lambda: False)
     monkeypatch.setattr(accelerator, "device_kind", lambda: "tpu")
     monkeypatch.setattr(accelerator, "local_device_count", lambda: 4)
@@ -459,7 +541,7 @@ def test_ensure_ray_initialized_rejects_world_size_above_tpu_count(monkeypatch):
         lambda **kw: pytest.fail("ray.init must not run when world_size exceeds count"),
     )
     with pytest.raises(ValueError, match="exceeds 4 tpu devices"):
-        common.ensure_ray_initialized(8)
+        common._init_isolated_ray(8)
 
 
 @pytest.mark.parametrize(
@@ -549,12 +631,16 @@ def test_worker_main_runs_op_and_shuts_down_ray(monkeypatch, tmp_path):
     assert json.loads(result_file.read_text(encoding="utf-8")) == {"durations": [1.25]}
 
 
-@pytest.mark.parametrize("world_size,expected_broadcast", [(1, False), (4, True)])
+@pytest.mark.parametrize(
+    "device_type,world_size,expected_broadcast",
+    [("meta", 1, False), ("meta", 4, True), ("cpu", 1, True), ("cpu", 4, True)],
+)
 def test_load_full_state_dict_uses_weights_only_and_broadcast_matches_world_size(
-    monkeypatch, world_size, expected_broadcast
+    monkeypatch, device_type, world_size, expected_broadcast
 ):
+    # Main's CPU path broadcasts from rank 0 even for one rank; accelerators skip it.
     seen_options = []
-    fake_device = torch.device("meta")
+    fake_device = torch.device(device_type)
 
     monkeypatch.setattr(
         read_driver, "setup_distributed_env", lambda rank, ws, port: fake_device

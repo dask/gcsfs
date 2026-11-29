@@ -10,6 +10,7 @@ import traceback
 
 import pytest
 
+from gcsfs.tests.perf.subsystembenchmarks._common import accelerator
 from gcsfs.tests.perf.subsystembenchmarks.checkpointing import model_staging
 
 
@@ -45,9 +46,11 @@ def _model_fs(prefix, get_delay=0.0):
 
 @pytest.fixture
 def cache_dir(tmp_path, monkeypatch):
+    """Private model cache of the accelerator path (inherited by spawned children)."""
     path = tmp_path / "cache"
     path.mkdir()
     monkeypatch.setenv(model_staging.MODEL_CACHE_DIR_ENV, str(path))
+    monkeypatch.setenv(accelerator.DEVICE_ENV, "cuda")
     return path
 
 
@@ -67,6 +70,19 @@ def test_model_dir_keys_gcs_uris_by_bucket_and_path(cache_dir):
     assert model_staging.model_dir("gpt2") == "gpt2"
 
 
+def test_model_dir_on_cpu_main_path_is_mains_prestaged_tmp_dir(tmp_path, monkeypatch):
+    # run-ci.sh / setup.sh pre-stage gs://.../<name> into /tmp/<name> for CPU runs.
+    monkeypatch.setenv(model_staging.MODEL_CACHE_DIR_ENV, str(tmp_path / "cache"))
+    monkeypatch.setenv(accelerator.DEVICE_ENV, "cpu")
+    assert model_staging.model_dir("gs://bucket/models/Llama-3.1-8B/") == (
+        "/tmp/Llama-3.1-8B"
+    )
+    assert model_staging.model_dir("/local/models/gpt2") == "/local/models/gpt2"
+    assert not (tmp_path / "cache").exists()
+    with pytest.raises(ValueError, match="Invalid GCS model_id"):
+        model_staging.model_dir("gs://bucket/..")
+
+
 def test_cache_root_default_is_private(monkeypatch, tmp_path):
     monkeypatch.delenv(model_staging.MODEL_CACHE_DIR_ENV, raising=False)
     monkeypatch.setenv("HOME", str(tmp_path))
@@ -78,6 +94,7 @@ def test_cache_root_default_is_private(monkeypatch, tmp_path):
     assert stat.S_ISDIR(st.st_mode)
     assert stat.S_IMODE(st.st_mode) == 0o700
     assert st.st_uid == os.getuid()
+    monkeypatch.setenv(accelerator.DEVICE_ENV, "cuda")
     assert os.path.dirname(model_staging.model_dir("gs://b/gpt2")) == root
 
     # Env override still works and creates a private root.

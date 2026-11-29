@@ -19,6 +19,7 @@ from gcsfs.tests.perf.subsystembenchmarks.checkpointing.pytorch.read.driver impo
 )
 from gcsfs.tests.perf.subsystembenchmarks.checkpointing.pytorch.tests.tiny import (  # noqa: E402
     make_params,
+    select_path,
 )
 from gcsfs.tests.perf.subsystembenchmarks.checkpointing.pytorch.write.driver import (  # noqa: E402
     PyTorchCheckpointWriteDriver,
@@ -186,6 +187,7 @@ def test_node_rank_handles_empty_env_and_group_rank_fallback(
 def test_write_driver_launches_save_and_verify_as_separate_torchrun_calls(
     tmp_path, monkeypatch
 ):
+    select_path(monkeypatch, "torchrun")
     params = make_params(
         "m",
         name="case-save",

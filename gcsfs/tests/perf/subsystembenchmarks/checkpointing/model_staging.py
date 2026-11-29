@@ -14,6 +14,7 @@ import tempfile
 from collections.abc import Iterator
 
 import gcsfs
+from gcsfs.tests.perf.subsystembenchmarks.checkpointing._dist import cpu_main_path
 
 MODEL_CACHE_DIR_ENV = "GCSFS_SUBSYSTEM_MODEL_CACHE_DIR"
 _DEFAULT_CACHE_ROOT = "~/.cache/gcsfs-subsystembenchmarks"
@@ -60,9 +61,11 @@ def cache_root() -> str:
 def model_dir(model_id: str) -> str:
     """Return the local directory for ``model_id``.
 
-    A ``gs://bucket/path/<name>`` URI maps to ``<cache_root>/<name>-<hash>``, where the
-    hash covers the bucket and object path so URIs sharing a basename do not collide.
-    Local paths and hub IDs are returned unchanged.
+    On ``cpu_main_path()`` a ``gs://bucket/path/<name>`` URI maps to main's
+    ``/tmp/<name>``, which ``run-ci.sh`` and ``setup.sh`` pre-stage. Otherwise it maps
+    to ``<cache_root>/<name>-<hash>``, where the hash covers the bucket and object path
+    so URIs sharing a basename do not collide. Local paths and hub IDs are returned
+    unchanged.
     """
     if not model_id.startswith("gs://"):
         return model_id
@@ -70,6 +73,8 @@ def model_dir(model_id: str) -> str:
     parts = path.split("/")
     if any(part in ("", ".", "..") for part in parts):
         raise ValueError(f"Invalid GCS model_id {model_id!r}")
+    if cpu_main_path():
+        return os.path.join("/tmp", parts[-1])
     digest = hashlib.sha256(path.encode()).hexdigest()[:16]
     return os.path.join(cache_root(), f"{parts[-1]}-{digest}")
 

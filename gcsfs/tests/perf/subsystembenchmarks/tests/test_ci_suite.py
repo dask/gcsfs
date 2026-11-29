@@ -269,6 +269,19 @@ def test_cloudbuild_passes_the_ci_model_id_to_run_ci():
     assert 'CI_MODEL_ID="${CI_MODEL_ID:-gs://huggingface-model-weights/gpt2}"' in text
 
 
+def test_run_ci_stages_the_model_under_its_own_basename(monkeypatch):
+    # CPU checkpoint cases load a gs:// model id from /tmp/<basename>.
+    from gcsfs.tests.perf.subsystembenchmarks._common import accelerator
+    from gcsfs.tests.perf.subsystembenchmarks.checkpointing import model_staging
+
+    text = _run_ci_text()
+    assert 'MODEL_DIR=$(basename "${CI_MODEL_ID%/}")' in text
+    assert 'mv "$HOME/$MODEL_DIR" "/tmp/$MODEL_DIR"' in text
+    assert '"$HOME/gpt2"' not in text
+    monkeypatch.setenv(accelerator.DEVICE_ENV, "cpu")
+    assert model_staging.model_dir("gs://bucket/models/gpt2/") == "/tmp/gpt2"
+
+
 def test_upload_results_works_without_nightly_venv():
     path = os.path.join(
         _REPO_ROOT, "cloudbuild", "subsystembenchmarks", "scripts", "upload-results.sh"

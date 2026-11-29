@@ -25,6 +25,7 @@ from gcsfs.tests.perf.subsystembenchmarks._common import (
     launcher,
 )
 from gcsfs.tests.perf.subsystembenchmarks._common.ports import find_free_port
+from gcsfs.tests.perf.subsystembenchmarks.checkpointing._dist import cpu_main_path
 from gcsfs.tests.perf.subsystembenchmarks.checkpointing._llama_tp import apply_llama_tp
 from gcsfs.tests.perf.subsystembenchmarks.checkpointing.model_staging import (
     MODEL_CACHE_DIR_ENV,
@@ -117,7 +118,17 @@ def _per_run_tmpdir(ram_root: str | None) -> Iterator[str]:
         shutil.rmtree(run_tmpdir, ignore_errors=True)
 
 
-def ensure_ray_initialized(world_size: int | None = None) -> None:
+def ensure_ray_initialized():
+    """Initializes local Ray cluster on CPU if not already running."""
+    if not ray.is_initialized():
+        ray.init(
+            include_dashboard=False,
+            ignore_reinit_error=True,
+            logging_level=logging.WARNING,
+        )
+
+
+def _init_isolated_ray(world_size: int) -> None:
     """Initialize a local Ray cluster after scrubbing inherited rank/TPU env.
 
     On TPU with ``world_size > 1``, ``RAY_EXPERIMENTAL_NOSET_TPU_VISIBLE_CHIPS=1``
@@ -127,23 +138,22 @@ def ensure_ray_initialized(world_size: int | None = None) -> None:
     """
     if ray.is_initialized():
         return
-    ws = world_size if world_size is not None else 1
     kind = accelerator.device_kind()
     if kind == "tpu":
         count = accelerator.local_device_count()
-        if ws > count:
+        if world_size > count:
             raise ValueError(
-                f"world_size {ws} exceeds {count} "
+                f"world_size {world_size} exceeds {count} "
                 f"{accelerator.accelerator_type()} devices"
             )
     spec = child_env.LaunchSpec(
         kind=kind,
-        world_size=ws,
-        local_nprocs=ws,
+        world_size=world_size,
+        local_nprocs=world_size,
         active_nodes=1,
     )
     _apply_env(child_env.child_env(spec))
-    if kind == "tpu" and ws > 1:
+    if kind == "tpu" and world_size > 1:
         os.environ[_RAY_NOSET_TPU_ENV] = "1"
     else:
         os.environ.pop(_RAY_NOSET_TPU_ENV, None)
@@ -181,9 +191,26 @@ def run_ray_workers(
     run_method: str,
     setup_method: str | None = None,
 ):
-    """Spawn ``world_size`` Ray actors, optionally run setup, execute ``run_method``, and kill them."""
+    """Spawn ``world_size`` Ray actors, optionally run setup, then ``run_method``.
+
+    On ``cpu_main_path()`` this is main's in-process flow: plain ``ray.init`` in the
+    case process and default actor options. Otherwise (inside the isolated
+    subprocess) actors get accelerator resources, explicit rank env and a private
+    RAM ``TMPDIR``, and the actors are killed on the way out.
+    """
+    if cpu_main_path():
+        ensure_ray_initialized()
+        port = find_free_port()
+        workers = [
+            worker_cls.remote(rank, world_size, port, prefix, params)
+            for rank in range(world_size)
+        ]
+        if setup_method is not None:
+            ray.get([getattr(w, setup_method).remote() for w in workers])
+        return ray.get([getattr(w, run_method).remote() for w in workers])
+
     model_cache = cache_root()
-    ensure_ray_initialized(world_size)
+    _init_isolated_ray(world_size)
     kind = accelerator.device_kind()
     actor_options = dict(accelerator.ray_resources(world_size))
     port = find_free_port()

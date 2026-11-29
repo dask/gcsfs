@@ -18,7 +18,9 @@ pytest.importorskip("transformers")
 from transformers import AutoModelForCausalLM  # noqa: E402
 
 import gcsfs  # noqa: E402
+from gcsfs.tests.perf.subsystembenchmarks._common import accelerator  # noqa: E402
 from gcsfs.tests.perf.subsystembenchmarks.checkpointing._dist import (  # noqa: E402
+    MIN_OPEN_FILES,
     setup_distributed_env,
 )
 from gcsfs.tests.perf.subsystembenchmarks.checkpointing.model_staging import (  # noqa: E402
@@ -34,6 +36,7 @@ from gcsfs.tests.perf.subsystembenchmarks.checkpointing.pytorch.model import (  
 from gcsfs.tests.perf.subsystembenchmarks.checkpointing.pytorch.reference import (  # noqa: E402
     MmapWeightStore,
     ensure_canonical_weights,
+    load_shared_weights,
     load_weights,
     local_slice,
     random_full,
@@ -358,9 +361,11 @@ def test_local_slice_reassembles_full():
 
 @pytest.fixture
 def cache_dir(tmp_path, monkeypatch):
+    """Private model cache of the accelerator path."""
     path = tmp_path / "cache"
     path.mkdir()
     monkeypatch.setenv(MODEL_CACHE_DIR_ENV, str(path))
+    monkeypatch.setenv(accelerator.DEVICE_ENV, "cuda")
     return path
 
 
@@ -633,3 +638,30 @@ def test_model_and_reference_from_pretrained_use_local_files_only(
         assert kwargs.get("local_files_only") is True, (path, kwargs)
     assert len(model_calls) == 1
     assert model_calls[0][1].get("local_files_only") is True
+
+
+def test_load_shared_weights_is_mains_cpu_loader(tmp_path):
+    """CPU mp.spawn ranks share main's full bf16 state dict through shared memory."""
+    import resource
+
+    model_path = tiny_model_dir(tmp_path, num_layers=1)
+    expected = AutoModelForCausalLM.from_pretrained(
+        model_path, dtype=torch.bfloat16, local_files_only=True
+    ).state_dict()
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    try:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (min(1024, hard), hard))
+        weights = load_shared_weights(model_path)
+        new_soft, _ = resource.getrlimit(resource.RLIMIT_NOFILE)
+        assert new_soft >= (
+            MIN_OPEN_FILES
+            if hard == resource.RLIM_INFINITY
+            else min(hard, MIN_OPEN_FILES)
+        )
+    finally:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+    assert isinstance(weights, dict)
+    assert weights.keys() == expected.keys()
+    for key, tensor in weights.items():
+        assert tensor.is_shared(), key
+        assert torch.equal(tensor, expected[key]), key

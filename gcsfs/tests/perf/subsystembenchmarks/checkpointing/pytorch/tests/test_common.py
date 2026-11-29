@@ -1,14 +1,17 @@
 import contextlib
 import json
+import os
 import pathlib
 import time
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import pytest
 import torch
 
 pytest.importorskip("transformers")
 
+from gcsfs.tests.perf.subsystembenchmarks._common import accelerator  # noqa: E402
 from gcsfs.tests.perf.subsystembenchmarks.checkpointing import (  # noqa: E402
     model_staging,
 )
@@ -28,6 +31,46 @@ def test_import_fsspec_filesystem_returns_reader_and_writer():
     reader_cls, writer_cls = common.import_fsspec_filesystem()
     assert reader_cls.__name__ == "FsspecReader"
     assert writer_cls.__name__ == "FsspecWriter"
+
+
+def test_stats_roundtrip_in_rank_order(tmp_path):
+    for rank in (1, 0):
+        common.write_stats(str(tmp_path), rank, {"rank": rank})
+    assert common.read_stats(str(tmp_path)) == [{"rank": 0}, {"rank": 1}]
+
+
+def test_spawn_with_stats_returns_ranks_and_stats(monkeypatch):
+    fake_ranks = MagicMock()
+
+    def _fake_spawn(prefix, params, target_fn, world_size_override=None):
+        assert world_size_override == 2
+        target_fn(stats=7)
+        return fake_ranks
+
+    def _target(*, weights, stats_dir, stats):
+        common.write_stats(stats_dir, 0, {"weights": sorted(weights), "n": stats})
+
+    monkeypatch.setattr(common, "spawn_split", _fake_spawn)
+    weights = {"w": 1}
+    ranks, stats = common.spawn_with_stats("p", None, _target, 2, weights)
+    assert ranks is fake_ranks
+    assert stats == [{"weights": ["w"], "n": 7}]
+    assert weights == {"w": 1}
+    fake_ranks.join.assert_not_called()
+
+
+def test_spawn_with_stats_closes_ranks_and_releases_weights_on_error(monkeypatch):
+    fake_ranks = MagicMock()
+    monkeypatch.setattr(common, "spawn_split", lambda *a, **kw: fake_ranks)
+    monkeypatch.setattr(
+        common, "read_stats", MagicMock(side_effect=OSError("corrupt stats_dir"))
+    )
+    weights = {"w": 1}
+    with pytest.raises(OSError, match="corrupt stats_dir"):
+        common.spawn_with_stats("p", None, lambda **kw: None, 2, weights)
+    fake_ranks.close.assert_called_once_with()
+    fake_ranks.join.assert_not_called()
+    assert weights == {}
 
 
 def test_timed_synchronizes_accelerator_inside_the_window(monkeypatch):
@@ -52,10 +95,51 @@ def test_warm_up_touches_storage_then_synchronizes(tmp_path, monkeypatch):
     assert events == [torch.device("cuda", 0)]
 
 
+def _bad_layout_cases(tmp_path, tiny_models):
+    fsdp = Layout("fsdp", world_size=2, data_parallel_size=2)
+    tp = Layout("tp", world_size=2, tensor_parallel_size=2)
+    tied_dir = tmp_path / "tied"
+    tied_dir.mkdir()
+    with open(f"{tiny_models['llama']}/config.json") as f:
+        cfg = json.load(f)
+    cfg["tie_word_embeddings"] = True
+    (tied_dir / "config.json").write_text(json.dumps(cfg))
+    return fsdp, tp, str(tied_dir)
+
+
+def test_prepare_on_cpu_main_path_stages_without_canonicalizing(
+    tmp_path, tiny_models, monkeypatch
+):
+    """CPU keeps main's prepare: layout checks, then stage_model; no canonical copy."""
+    staged = []
+    monkeypatch.setattr(common, "stage_model", staged.append)
+    monkeypatch.setattr(
+        common, "model_lock", lambda mid: pytest.fail("main's prepare takes no lock")
+    )
+    monkeypatch.setattr(
+        common,
+        "ensure_canonical_weights",
+        lambda mid: pytest.fail("main's prepare does not canonicalize"),
+    )
+    driver = common.DCPDriver()
+    fsdp, tp, tied_dir = _bad_layout_cases(tmp_path, tiny_models)
+    with pytest.raises(ValueError, match="tie_word_embeddings"):
+        driver.prepare(make_params(tied_dir), fsdp)
+    olmoe = make_params(tiny_models["olmoe"])
+    for layouts in ((tp,), (fsdp, tp)):
+        with pytest.raises(ValueError, match="MoE"):
+            driver.prepare(olmoe, *layouts)
+    assert staged == []
+
+    driver.prepare(olmoe, fsdp, fsdp)
+    assert staged == [tiny_models["olmoe"]]
+
+
 def test_prepare_rejects_bad_layouts_before_staging_and_ensures_canonical(
     tmp_path, tiny_models, monkeypatch
 ):
     monkeypatch.setenv(model_staging.MODEL_CACHE_DIR_ENV, str(tmp_path / "cache"))
+    monkeypatch.setenv(accelerator.DEVICE_ENV, "cuda")
     events = []
     real_lock = common.model_lock
 
@@ -128,7 +212,6 @@ def test_prepare_rejects_bad_layouts_before_staging_and_ensures_canonical(
 def test_prepare_rejects_symlink_staged_dir_before_autoconfig(
     tmp_path, tiny_models, monkeypatch
 ):
-    import os
     import shutil
 
     from gcsfs.tests.perf.subsystembenchmarks.checkpointing.pytorch import (
@@ -136,6 +219,7 @@ def test_prepare_rejects_symlink_staged_dir_before_autoconfig(
     )
 
     monkeypatch.setenv(model_staging.MODEL_CACHE_DIR_ENV, str(tmp_path / "cache"))
+    monkeypatch.setenv(accelerator.DEVICE_ENV, "cuda")
     decoy = tmp_path / "decoy"
     decoy.mkdir()
     shutil.copyfile(
@@ -184,7 +268,7 @@ def test_rank_session_binds_device_and_tears_down(monkeypatch):
     monkeypatch.setattr(
         common,
         "setup_distributed_env",
-        lambda: (setattr(calls, "setup", True), torch.device("cpu"))[1],
+        lambda *a: (setattr(calls, "setup", a), torch.device("cpu"))[1],
     )
     monkeypatch.setattr(
         common.dist,
@@ -194,13 +278,37 @@ def test_rank_session_binds_device_and_tears_down(monkeypatch):
     monkeypatch.setattr(
         common.torch, "set_num_threads", lambda n: calls.threads.append(n)
     )
+    monkeypatch.setenv("LOCAL_WORLD_SIZE", "2")
     with pytest.raises(RuntimeError, match="boom"):
         with common.rank_session() as device:
             assert device == torch.device("cpu")
             raise RuntimeError("boom")
-    assert calls.setup is True
+    assert calls.setup == (None, None, None)
     assert calls.destroyed == 1
-    assert len(calls.threads) == 1
+    assert calls.threads == [max(1, (os.cpu_count() or 1) // 2)]
+
+
+def test_rank_session_for_mp_spawn_rank_matches_main(monkeypatch):
+    calls = SimpleNamespace(setup=None, destroyed=0, threads=[])
+    monkeypatch.setattr(
+        common,
+        "setup_distributed_env",
+        lambda *a: (setattr(calls, "setup", a), torch.device("cpu"))[1],
+    )
+    monkeypatch.setattr(
+        common.dist,
+        "destroy_process_group",
+        lambda: setattr(calls, "destroyed", calls.destroyed + 1),
+    )
+    monkeypatch.setattr(
+        common.torch, "set_num_threads", lambda n: calls.threads.append(n)
+    )
+    monkeypatch.setenv("LOCAL_WORLD_SIZE", "1")  # ignored: mp.spawn passes its args
+    with common.rank_session(1, 4, 1234) as device:
+        assert device == torch.device("cpu")
+    assert calls.setup == (1, 4, 1234)
+    assert calls.destroyed == 1
+    assert calls.threads == [max(1, (os.cpu_count() or 1) // 4)]
 
 
 def test_rank_session_skips_set_num_threads_on_accelerator(monkeypatch):
@@ -208,7 +316,7 @@ def test_rank_session_skips_set_num_threads_on_accelerator(monkeypatch):
     monkeypatch.setattr(
         common,
         "setup_distributed_env",
-        lambda: torch.device("cuda", 0),
+        lambda *a: torch.device("cuda", 0),
     )
     monkeypatch.setattr(
         common.dist,

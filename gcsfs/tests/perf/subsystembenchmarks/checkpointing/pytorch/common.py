@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import functools
 import json
 import os
 import tempfile
@@ -16,12 +17,15 @@ import torch.distributed as dist
 from gcsfs.tests.perf.subsystembenchmarks._common import accelerator, launcher
 from gcsfs.tests.perf.subsystembenchmarks._common.nodes import NodeGroup
 from gcsfs.tests.perf.subsystembenchmarks.checkpointing._dist import (
+    cpu_main_path,
     setup_distributed_env,
+    spawn_split,
 )
 from gcsfs.tests.perf.subsystembenchmarks.checkpointing.driver import CheckpointDriver
 from gcsfs.tests.perf.subsystembenchmarks.checkpointing.model_staging import (
     _stage_model_locked,
     model_lock,
+    stage_model,
 )
 from gcsfs.tests.perf.subsystembenchmarks.checkpointing.pytorch.model import (
     build,
@@ -59,14 +63,31 @@ def import_fsspec_filesystem():
     return FsspecReader, FsspecWriter
 
 
+def reader_for(prefix: str):
+    FsspecReader, _ = import_fsspec_filesystem()
+    if prefix.startswith(("gs://", "gcs://")):
+        return FsspecReader(prefix, cache_type="blockcache")
+    return FsspecReader(prefix)
+
+
 @contextlib.contextmanager
-def rank_session():
-    """Joins the torchrun process group and yields this rank's torch.device."""
-    device = setup_distributed_env()
+def rank_session(rank=None, world_size=None, port=None):
+    """Joins the process group and yields this rank's torch.device.
+
+    ``mp.spawn`` ranks (CPU without ``--nodes``) pass their rank, world size and
+    port; torchrun ranks read them from the environment.
+    """
+    device = setup_distributed_env(rank, world_size, port)
     try:
         if device.type == "cpu":
-            local_ws = int(
-                os.environ.get("LOCAL_WORLD_SIZE", os.environ.get("WORLD_SIZE", "1"))
+            local_ws = (
+                world_size
+                if rank is not None
+                else int(
+                    os.environ.get(
+                        "LOCAL_WORLD_SIZE", os.environ.get("WORLD_SIZE", "1")
+                    )
+                )
             )
             torch.set_num_threads(max(1, (os.cpu_count() or 1) // max(1, local_ws)))
         yield device
@@ -93,6 +114,43 @@ def timed(device: torch.device, fn, *args, **kwargs) -> tuple[float, float]:
     accelerator.synchronize(device)
     dist.barrier()
     return begin, time.perf_counter()
+
+
+def write_stats(stats_dir: str, rank: int, stats: dict) -> None:
+    with open(os.path.join(stats_dir, f"rank{rank}.json"), "w") as f:
+        json.dump(stats, f)
+
+
+def read_stats(stats_dir: str) -> list[dict]:
+    stats = []
+    for name in sorted(os.listdir(stats_dir)):
+        with open(os.path.join(stats_dir, name)) as f:
+            stats.append(json.load(f))
+    return stats
+
+
+def spawn_with_stats(prefix, params, target_fn, world_size, weights):
+    """Spawns target_fn(..., weights=, stats_dir=) and returns (ranks, stats).
+
+    Each rank writes its stats before reporting durations, so they are all on
+    disk once spawn_split returns. On failure the ranks are terminated and the
+    shared weights released.
+    """
+    ranks = None
+    try:
+        with tempfile.TemporaryDirectory() as stats_dir:
+            ranks = spawn_split(
+                prefix,
+                params,
+                functools.partial(target_fn, weights=weights, stats_dir=stats_dir),
+                world_size_override=world_size,
+            )
+            return ranks, read_stats(stats_dir)
+    except BaseException:
+        weights.clear()
+        if ranks is not None:
+            ranks.close()
+        raise
 
 
 def run_worker(
@@ -133,11 +191,18 @@ def run_worker(
 
 class DCPDriver(CheckpointDriver):
     def prepare(self, params, *layouts) -> None:
-        """Rejects unsupported layouts, then stages and canonicalizes weights once.
+        """Rejects unsupported layouts before staging the model weights.
 
-        Runs in the benchmark parent on every node before ranks start, so ranks
-        only open the prepared files (``reference.load_weights``).
+        Off ``cpu_main_path()`` this also canonicalizes the staged weights, all under
+        the model lock, so torchrun ranks only open the prepared files
+        (``reference.load_weights``).
         """
+        if cpu_main_path():
+            meta_model = build_model(params.model_id)
+            for layout in set(layouts):
+                check_model_layout(meta_model, layout)
+            stage_model(params.model_id)
+            return
         with model_lock(params.model_id):
             meta_model = build_model(params.model_id)
             for layout in set(layouts):

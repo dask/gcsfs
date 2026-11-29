@@ -75,6 +75,7 @@ def test_resolve_model_config_staged(tmp_path, monkeypatch):
     )
 
     monkeypatch.setenv(MODEL_CACHE_DIR_ENV, str(tmp_path))
+    monkeypatch.setenv("GCSFS_SUBSYSTEM_DEVICE", "cuda")  # private cache path
     model_id = "gs://my-bucket/models/my_model"
     staged_model_dir = model_dir(model_id)
     os.makedirs(staged_model_dir)

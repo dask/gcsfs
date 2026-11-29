@@ -1,4 +1,5 @@
 import dataclasses
+import functools
 import json
 import os
 
@@ -6,6 +7,7 @@ import fsspec
 import pytest
 from torch.distributed.checkpoint.metadata import TensorStorageMetadata
 from torch.distributed.checkpoint.planner import LoadItemType
+from torch.multiprocessing.spawn import ProcessRaisedException
 
 pytest.importorskip("transformers")
 
@@ -19,6 +21,9 @@ from gcsfs.tests.perf.subsystembenchmarks.checkpointing.pytorch import (  # noqa
 from gcsfs.tests.perf.subsystembenchmarks.checkpointing.pytorch.planners import (  # noqa: E402
     RecordingLoadPlanner,
 )
+from gcsfs.tests.perf.subsystembenchmarks.checkpointing.pytorch.read import (  # noqa: E402
+    driver as read_driver_mod,
+)
 from gcsfs.tests.perf.subsystembenchmarks.checkpointing.pytorch.read.driver import (  # noqa: E402
     PyTorchCheckpointReadDriver,
 )
@@ -26,8 +31,27 @@ from gcsfs.tests.perf.subsystembenchmarks.checkpointing.pytorch.reference import
     load_weights,
 )
 from gcsfs.tests.perf.subsystembenchmarks.checkpointing.pytorch.tests.tiny import (  # noqa: E402
+    PATHS,
     make_params,
+    select_path,
 )
+
+
+def _finish(result, path):
+    """Close a read result like run_checkpoint_case; only mp.spawn ranks verify late."""
+    if path == "torchrun":
+        assert result.verify is None
+        assert result.window is not None and result.window[0] <= result.window[1]
+        assert isinstance(result.resource_metrics, ResourceSnapshot)
+        assert result.resource_metrics.vcpus >= 1
+        return
+    # Main's window and ResourceMonitor scope stay in the case process.
+    assert result.window is None and result.resource_metrics is None
+    try:
+        result.verify()
+    finally:
+        result.close()
+
 
 _LOAD_CASES_4RANK = [
     pytest.param("llama", dict(strategy="fsdp", dp=4), id="fsdp"),
@@ -39,8 +63,10 @@ _LOAD_CASES_4RANK = [
 ]
 
 
+@pytest.mark.parametrize("path", PATHS)
 @pytest.mark.parametrize("model_kind, sizes", _LOAD_CASES_4RANK)
-def test_load_roundtrip(tmp_path, tiny_models, model_kind, sizes):
+def test_load_roundtrip(tmp_path, tiny_models, monkeypatch, model_kind, sizes, path):
+    select_path(monkeypatch, path)
     params = make_params(tiny_models[model_kind], world_size=4, rounds=2, **sizes)
     params.target_layout().validate()
     prefix = (tmp_path / "ckpt").as_uri()
@@ -48,14 +74,11 @@ def test_load_roundtrip(tmp_path, tiny_models, model_kind, sizes):
 
     driver.setup(prefix, params)
     result = driver.run(prefix, params)
-    assert result.verify is None
+    _finish(result, path)
 
     cols = result.extra_columns
     assert len(result.durations) == 2
     assert all(d > 0 for d in result.durations)
-    assert result.window is not None and result.window[0] <= result.window[1]
-    assert isinstance(result.resource_metrics, ResourceSnapshot)
-    assert result.resource_metrics.vcpus >= 1
     assert cols.keys() == {
         "dcp_read_items_per_rank_max",
         "dcp_read_bytes_fetched_total",
@@ -156,8 +179,12 @@ _RESHARD_PAIRS = [
 ]
 
 
+@pytest.mark.parametrize("path", PATHS)
 @pytest.mark.parametrize("model_kind, source, target", _RESHARD_PAIRS)
-def test_reshard_roundtrip(tmp_path, tiny_models, model_kind, source, target):
+def test_reshard_roundtrip(
+    tmp_path, tiny_models, monkeypatch, model_kind, source, target, path
+):
+    select_path(monkeypatch, path)
     FsspecReader, _ = common.import_fsspec_filesystem()
     params = make_params(tiny_models[model_kind], source=dict(source), **target)
     params.source_layout().validate()
@@ -173,10 +200,8 @@ def test_reshard_roundtrip(tmp_path, tiny_models, model_kind, source, target):
     assert len(distcp_files) == params.source_layout().world_size
 
     result = driver.run(prefix, params)
-    assert result.verify is None
+    _finish(result, path)
     assert len(result.durations) == params.rounds
-    assert result.window is not None and result.window[0] <= result.window[1]
-    assert isinstance(result.resource_metrics, ResourceSnapshot)
 
     storage = FsspecReader(prefix).read_metadata().storage_data
     stored = sum(info.length for info in storage.values())
@@ -225,9 +250,7 @@ def _drop_first_tensor_on_rank0(
         RecordingLoadPlanner.create_local_plan = orig_create_local_plan
 
 
-def test_reshard_detects_skipped_item(tmp_path, tiny_models):
-    import functools
-
+def test_torchrun_reshard_detects_skipped_item(tmp_path, tiny_models):
     from gcsfs.tests.perf.subsystembenchmarks.checkpointing.pytorch.tests.tiny import (
         run_test_ranks,
     )
@@ -266,7 +289,70 @@ def test_reshard_detects_skipped_item(tmp_path, tiny_models):
     assert json.loads(result_file.read_text())["durations"]
 
 
-def test_bytes_fetched_tp_to_fsdp(tmp_path, tiny_models):
+def _drop_first_tensor_on_rank0_worker(
+    rank, world_size, port, prefix, params, q, *, inner_target
+):
+    orig_create_local_plan = RecordingLoadPlanner.create_local_plan
+
+    def _patched_create_local_plan(self):
+        plan = orig_create_local_plan(self)
+        if rank != 0:
+            return plan
+        items = list(plan.items)
+        for i, item in enumerate(items):
+            if item.type == LoadItemType.TENSOR:
+                items.pop(i)
+                break
+        return self._record(dataclasses.replace(plan, items=items))
+
+    RecordingLoadPlanner.create_local_plan = _patched_create_local_plan
+    try:
+        inner_target(rank, world_size, port, prefix, params, q)
+    finally:
+        RecordingLoadPlanner.create_local_plan = orig_create_local_plan
+
+
+def test_mp_spawn_reshard_detects_skipped_item(tmp_path, tiny_models, monkeypatch):
+    params = make_params(
+        tiny_models["llama"],
+        strategy="fsdp",
+        dp=2,
+        world_size=2,
+        source={"strategy": "tp", "tensor_parallel_size": 2, "world_size": 2},
+    )
+    prefix = (tmp_path / "ckpt").as_uri()
+    driver = PyTorchCheckpointReadDriver()
+    driver.setup(prefix, params)
+
+    orig_spawn_split = common.spawn_split
+
+    def _wrapped_spawn_split(prefix_, params_, target_fn, world_size_override=None):
+        return orig_spawn_split(
+            prefix_,
+            params_,
+            functools.partial(
+                _drop_first_tensor_on_rank0_worker, inner_target=target_fn
+            ),
+            world_size_override=world_size_override,
+        )
+
+    monkeypatch.setattr(common, "spawn_split", _wrapped_spawn_split)
+
+    result = driver.run(prefix, params)
+    with pytest.raises(
+        (ProcessRaisedException, RuntimeError),
+        match=(
+            r"RuntimeError: rank 0: ("
+            r"DCP requested \d+ tensor bytes, expected \d+|"
+            r"value mismatch in \d+ entries, e\.g\. \S+)"
+        ),
+    ):
+        result.verify()
+
+
+@pytest.mark.parametrize("path", PATHS)
+def test_bytes_fetched_tp_to_fsdp(tmp_path, tiny_models, monkeypatch, path):
+    select_path(monkeypatch, path)
     FsspecReader, _ = common.import_fsspec_filesystem()
     world_size = 2
     driver = PyTorchCheckpointReadDriver()
@@ -287,7 +373,7 @@ def test_bytes_fetched_tp_to_fsdp(tmp_path, tiny_models):
     )
     driver.setup(reshard_prefix, reshard_params)
     reshard_result = driver.run(reshard_prefix, reshard_params)
-    assert reshard_result.verify is None
+    _finish(reshard_result, path)
 
     # Hand-compute storage_data bytes touched across the 2 FSDP target ranks:
     # - Colwise TP tensors (Shard(0)): each saved chunk aligns with 1 FSDP rank -> 1x
@@ -344,7 +430,7 @@ def test_bytes_fetched_tp_to_fsdp(tmp_path, tiny_models):
     )
     driver.setup(fsdp_prefix, fsdp_params)
     fsdp_result = driver.run(fsdp_prefix, fsdp_params)
-    assert fsdp_result.verify is None
+    _finish(fsdp_result, path)
 
     fsdp_meta = FsspecReader(fsdp_prefix).read_metadata()
     sharded_bytes = 0
@@ -370,9 +456,10 @@ def test_bytes_fetched_tp_to_fsdp(tmp_path, tiny_models):
     assert fsdp_total < reshard_total
 
 
-def test_setup_checks_both_layouts_and_runs_save_source(
+def test_torchrun_setup_checks_both_layouts_and_runs_save_source(
     tmp_path, tiny_models, monkeypatch
 ):
+    select_path(monkeypatch, "torchrun")
     fsdp8 = {"strategy": "fsdp", "data_parallel_size": 8, "world_size": 8}
     params = make_params(
         tiny_models["llama"], name="case-setup", dp=2, world_size=2, source=fsdp8
@@ -392,3 +479,101 @@ def test_setup_checks_both_layouts_and_runs_save_source(
     driver.setup((tmp_path / "ckpt_ok").as_uri(), params)
     assert prepared == [(params.source_layout(), params.target_layout())]
     assert worker_calls == [("save_source", 8, "case-setup-setup")]
+
+
+def test_setup_checks_both_layouts_and_releases_weights(
+    tmp_path, tiny_models, monkeypatch
+):
+    from unittest.mock import MagicMock
+
+    fsdp8 = {"strategy": "fsdp", "data_parallel_size": 8, "world_size": 8}
+    params = make_params(tiny_models["llama"], dp=2, world_size=2, source=fsdp8)
+    driver = PyTorchCheckpointReadDriver()
+    prepared = []
+    monkeypatch.setattr(driver, "prepare", lambda p, *layouts: prepared.append(layouts))
+
+    weights_ok = {"w": 1}
+    monkeypatch.setattr(read_driver_mod, "load_shared_weights", lambda mid: weights_ok)
+    monkeypatch.setattr(read_driver_mod, "run_split", lambda *a, **kw: None)
+    driver.setup((tmp_path / "ckpt_ok").as_uri(), params)
+    assert prepared == [(params.source_layout(), params.target_layout())]
+    assert weights_ok == {}
+
+    weights_err = {"w": 1}
+    monkeypatch.setattr(read_driver_mod, "load_shared_weights", lambda mid: weights_err)
+    monkeypatch.setattr(
+        read_driver_mod,
+        "run_split",
+        MagicMock(side_effect=RuntimeError("source save failed")),
+    )
+    with pytest.raises(RuntimeError, match="source save failed"):
+        driver.setup((tmp_path / "ckpt_err").as_uri(), params)
+    assert weights_err == {}
+
+
+def test_read_driver_close_releases_ranks_and_weights_without_verify(
+    tmp_path, tiny_models, monkeypatch
+):
+    from unittest.mock import MagicMock
+
+    params = make_params(
+        tiny_models["llama"], strategy="fsdp", dp=2, world_size=2, rounds=1
+    )
+    prefix = (tmp_path / "ckpt_close").as_uri()
+    driver = PyTorchCheckpointReadDriver()
+    driver.setup(prefix, params)
+
+    captured_weights = []
+    orig_load_shared_weights = read_driver_mod.load_shared_weights
+
+    def spy_load_shared_weights(mid):
+        w = orig_load_shared_weights(mid)
+        captured_weights.append(w)
+        return w
+
+    spawned_procs = []
+    orig_spawn_split = common.spawn_split
+
+    def spy_spawn_split(*args, **kwargs):
+        ranks = orig_spawn_split(*args, **kwargs)
+        spawned_procs.extend(ranks._context.processes)
+        return ranks
+
+    monkeypatch.setattr(read_driver_mod, "load_shared_weights", spy_load_shared_weights)
+    monkeypatch.setattr(common, "spawn_split", spy_spawn_split)
+
+    result = driver.run(prefix, params)
+    try:
+        assert getattr(result, "close", None) is not None
+        assert len(captured_weights) == 1 and len(captured_weights[0]) > 0
+        assert len(spawned_procs) == 2
+        result.close()
+        result.close()
+        assert captured_weights == [{}]
+        assert all(not p.is_alive() for p in spawned_procs)
+    finally:
+        if getattr(result, "close", None) is not None:
+            result.close()
+        else:
+            result.verify()
+
+    # Errors after load_shared_weights before CheckpointResult return also clear weights & close ranks.
+    for bad_stats, exc_type in (
+        ([{"corrupt": 1}], KeyError),
+        ([{"bytes_fetched": 10}], KeyError),
+        ([], ValueError),
+    ):
+        weights_err = {"w": 1}
+        fake_ranks = MagicMock()
+        monkeypatch.setattr(
+            read_driver_mod, "load_shared_weights", lambda mid: weights_err
+        )
+        monkeypatch.setattr(
+            read_driver_mod,
+            "spawn_with_stats",
+            lambda *a, _ranks=fake_ranks, _stats=bad_stats, **kw: (_ranks, _stats),
+        )
+        with pytest.raises(exc_type):
+            driver.run(prefix, params)
+        fake_ranks.close.assert_called_once_with()
+        assert weights_err == {}

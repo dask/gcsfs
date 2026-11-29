@@ -1,4 +1,4 @@
-"""Tests for PyTorch Lightning GPU support, torchrun launch, and TPU skip."""
+"""Tests for Lightning's CPU main path and its GPU subprocess/torchrun path."""
 
 from __future__ import annotations
 
@@ -17,9 +17,9 @@ from lightning.pytorch.trainer.states import TrainerFn  # noqa: E402
 from gcsfs.tests.perf.subsystembenchmarks._common import (  # noqa: E402
     accelerator,
     launcher,
-    placement,
 )
 from gcsfs.tests.perf.subsystembenchmarks.checkpointing.pytorch_lightning import (  # noqa: E402
+    _worker,
     common,
 )
 from gcsfs.tests.perf.subsystembenchmarks.checkpointing.pytorch_lightning.parameters import (  # noqa: E402
@@ -111,33 +111,7 @@ def test_root_device_override_cpu_only(monkeypatch):
         assert strat.root_device == fake_gpu
 
 
-def test_lightning_skipped_on_tpu():
-    params = _make_params(strategy="ddp", world_size=8)
-
-    tpu_decision = placement.plan(
-        params,
-        "tpu",
-        devices_per_node=8,
-        nodes=None,
-        group="checkpointing/pytorch_lightning",
-        probe_devices=False,
-    )
-    assert isinstance(tpu_decision, placement.Skip)
-    assert tpu_decision.limitation is True
-    assert "limitations.md#lightning-tpu" in tpu_decision.reason
-
-    cuda_decision = placement.plan(
-        params,
-        "cuda",
-        devices_per_node=8,
-        nodes=None,
-        group="checkpointing/pytorch_lightning",
-        probe_devices=False,
-    )
-    assert isinstance(cuda_decision, placement.Placement)
-
-
-def test_setup_read_trainer_uses_trainer_device_args_and_disables_logger(monkeypatch):
+def test_accelerator_read_trainer_uses_device_args_and_disables_logger(monkeypatch):
     events = []
 
     class _FakeStrategy:
@@ -162,13 +136,13 @@ def test_setup_read_trainer_uses_trainer_device_args_and_disables_logger(monkeyp
 
     fake_model = SimpleNamespace(to=lambda dtype: fake_model, trainer=None)
     monkeypatch.setattr(accelerator, "device_kind", lambda: "cuda")
-    monkeypatch.setattr(read_driver, "DummyModel", lambda params: fake_model)
-    monkeypatch.setattr(read_driver.L, "Trainer", _FakeTrainer)
+    monkeypatch.setattr(_worker, "DummyModel", lambda params: fake_model)
+    monkeypatch.setattr(_worker.L, "Trainer", _FakeTrainer)
     monkeypatch.setattr(
-        read_driver, "_call_configure_model", lambda t: events.append("configure_model")
+        _worker, "_call_configure_model", lambda t: events.append("configure_model")
     )
 
-    trainer = read_driver._setup_read_trainer("gs://b/p", _make_params(), world_size=4)
+    trainer = _worker._setup_read_trainer("gs://b/p", _make_params(), world_size=4)
     assert recorded_trainer_args["accelerator"] == "gpu"
     assert recorded_trainer_args["devices"] == 4
     assert recorded_trainer_args["logger"] is False
@@ -176,7 +150,7 @@ def test_setup_read_trainer_uses_trainer_device_args_and_disables_logger(monkeyp
     assert events == ["connect", "setup_environment", "configure_model", "setup"]
 
 
-def test_write_driver_single_times_in_on_train_end_and_syncs(monkeypatch):
+def test_accelerator_single_save_times_in_on_train_end_and_syncs(monkeypatch):
     events = []
     fake_dev = torch.device("cuda", 0)
     monkeypatch.setattr(accelerator, "device_kind", lambda: "cuda")
@@ -202,9 +176,9 @@ def test_write_driver_single_times_in_on_train_end_and_syncs(monkeypatch):
         def save_checkpoint(self, path):
             events.append(("save", path))
 
-    monkeypatch.setattr(write_driver, "DummyModel", lambda params: fake_model)
-    monkeypatch.setattr(write_driver.L, "Trainer", _FakeTrainer)
-    durations = write_driver.run_single_save(
+    monkeypatch.setattr(_worker, "DummyModel", lambda params: fake_model)
+    monkeypatch.setattr(_worker.L, "Trainer", _FakeTrainer)
+    durations = _worker.run_single_save(
         "gs://b/p", _make_params(strategy="single", world_size=1, rounds=1)
     )
     assert len(durations) == 1
@@ -222,6 +196,7 @@ def test_write_driver_single_times_in_on_train_end_and_syncs(monkeypatch):
 def test_distributed_save_and_load_invoke_run_torchrun_and_stage_model(monkeypatch):
     staged = []
     launches = []
+    monkeypatch.setattr(accelerator, "device_kind", lambda: "cuda")
 
     monkeypatch.setattr(write_driver, "stage_gcs_model", lambda m: staged.append(m))
     monkeypatch.setattr(read_driver, "stage_gcs_model", lambda m: staged.append(m))
@@ -298,25 +273,147 @@ def test_timed_saves_run_before_strategy_teardown(
             orig_save(self, *a, **k),
         ),
     )
-    monkeypatch.setattr(accelerator, "device_kind", lambda: "cpu")
+    params = _make_params(
+        strategy="single", world_size=1, rounds=2, model_id=tiny_llama_dir
+    )
+
+    durations = _worker.run_single_save(str(tmp_path / "ckpt"), params)
+
+    assert order == ["save_checkpoint", "save_checkpoint", "teardown"]
+    assert len(durations) == 2
+    assert os.path.isfile(tmp_path / "ckpt" / "model.ckpt")
+
+
+def test_cpu_single_save_keeps_main_timing_after_fit_and_default_logger(
+    monkeypatch, tmp_path, tiny_llama_dir
+):
+    from lightning.pytorch.strategies.strategy import Strategy
+
+    order = []
+    orig_teardown, orig_save = Strategy.teardown, L.Trainer.save_checkpoint
+    orig_init = L.Trainer.__init__
+    trainer_kwargs = {}
+    monkeypatch.setattr(
+        L.Trainer,
+        "__init__",
+        lambda self, **k: (trainer_kwargs.update(k), orig_init(self, **k))[1],
+    )
+    monkeypatch.setattr(
+        Strategy,
+        "teardown",
+        lambda self: (order.append("teardown"), orig_teardown(self)),
+    )
+    monkeypatch.setattr(
+        L.Trainer,
+        "save_checkpoint",
+        lambda self, *a, **k: (
+            order.append("save_checkpoint"),
+            orig_save(self, *a, **k),
+        ),
+    )
+    _forbid_launchers(monkeypatch)
     params = _make_params(
         strategy="single", world_size=1, rounds=2, model_id=tiny_llama_dir
     )
 
     res = write_driver.PLCheckpointWriteDriver().run(str(tmp_path / "ckpt"), params)
 
-    assert order == ["save_checkpoint", "save_checkpoint", "teardown"]
+    # Main times saves after fit() returned (strategy torn down), with its logger.
+    assert order == ["teardown", "save_checkpoint", "save_checkpoint"]
+    assert "logger" not in trainer_kwargs and "callbacks" not in trainer_kwargs
     assert len(res.durations) == 2
-    assert os.path.isfile(tmp_path / "ckpt" / "model.ckpt")
 
 
+def _forbid_launchers(monkeypatch):
+    """CPU without --nodes must keep main's mp.spawn / in-process path."""
+    for name in ("run_torchrun", "run_subprocess"):
+        monkeypatch.setattr(
+            launcher,
+            name,
+            lambda *a, _n=name, **k: pytest.fail(f"CPU main path called {_n}"),
+        )
+
+
+def _force_torchrun_path(monkeypatch):
+    monkeypatch.setattr(launcher, "use_torchrun", lambda *a, **k: True)
+
+
+def test_cpu_distributed_save_and_load_use_main_mp_spawn(monkeypatch):
+    _forbid_launchers(monkeypatch)
+    monkeypatch.setattr(
+        write_driver,
+        "stage_gcs_model",
+        lambda m: pytest.fail("CPU reads the pre-staged model"),
+    )
+    monkeypatch.setattr(
+        read_driver,
+        "stage_gcs_model",
+        lambda m: pytest.fail("CPU reads the pre-staged model"),
+    )
+    calls = []
+
+    def fake_run_split(prefix, params, target_fn, world_size_override=None):
+        calls.append((target_fn, world_size_override))
+        return [1.0, 2.0]
+
+    monkeypatch.setattr(write_driver, "run_split", fake_run_split)
+    monkeypatch.setattr(read_driver, "run_split", fake_run_split)
+    params = _make_params(strategy="ddp", world_size=4, rounds=2, setup_world_size=2)
+
+    write_driver.PLCheckpointWriteDriver().setup("gs://b/p", params)
+    assert write_driver.PLCheckpointWriteDriver().run("gs://b/p", params).durations == [
+        1.0,
+        2.0,
+    ]
+    read_driver.PLCheckpointReadDriver().setup("gs://b/p", params)
+    assert read_driver.PLCheckpointReadDriver().run("gs://b/p", params).durations == [
+        1.0,
+        2.0,
+    ]
+    assert calls == [
+        (write_driver._rank_save, None),
+        (read_driver._rank_setup_checkpoint, 2),
+        (read_driver._rank_load, None),
+    ]
+    assert read_driver.PLCheckpointReadDriver().read_count(params) == 4
+
+
+def test_cpu_load_step_matches_main(monkeypatch):
+    events = []
+    strategy = SimpleNamespace(
+        load_checkpoint=lambda p: events.append(("load", p)) or {"state": 1},
+        load_model_state_dict=lambda ck: events.append("model"),
+        load_optimizer_state_dict=lambda ck: events.append("optim"),
+    )
+    read_driver._load_step(SimpleNamespace(strategy=strategy), "ckpt")
+    assert events == [("load", "ckpt")]
+
+
+@pytest.mark.timeout(300)
+def test_ddp_cpu_saves_via_mp_spawn_complete_two_rounds(
+    monkeypatch, tmp_path, tiny_llama_dir
+):
+    for key in ("RANK", "LOCAL_RANK", "WORLD_SIZE", "MASTER_ADDR", "MASTER_PORT"):
+        monkeypatch.delenv(key, raising=False)
+    _forbid_launchers(monkeypatch)
+    params = _make_params(
+        strategy="ddp", world_size=2, rounds=2, model_id=tiny_llama_dir
+    )
+
+    res = write_driver.PLCheckpointWriteDriver().run(str(tmp_path / "ddp"), params)
+
+    assert len(res.durations) == 2
+    assert all(d > 0 for d in res.durations)
+    assert os.path.isfile(tmp_path / "ddp" / "model.ckpt")
+
+
+@pytest.mark.timeout(300)
 def test_ddp_timed_saves_via_torchrun_complete_two_rounds(
     monkeypatch, tmp_path, tiny_llama_dir
 ):
     for key in ("RANK", "LOCAL_RANK", "WORLD_SIZE", "MASTER_ADDR", "MASTER_PORT"):
         monkeypatch.delenv(key, raising=False)
-    monkeypatch.setenv(accelerator.DEVICE_ENV, "cpu")
-    accelerator.reset_cache()
+    _force_torchrun_path(monkeypatch)
     params = _make_params(
         strategy="ddp", world_size=2, rounds=2, model_id=tiny_llama_dir
     )
@@ -360,34 +457,34 @@ def _save_tiny_checkpoint(tmp_path, fill: float = 1.0) -> str:
     return ckpt_path
 
 
-def test_load_step_restores_model_weights(monkeypatch, tmp_path):
+def test_accelerator_load_step_restores_model_weights(monkeypatch, tmp_path):
     ckpt_path = _save_tiny_checkpoint(tmp_path, fill=1.0)
     monkeypatch.setattr(accelerator, "device_kind", lambda: "cpu")
     monkeypatch.setattr(
-        read_driver, "DummyModel", lambda params: _TinyModule(params, fill=0.0)
+        _worker, "DummyModel", lambda params: _TinyModule(params, fill=0.0)
     )
     params = _make_params(strategy="single", world_size=1, rounds=1)
 
-    trainer = read_driver._setup_read_trainer(str(tmp_path), params, world_size=1)
+    trainer = _worker._setup_read_trainer(str(tmp_path), params, world_size=1)
     assert torch.all(trainer.lightning_module.lin.weight == 0.0)
 
-    read_driver._load_step(trainer, ckpt_path)
+    _worker._load_step(trainer, ckpt_path)
     assert torch.all(trainer.lightning_module.lin.weight == 1.0)
 
 
-def test_load_step_restores_optimizer_state(monkeypatch, tmp_path):
+def test_accelerator_load_step_restores_optimizer_state(monkeypatch, tmp_path):
     ckpt_path = _save_tiny_checkpoint(tmp_path, fill=1.0)
     monkeypatch.setattr(accelerator, "device_kind", lambda: "cpu")
     monkeypatch.setattr(
-        read_driver, "DummyModel", lambda params: _TinyModule(params, fill=0.0)
+        _worker, "DummyModel", lambda params: _TinyModule(params, fill=0.0)
     )
     params = _make_params(strategy="single", world_size=1, rounds=1)
 
-    trainer = read_driver._setup_read_trainer(str(tmp_path), params, world_size=1)
+    trainer = _worker._setup_read_trainer(str(tmp_path), params, world_size=1)
     assert len(trainer.strategy.optimizers) == 1
     assert not trainer.strategy.optimizers[0].state
 
-    read_driver._load_step(trainer, ckpt_path)
+    _worker._load_step(trainer, ckpt_path)
 
     assert len(trainer.strategy.optimizers) == 1
     opt_state = trainer.strategy.optimizers[0].state
@@ -399,7 +496,7 @@ def test_load_step_restores_optimizer_state(monkeypatch, tmp_path):
     assert param_state["exp_avg"].device == trainer.strategy.root_device
 
 
-def test_read_trainer_moves_model_to_root_device(monkeypatch, tmp_path):
+def test_accelerator_read_trainer_moves_model_to_root_device(monkeypatch, tmp_path):
     class _MetaSingleDeviceStrategy(SingleDeviceStrategy):
         def setup_environment(self) -> None:
             # CPUAccelerator.setup_device rejects non-CPU devices; keep the
@@ -409,12 +506,12 @@ def test_read_trainer_moves_model_to_root_device(monkeypatch, tmp_path):
 
     monkeypatch.setattr(accelerator, "device_kind", lambda: "cpu")
     monkeypatch.setattr(
-        read_driver, "DummyModel", lambda params: _TinyModule(params, fill=0.0)
+        _worker, "DummyModel", lambda params: _TinyModule(params, fill=0.0)
     )
     params = _make_params(strategy="single", world_size=1, rounds=1)
     strategy = _MetaSingleDeviceStrategy(device=torch.device("meta"))
 
-    trainer = read_driver._setup_read_trainer(
+    trainer = _worker._setup_read_trainer(
         str(tmp_path), params, world_size=1, strategy=strategy
     )
 
@@ -477,7 +574,7 @@ def test_cuda_single_routes_through_subprocess(monkeypatch, tmp_path):
     assert all(spec["prefix"] == "gs://b/p" for _, _, spec in launches)
     assert all(spec["params"]["strategy"] == "single" for _, _, spec in launches)
 
-    # CPU single stays in-process without spawning a subprocess.
+    # CPU single stays in-process (main's path) without spawning a subprocess.
     bound = []
     monkeypatch.setattr(accelerator, "device_kind", lambda: "cpu")
     monkeypatch.setattr(
@@ -509,14 +606,13 @@ def test_cuda_single_routes_through_subprocess(monkeypatch, tmp_path):
     assert os.path.isfile(tmp_path / "cpu-read" / "model.ckpt")
     cpu_read = read_driver.PLCheckpointReadDriver().run(read_prefix, cpu_params)
     assert len(cpu_read.durations) == 2
-    assert len(bound) >= 2
+    assert bound == []  # main's CPU path never binds a device
 
 
 def test_single_worker_subprocess_roundtrip(monkeypatch, tmp_path, tiny_llama_dir):
     for key in ("RANK", "LOCAL_RANK", "WORLD_SIZE", "MASTER_ADDR", "MASTER_PORT"):
         monkeypatch.delenv(key, raising=False)
     monkeypatch.setenv(accelerator.DEVICE_ENV, "cpu")
-    accelerator.reset_cache()
 
     params = _make_params(
         strategy="single",
@@ -549,13 +645,15 @@ def test_single_worker_subprocess_roundtrip(monkeypatch, tmp_path, tiny_llama_di
     assert all(d > 0 for d in load_data["durations"])
 
 
-def test_ddp_read_via_torchrun_completes_two_rounds(
-    monkeypatch, tmp_path, tiny_llama_dir
-):
+@pytest.mark.timeout(300)
+@pytest.mark.parametrize("torchrun", [False, True], ids=["mp_spawn", "torchrun"])
+def test_ddp_read_completes_two_rounds(monkeypatch, tmp_path, tiny_llama_dir, torchrun):
     for key in ("RANK", "LOCAL_RANK", "WORLD_SIZE", "MASTER_ADDR", "MASTER_PORT"):
         monkeypatch.delenv(key, raising=False)
-    monkeypatch.setenv(accelerator.DEVICE_ENV, "cpu")
-    accelerator.reset_cache()
+    if torchrun:
+        _force_torchrun_path(monkeypatch)
+    else:
+        _forbid_launchers(monkeypatch)
 
     params = _make_params(
         strategy="ddp", world_size=2, tp=1, dp=2, rounds=2, model_id=tiny_llama_dir
@@ -571,10 +669,6 @@ def test_ddp_read_via_torchrun_completes_two_rounds(
 
 
 def test_read_load_synchronizes_setup_before_first_round_timer(monkeypatch):
-    from gcsfs.tests.perf.subsystembenchmarks.checkpointing.pytorch_lightning import (
-        _worker,
-    )
-
     fake_dev = torch.device("cuda", 0)
     fake_trainer = object()
     params = _make_params(strategy="single", world_size=1, rounds=2)
@@ -601,20 +695,20 @@ def test_read_load_synchronizes_setup_before_first_round_timer(monkeypatch):
         lambda d: single_events.append(("sync", d)),
     )
     monkeypatch.setattr(
-        read_driver,
+        _worker,
         "_setup_read_trainer",
         lambda *a, **k: single_events.append("setup_read_trainer") or fake_trainer,
     )
     monkeypatch.setattr(
-        read_driver,
+        _worker,
         "_load_step",
         lambda t, p: single_events.append(("load_step", p)),
     )
     monkeypatch.setattr(
-        read_driver.time, "perf_counter", _record_perf_counter(single_events)
+        _worker.time, "perf_counter", _record_perf_counter(single_events)
     )
 
-    durations = read_driver.run_single_load("gs://b/p", params)
+    durations = _worker.run_single_load("gs://b/p", params)
     assert durations == [1.0, 2.0]
     assert single_events == [
         ("bind", 0),

@@ -21,6 +21,7 @@ from gcsfs.tests.perf.subsystembenchmarks.checkpointing.pytorch.common import (
     build_state,
     import_fsspec_filesystem,
     rank_session,
+    reader_for,
     step_prefix,
     timed,
     warm_up,
@@ -43,13 +44,6 @@ from gcsfs.tests.perf.subsystembenchmarks.checkpointing.pytorch.state import (
     assert_loaded_state,
     expected_bytes_requested,
 )
-
-
-def _reader_for(prefix: str):
-    FsspecReader, _ = import_fsspec_filesystem()
-    if prefix.startswith(("gs://", "gcs://")):
-        return FsspecReader(prefix, cache_type="blockcache")
-    return FsspecReader(prefix)
 
 
 def _node_rank() -> int:
@@ -175,7 +169,7 @@ def _run_verify_saved(
     layout = params.target_layout()
     state = build_state(params, layout, RUN_SEED, weights, device)
     planner = RecordingLoadPlanner()
-    dcp.load(state, storage_reader=_reader_for(prefix), planner=planner)
+    dcp.load(state, storage_reader=reader_for(prefix), planner=planner)
     assert_loaded_state(
         rank,
         state,

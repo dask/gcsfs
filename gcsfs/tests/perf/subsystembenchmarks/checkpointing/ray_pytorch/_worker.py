@@ -3,20 +3,18 @@
 from __future__ import annotations
 
 import argparse
-import dataclasses
 import json
 from collections.abc import Sequence
 
 from gcsfs.tests.perf.subsystembenchmarks.checkpointing.ray_pytorch.common import (
-    run_ray_workers,
     shutdown_ray,
 )
 from gcsfs.tests.perf.subsystembenchmarks.checkpointing.ray_pytorch.parameters import (
     RayCheckpointParameters,
 )
 from gcsfs.tests.perf.subsystembenchmarks.checkpointing.ray_pytorch.read.driver import (
-    RayCheckpointSetupWorker,
     run_ray_load,
+    run_ray_setup,
 )
 from gcsfs.tests.perf.subsystembenchmarks.checkpointing.ray_pytorch.write.driver import (
     run_ray_save,
@@ -43,20 +41,7 @@ def main(argv: Sequence[str] | None = None) -> None:
 
     try:
         if args.op == "setup_load":
-            setup_world_size = params.setup_world_size
-            setup_params = dataclasses.replace(
-                params,
-                world_size=setup_world_size,
-                tensor_parallel_size=params.setup_tensor_parallel_size,
-                data_parallel_size=params.setup_data_parallel_size,
-            )
-            run_ray_workers(
-                RayCheckpointSetupWorker,
-                setup_world_size,
-                prefix,
-                setup_params,
-                run_method="setup_and_save",
-            )
+            run_ray_setup(prefix, params)
         elif args.op == "load":
             durations = run_ray_load(prefix, params)
             assert args.result_file is not None

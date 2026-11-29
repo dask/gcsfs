@@ -28,6 +28,27 @@ def make_params(model_id: str = "m", **fields):
     return PyTorchCheckpointParameters(model_id=model_id, **{**defaults, **fields})
 
 
+# Driver code paths on this CPU host: main's mp.spawn path, or the torchrun path
+# that GPU/TPU and multi-node runs take (forced here with CPU ranks).
+PATHS = ("mp_spawn", "torchrun")
+
+
+def select_path(monkeypatch, path: str) -> None:
+    import pytest
+
+    from gcsfs.tests.perf.subsystembenchmarks._common import launcher
+
+    if path == "torchrun":
+        monkeypatch.setattr(launcher, "use_torchrun", lambda *a, **k: True)
+        return
+    for name in ("run_torchrun", "run_subprocess"):
+        monkeypatch.setattr(
+            launcher,
+            name,
+            lambda *a, _n=name, **k: pytest.fail(f"CPU main path called {_n}"),
+        )
+
+
 def tiny_model_dir(
     tmp_path, kind: str = "llama", num_layers: int = 8, num_experts: int = 16
 ) -> str:

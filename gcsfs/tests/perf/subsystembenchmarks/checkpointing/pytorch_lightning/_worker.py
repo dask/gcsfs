@@ -8,7 +8,12 @@ import os
 import time
 from collections.abc import Sequence
 
+import lightning.pytorch as L
+import torch
 import torch.distributed as dist
+from lightning.pytorch.trainer.call import _call_configure_model
+from lightning.pytorch.trainer.states import TrainerFn
+from torch.utils.data import DataLoader
 
 from gcsfs.tests.perf.subsystembenchmarks._common import accelerator
 from gcsfs.tests.perf.subsystembenchmarks.checkpointing._dist import (
@@ -16,6 +21,8 @@ from gcsfs.tests.perf.subsystembenchmarks.checkpointing._dist import (
     setup_distributed_env,
 )
 from gcsfs.tests.perf.subsystembenchmarks.checkpointing.pytorch_lightning.common import (
+    DummyDataset,
+    DummyModel,
     get_strategy,
     trainer_device_args,
 )
@@ -23,16 +30,128 @@ from gcsfs.tests.perf.subsystembenchmarks.checkpointing.pytorch_lightning.parame
     PLCheckpointParameters,
 )
 from gcsfs.tests.perf.subsystembenchmarks.checkpointing.pytorch_lightning.read.driver import (
-    _load_step,
-    _setup_read_trainer,
-    run_single_load,
-    run_single_setup_load,
     setup_checkpoint_for_load,
 )
-from gcsfs.tests.perf.subsystembenchmarks.checkpointing.pytorch_lightning.write.driver import (
-    _fit_and_time_saves,
-    run_single_save,
-)
+
+
+class _TimedSaves(L.Callback):
+    """Times ``trainer.save_checkpoint()`` rounds at the end of training.
+
+    ``fit()`` tears the strategy down before it returns, which moves the module and
+    optimizer state to CPU, so saves timed after ``fit()`` would skip the
+    device-to-host copy a real training-time checkpoint pays.
+    """
+
+    def __init__(self, ckpt_path, rounds, device, distributed):
+        super().__init__()
+        self.ckpt_path = ckpt_path
+        self.rounds = rounds
+        self.device = device
+        self.distributed = distributed
+        self.durations = []
+
+    def on_train_end(self, trainer, pl_module):
+        for _ in range(self.rounds):
+            if self.distributed:
+                dist.barrier()
+            begin = time.perf_counter()
+            trainer.save_checkpoint(self.ckpt_path)
+            accelerator.synchronize(self.device)
+            if self.distributed:
+                dist.barrier()
+            end = time.perf_counter()
+            self.durations.append((begin, end) if self.distributed else end - begin)
+
+
+def _fit_and_time_saves(prefix, params, world_size, device, distributed):
+    """Fits one step and returns the timed save rounds (per-rank pairs if distributed)."""
+    timed_saves = _TimedSaves(
+        os.path.join(prefix, "model.ckpt"), params.rounds, device, distributed
+    )
+    trainer_args = {
+        "default_root_dir": prefix,
+        **trainer_device_args(world_size),
+        "max_steps": 1,
+        "precision": "bf16-mixed",
+        "enable_checkpointing": False,
+        "logger": False,
+        "callbacks": [timed_saves],
+    }
+    if distributed:
+        trainer_args["strategy"] = get_strategy(params)
+    trainer = L.Trainer(**trainer_args)
+    model = DummyModel(params).to(torch.bfloat16)
+    dataloader = DataLoader(
+        DummyDataset(in_features=4096), batch_size=2 if distributed else 1
+    )
+    trainer.fit(model, train_dataloaders=dataloader)
+    return timed_saves.durations
+
+
+def run_single_save(prefix, params) -> list[float]:
+    device = accelerator.bind_rank(0)
+    return _fit_and_time_saves(prefix, params, 1, device, distributed=False)
+
+
+def _setup_read_trainer(prefix, params, world_size=1, strategy=None):
+    trainer_args = {
+        "default_root_dir": prefix,
+        **trainer_device_args(world_size),
+        "max_steps": 1,
+        "precision": "bf16-mixed",
+        "enable_checkpointing": False,
+        "logger": False,
+    }
+    if strategy is not None:
+        trainer_args["strategy"] = strategy
+
+    model = DummyModel(params)
+    model = model.to(torch.bfloat16)
+    trainer = L.Trainer(**trainer_args)
+    trainer.strategy.connect(model)
+    model.trainer = trainer
+    trainer.state.fn = TrainerFn.FITTING
+    trainer.strategy.setup_environment()
+    _call_configure_model(trainer)
+    trainer.strategy.setup(trainer)
+
+    return trainer
+
+
+def _load_step(trainer, ckpt_path) -> None:
+    ck = trainer.strategy.load_checkpoint(ckpt_path)
+    trainer.strategy.load_model_state_dict(ck)
+    trainer.strategy.load_optimizer_state_dict(ck)
+
+
+def run_single_setup_load(prefix, params):
+    accelerator.bind_rank(0)
+    trainer_args = {
+        "default_root_dir": prefix,
+        **trainer_device_args(1),
+        "max_steps": 1,
+        "precision": "bf16-mixed",
+        "enable_checkpointing": False,
+        "logger": False,
+    }
+    return setup_checkpoint_for_load(prefix, params, trainer_args, is_distributed=False)
+
+
+def run_single_load(prefix, params) -> list[float]:
+    device = accelerator.bind_rank(0)
+    ckpt_path = os.path.join(prefix, "model.ckpt")
+    trainer = _setup_read_trainer(prefix, params, world_size=1)
+    accelerator.synchronize(device)
+
+    durations = []
+    for _ in range(params.rounds):
+        begin = time.perf_counter()
+        _load_step(trainer, ckpt_path)
+        accelerator.synchronize(device)
+        end = time.perf_counter()
+        durations.append(end - begin)
+
+    return durations
 
 
 def _write_result(result_file: str | None, durations: list[float]) -> None:

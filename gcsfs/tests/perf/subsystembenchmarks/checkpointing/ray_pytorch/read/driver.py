@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import dataclasses
 import os
 import shutil
 import time
@@ -23,6 +24,7 @@ from torch.distributed.checkpoint.state_dict import (
 
 from gcsfs.tests.perf.subsystembenchmarks._common import accelerator
 from gcsfs.tests.perf.subsystembenchmarks.checkpointing._dist import (
+    cpu_main_path,
     reduce_durations,
     setup_distributed_env,
 )
@@ -39,6 +41,7 @@ from gcsfs.tests.perf.subsystembenchmarks.checkpointing.ray_pytorch.common impor
     run_ray_workers,
     run_subprocess_worker,
     setup_model_and_optimizer,
+    shutdown_ray,
     stage_checkpoint_locally,
     upload_checkpoint,
 )
@@ -179,7 +182,10 @@ class RayCheckpointLoadWorker:
                         options = StateDictOptions(
                             full_state_dict=True,
                             cpu_offload=False,
-                            broadcast_from_rank0=self.world_size > 1,
+                            # Main's CPU path broadcasts even for a single rank.
+                            broadcast_from_rank0=(
+                                self.world_size > 1 or self.device.type == "cpu"
+                            ),
                         )
                         if self.rank == 0:
                             ckpt_file = os.path.join(local_dir, "checkpoint.pt")
@@ -217,6 +223,23 @@ class RayCheckpointLoadWorker:
                 dist.destroy_process_group()
 
 
+def run_ray_setup(prefix, params):
+    """Writes the source checkpoint with the setup topology across Ray actor workers."""
+    setup_params = dataclasses.replace(
+        params,
+        world_size=params.setup_world_size,
+        tensor_parallel_size=params.setup_tensor_parallel_size,
+        data_parallel_size=params.setup_data_parallel_size,
+    )
+    run_ray_workers(
+        RayCheckpointSetupWorker,
+        params.setup_world_size,
+        prefix,
+        setup_params,
+        run_method="setup_and_save",
+    )
+
+
 def run_ray_load(prefix, params):
     """Runs single or distributed checkpoint load benchmark across Ray actor workers."""
     world_size = params.world_size
@@ -236,13 +259,25 @@ class RayCheckpointReadDriver(CheckpointDriver):
 
     def setup(self, prefix: str, params):
         """Generates the source checkpoint on storage using setup topology."""
-        stage_gcs_model(params.model_id)
-        run_subprocess_worker("setup_load", prefix, params)
+        if not cpu_main_path():
+            stage_gcs_model(params.model_id)
+            run_subprocess_worker("setup_load", prefix, params)
+            return
+        try:
+            run_ray_setup(prefix, params)
+        finally:
+            shutdown_ray()
 
     def run(self, prefix: str, params) -> CheckpointResult:
         """Executes the checkpoint load benchmark across Ray actor workers."""
-        data = run_subprocess_worker("load", prefix, params, expect_result=True)
-        return CheckpointResult(durations=data["durations"])
+        if not cpu_main_path():
+            data = run_subprocess_worker("load", prefix, params, expect_result=True)
+            return CheckpointResult(durations=data["durations"])
+        try:
+            durations = run_ray_load(prefix, params)
+            return CheckpointResult(durations=durations)
+        finally:
+            shutdown_ray()
 
     def read_count(self, params) -> int:
         """Ray transfers a single copy of the checkpoint from storage per node."""
