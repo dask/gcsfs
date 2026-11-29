@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Store Helm release metadata in ConfigMaps by default so shared clusters whose
-# namespace RBAC withholds Secrets (e.g. TPU power-users) work out of the box.
+# Store Helm release metadata in ConfigMaps by default so namespaces whose RBAC
+# withholds Secrets work out of the box.
 export HELM_DRIVER="${HELM_DRIVER:-configmap}"
 
 usage() {
@@ -18,6 +18,7 @@ Required:
   --zone ZONE               GCE zone for zonal/cache buckets and zone pinning
   --group GROUP             Subsystem benchmark group, e.g. checkpointing/pytorch_save
   --results-uri URI         GCS URI prefix for uploaded results
+  --service-account KSA     Kubernetes service account for TPU pods (TPU only)
 
 Optional:
   --namespace NS            Kubernetes namespace (default: default)
@@ -29,23 +30,32 @@ Optional:
   --model-id ID             Override model ID
   --bucket-prefix PREFIX    Override temporary per-case bucket prefix
   --repo URL                Git repo URL cloned by pods (default: origin HTTPS URL)
-  --commit SHA              Git commit or branch cloned by pods (default: HEAD)
+  --commit SHA              Full commit SHA or branch cloned by pods (default: HEAD)
   --requirements SPECS      Whitespace-separated pip requirements installed last
   --require-amplification   Require Cloud Monitoring read-amplification metrics
   --priority PRIO           TPU Kueue priority class (default: low)
   --duration MINUTES        TPU declared-duration-minutes (default: 180)
-  --tpu-placement-policy P  Placement policy name (required for multi-node TPU)
+  --tpu-placement-policy P  Optional placement policy for multi-node TPU releases
   --queue-name NAME         Optional Kueue LocalQueue label (kueue.x-k8s.io/queue-name)
-  --devices-per-node N      Accelerators per node (default: 8)
-  --max-cases-per-release N Split each node count into batches of at most N exact case IDs
-  --max-concurrent N        Max concurrent Helm releases (default: 1)
+  --max-cases-per-release N Override the TPU release batch size (exact case IDs)
   --deadline-seconds S      Overall queueing + execution deadline in seconds (default: 16200)
-  --build-id ID             Label value for gcsfs-ssb/build-id
+  --build-id ID             Label value for gcsfs-ssb/build-id (default: run ID)
   --infra-prefix PREFIX     Label value for gcsfs-ssb/infra-prefix
   --dry-run                 Print helm install commands without executing
   -h, --help                Show this help
 EOF
 }
+
+# Hardware constants of the two supported targets (see helm_chart/values.yaml).
+DEVICES_PER_NODE=8
+GPU_MACHINE_TYPE="a3-ultragpu-8g"
+# TPU releases are batched so each stays under the queue's time limit,
+# min(180, 1.5 x declared duration) minutes counted from admission. The setup
+# reserve covers node provisioning, image pull and pip installs; the per-case
+# budget is a conservative estimate for one benchmark case.
+TPU_QUEUE_LIMIT_MINUTES=180
+TPU_SETUP_RESERVE_MINUTES=30
+TPU_CASE_BUDGET_MINUTES=15
 
 ACCELERATOR=""
 KUBE_CONTEXT=""
@@ -54,6 +64,7 @@ LOCATION=""
 ZONE=""
 GROUP=""
 RESULTS_URI=""
+SERVICE_ACCOUNT=""
 NAMESPACE="default"
 BRANCH=""
 RUN_ID=""
@@ -70,9 +81,7 @@ TPU_PRIORITY="low"
 TPU_DURATION="180"
 TPU_PLACEMENT_POLICY=""
 QUEUE_NAME=""
-DEVICES_PER_NODE="8"
 MAX_CASES_PER_RELEASE=""
-MAX_CONCURRENT="1"
 DEADLINE_SECONDS="16200"
 BUILD_ID_LABEL=""
 INFRA_PREFIX_LABEL=""
@@ -113,6 +122,7 @@ while [[ $# -gt 0 ]]; do
     --zone) require_arg "$1" "$#"; ZONE="$2"; shift 2 ;;
     --group) require_arg "$1" "$#"; GROUP="$2"; shift 2 ;;
     --results-uri) require_arg "$1" "$#"; RESULTS_URI="$2"; shift 2 ;;
+    --service-account) require_arg "$1" "$#"; SERVICE_ACCOUNT="$2"; shift 2 ;;
     --namespace) require_arg "$1" "$#"; NAMESPACE="$2"; shift 2 ;;
     --branch) require_arg "$1" "$#"; BRANCH="$2"; shift 2 ;;
     --run-id) require_arg "$1" "$#"; RUN_ID="$2"; shift 2 ;;
@@ -129,9 +139,7 @@ while [[ $# -gt 0 ]]; do
     --duration) require_arg "$1" "$#"; TPU_DURATION="$2"; shift 2 ;;
     --tpu-placement-policy) require_arg "$1" "$#"; TPU_PLACEMENT_POLICY="$2"; shift 2 ;;
     --queue-name) require_arg "$1" "$#"; QUEUE_NAME="$2"; shift 2 ;;
-    --devices-per-node) require_arg "$1" "$#"; DEVICES_PER_NODE="$2"; shift 2 ;;
     --max-cases-per-release) require_arg "$1" "$#"; MAX_CASES_PER_RELEASE="$2"; shift 2 ;;
-    --max-concurrent) require_arg "$1" "$#"; MAX_CONCURRENT="$2"; shift 2 ;;
     --deadline-seconds) require_arg "$1" "$#"; DEADLINE_SECONDS="$2"; shift 2 ;;
     --build-id) require_arg "$1" "$#"; BUILD_ID_LABEL="$2"; shift 2 ;;
     --infra-prefix) require_arg "$1" "$#"; INFRA_PREFIX_LABEL="$2"; shift 2 ;;
@@ -161,16 +169,22 @@ check_required "--results-uri" "$RESULTS_URI"
 
 case "$ACCELERATOR" in
   gpu) DEVICE_FLAG="cuda" ;;
-  tpu) DEVICE_FLAG="tpu" ;;
+  tpu)
+    DEVICE_FLAG="tpu"
+    check_required "--service-account" "$SERVICE_ACCOUNT"
+    if [[ "$GROUP" == "checkpointing/pytorch_lightning" ]]; then
+      echo "ERROR: ${GROUP} is not supported on TPU (Lightning has no TorchTPU strategy)" >&2
+      exit 2
+    fi
+    ;;
   *)
     echo "ERROR: --accelerator must be 'gpu' or 'tpu', got '$ACCELERATOR'" >&2
     exit 2
     ;;
 esac
 
+# These feed the arithmetic below; the chart validates the remaining values.
 validate_positive_int "--duration" "$TPU_DURATION"
-validate_positive_int "--devices-per-node" "$DEVICES_PER_NODE"
-validate_positive_int "--max-concurrent" "$MAX_CONCURRENT"
 validate_positive_int "--deadline-seconds" "$DEADLINE_SECONDS"
 if [[ -n "$MAX_CASES_PER_RELEASE" ]]; then
   validate_positive_int "--max-cases-per-release" "$MAX_CASES_PER_RELEASE"
@@ -189,7 +203,7 @@ abbreviate_group() {
     checkpointing/pytorch_lightning) printf 'pl' ;;
     checkpointing/ray_pytorch) printf 'raypt' ;;
     *)
-      # Cap slug so ssb-<abbr>-<n>n-<4hex> stays <= 20 chars (TPU Kueue limit).
+      # Cap slug so ssb-<abbr>-<n>n- leaves >= 4 suffix chars within 20 (TPU limit).
       local max_len=$((9 - ${#n}))
       (( max_len < 1 )) && max_len=1
       local slug
@@ -198,6 +212,10 @@ abbreviate_group() {
       printf '%s' "${slug:-grp}"
       ;;
   esac
+}
+
+rand_hex() {
+  od -An -N16 -tx1 /dev/urandom | tr -d ' \n'
 }
 
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -222,21 +240,28 @@ BRANCH=$(printf '%s' "$BRANCH" | tr -c 'a-zA-Z0-9_.-' '-')
 if [[ -z "$RUN_ID" ]]; then
   RUN_ID=$(python3 -c 'import uuid; print(uuid.uuid4())')
 fi
-EFFECTIVE_BUILD_ID="${BUILD_ID_LABEL:-${RUN_ID}}"
+BUILD_ID="${BUILD_ID_LABEL:-${RUN_ID}}"
+
+# One release per node count on GPU; on TPU, batches sized for the queue limit.
+BATCH_SIZE=0
+if [[ -n "$MAX_CASES_PER_RELEASE" ]]; then
+  BATCH_SIZE="$MAX_CASES_PER_RELEASE"
+elif [[ "$ACCELERATOR" == "tpu" ]]; then
+  limit=$((TPU_DURATION * 3 / 2))
+  (( limit > TPU_QUEUE_LIMIT_MINUTES )) && limit=$TPU_QUEUE_LIMIT_MINUTES
+  BATCH_SIZE=$(( (limit - TPU_SETUP_RESERVE_MINUTES) / TPU_CASE_BUDGET_MINUTES ))
+  (( BATCH_SIZE < 1 )) && BATCH_SIZE=1
+fi
 
 PY="${SSB_PYTHON:-python3}"
 LIST_ARGS=(
   -m gcsfs.tests.perf.subsystembenchmarks.run
+  --list-cases
   --group "$GROUP"
   --devices-per-node "$DEVICES_PER_NODE"
   --device "$DEVICE_FLAG"
   --bucket-type "$BUCKET_TYPE"
 )
-if [[ -n "$MAX_CASES_PER_RELEASE" ]]; then
-  LIST_ARGS+=(--list-cases)
-else
-  LIST_ARGS+=(--list-node-counts)
-fi
 if [[ -n "$FILTER" ]]; then
   LIST_ARGS+=(--filter "$FILTER")
 fi
@@ -247,72 +272,57 @@ if [[ -n "$MODEL_ID" ]]; then
   LIST_ARGS+=(--model-id "$MODEL_ID")
 fi
 
-LIST_JSON=$(cd "$REPO_ROOT" && PYTHONPATH="${REPO_ROOT}${PYTHONPATH:+:${PYTHONPATH}}" "$PY" "${LIST_ARGS[@]}")
+CASES_JSON=$(cd "$REPO_ROOT" && PYTHONPATH="${REPO_ROOT}${PYTHONPATH:+:${PYTHONPATH}}" "$PY" "${LIST_ARGS[@]}") || {
+  echo "ERROR: listing cases for group=${GROUP} failed" >&2
+  exit 1
+}
 
-# Build parallel arrays PLAN_NODES[i] and PLAN_CASES[i] (space-separated exact IDs, or empty).
-PLAN_NODES=()
-PLAN_CASES=()
-while IFS=$'\t' read -r p_nodes p_cases; do
-  [[ -n "$p_nodes" ]] || continue
-  PLAN_NODES+=("$p_nodes")
-  PLAN_CASES+=("$p_cases")
-done < <(python3 - "$LIST_JSON" "${MAX_CASES_PER_RELEASE:-0}" <<'PY'
+# One "<nodes>\t<space-separated exact case IDs, or empty for all>" line per release.
+PLAN_TSV=$(python3 - "$CASES_JSON" "$BATCH_SIZE" <<'PY'
 import json
 import sys
 from collections import defaultdict
 
-data = json.loads(sys.argv[1])
-max_per = int(sys.argv[2])
-if max_per > 0:
-    by_nodes = defaultdict(list)
-    for entry in data:
-        by_nodes[int(entry["nodes"])].append(str(entry["id"]))
-    for n in sorted(by_nodes):
-        ids = by_nodes[n]
-        for i in range(0, len(ids), max_per):
-            print(f"{n}\t{' '.join(ids[i : i + max_per])}")
-else:
-    for n in data:
-        print(f"{int(n)}\t")
+by_nodes = defaultdict(list)
+for entry in json.loads(sys.argv[1]):
+    by_nodes[int(entry["nodes"])].append(str(entry["id"]))
+batch = int(sys.argv[2])
+for n in sorted(by_nodes):
+    ids = by_nodes[n]
+    if batch == 0:
+        print(f"{n}\t")
+        continue
+    for i in range(0, len(ids), batch):
+        print(f"{n}\t{' '.join(ids[i : i + batch])}")
 PY
-)
-
-if [[ ${#PLAN_NODES[@]} -eq 0 ]]; then
-  echo "No runnable cases for group=${GROUP} on accelerator=${ACCELERATOR}; nothing to launch."
-  exit 0
-fi
-
-if [[ "$ACCELERATOR" == "tpu" && -z "$TPU_PLACEMENT_POLICY" ]]; then
-  for n in "${PLAN_NODES[@]}"; do
-    if [[ "$n" -gt 1 ]]; then
-      echo "ERROR: --tpu-placement-policy is required when launching multi-node TPU releases" >&2
-      exit 2
-    fi
-  done
-fi
-
-rand_hex8() {
-  if [[ -r /proc/sys/kernel/random/uuid ]]; then
-    local u
-    IFS= read -r u < /proc/sys/kernel/random/uuid
-    printf '%s\n' "${u:0:8}"
-  else
-    python3 -c 'import secrets; print(secrets.token_hex(4))'
-  fi
+) || {
+  echo "ERROR: could not build the release plan from --list-cases output" >&2
+  exit 1
 }
+if [[ -z "$PLAN_TSV" ]]; then
+  echo "ERROR: no runnable cases for group=${GROUP} on accelerator=${ACCELERATOR}" >&2
+  exit 1
+fi
+PLAN_NODES=()
+PLAN_CASES=()
+while IFS=$'\t' read -r p_nodes p_cases; do
+  PLAN_NODES+=("$p_nodes")
+  PLAN_CASES+=("$p_cases")
+done <<< "$PLAN_TSV"
 
 build_helm_cmd() {
   local release="$1"
   local n="$2"
   local cases_str="$3"
   local bprefix="$4"
+  local deadline="$5"
   HELM_CMD=(
     helm install "$release" "$CHART_DIR"
     --kube-context "$KUBE_CONTEXT"
     --namespace "$NAMESPACE"
     --set-string "accelerator=$(helm_escape "${ACCELERATOR}")"
     --set "nodes=${n}"
-    --set "devicesPerNode=${DEVICES_PER_NODE}"
+    --set "activeDeadlineSeconds=${deadline}"
     --set-string "group=$(helm_escape "${GROUP}")"
     --set-string "filter=$(helm_escape "${FILTER}")"
     --set-string "cases=$(helm_escape "${cases_str}")"
@@ -328,17 +338,18 @@ build_helm_cmd() {
     --set-string "resultsBranch=$(helm_escape "${BRANCH}")"
     --set-string "runId=$(helm_escape "${RUN_ID}")"
     --set "requireAmplification=${REQUIRE_AMPLIFICATION}"
-    --set-string "buildId=$(helm_escape "${BUILD_ID_LABEL}")"
+    --set-string "buildId=$(helm_escape "${BUILD_ID}")"
     --set-string "infraPrefix=$(helm_escape "${INFRA_PREFIX_LABEL}")"
     --set-string "gcsfsRepo=$(helm_escape "${GCSFS_REPO}")"
     --set-string "gcsfsCommit=$(helm_escape "${GCSFS_COMMIT}")"
   )
   if [[ "$ACCELERATOR" == "tpu" ]]; then
     HELM_CMD+=(
+      --set-string "tpu.serviceAccount=$(helm_escape "${SERVICE_ACCOUNT}")"
       --set-string "tpu.priority=$(helm_escape "${TPU_PRIORITY}")"
       --set "tpu.durationMinutes=${TPU_DURATION}"
     )
-    if [[ "$n" -gt 1 ]]; then
+    if [[ "$n" -gt 1 && -n "$TPU_PLACEMENT_POLICY" ]]; then
       HELM_CMD+=(--set-string "tpu.multiNodePlacementPolicy=$(helm_escape "${TPU_PLACEMENT_POLICY}")")
     fi
   fi
@@ -347,141 +358,198 @@ build_helm_cmd() {
   fi
 }
 
+# Sets RELEASE (ssb-<abbr>-<n>n-<hex>, exactly 20 chars when the slug allows) and
+# BPREFIX. The random suffix uses the whole TPU name budget to avoid collisions.
+name_release() {
+  local n="$1" prefix hex
+  prefix="ssb-$(abbreviate_group "$GROUP" "$n")-${n}n-"
+  hex=$(rand_hex)
+  RELEASE="${prefix}${hex:0:$((20 - ${#prefix}))}"
+  BPREFIX="${BUCKET_PREFIX:-ssb-${ACCELERATOR}-${hex:0:8}}"
+}
+
+DEADLINE_EPOCH=$(( $(date +%s) + DEADLINE_SECONDS ))
+
 if [[ "$DRY_RUN" -eq 1 ]]; then
   for idx in "${!PLAN_NODES[@]}"; do
-    n="${PLAN_NODES[$idx]}"
-    cases_str="${PLAN_CASES[$idx]}"
-    HEX8=$(rand_hex8)
-    HEX4="${HEX8:0:4}"
-    ABBR=$(abbreviate_group "$GROUP" "$n")
-    RELEASE="ssb-${ABBR}-${n}n-${HEX4}"
-    BPREFIX="${BUCKET_PREFIX:-ssb-${ACCELERATOR}-${HEX8}}"
-    build_helm_cmd "$RELEASE" "$n" "$cases_str" "$BPREFIX"
+    name_release "${PLAN_NODES[$idx]}"
+    build_helm_cmd "$RELEASE" "${PLAN_NODES[$idx]}" "${PLAN_CASES[$idx]}" "$BPREFIX" "$DEADLINE_SECONDS"
     printf '%q ' "${HELM_CMD[@]}"
     printf '\n'
   done
   exit 0
 fi
 
-declare -a ACTIVE_RELEASES=()
-declare -A ACTIVE_NODES=()
-
-uninstall_release() {
-  local rel="$1"
-  echo "Cleaning up Helm release ${rel}..."
-  helm uninstall "$rel" --kube-context "$KUBE_CONTEXT" --namespace "$NAMESPACE" >/dev/null 2>&1 || true
+kube() {
+  kubectl --context "$KUBE_CONTEXT" -n "$NAMESPACE" "$@"
 }
-
-cleanup_all() {
-  local rel
-  for rel in "${ACTIVE_RELEASES[@]}"; do
-    uninstall_release "$rel" &
-  done
-  wait
-  ACTIVE_RELEASES=()
-}
-trap cleanup_all EXIT INT TERM
 
 print_release_logs() {
   local rel="$1"
   local n="$2"
-  local failed="$3"
+  local all_pods="$3"
   local max_idx=0
-  if [[ "$failed" -eq 1 ]]; then
+  if [[ "$all_pods" -eq 1 ]]; then
     max_idx=$((n - 1))
   fi
   local pod_idx
   for ((pod_idx = 0; pod_idx <= max_idx; pod_idx++)); do
     echo "=== Logs from ${rel} pod ${pod_idx} ==="
-    kubectl --context "$KUBE_CONTEXT" -n "$NAMESPACE" logs \
+    kube logs \
       -l "jobset.sigs.k8s.io/jobset-name=${rel},batch.kubernetes.io/job-completion-index=${pod_idx}" \
-      --tail=-1 || true
+      --tail=-1 || echo "WARNING: could not fetch logs for ${rel} pod ${pod_idx}" >&2
   done
 }
 
-POLL_SECONDS="${SSB_POLL_SECONDS:-10}"
-DEADLINE_EPOCH=$(( $(date +%s) + DEADLINE_SECONDS ))
-NEXT_IDX=0
-TOTAL_PLANNED=${#PLAN_NODES[@]}
-OVERALL_RC=0
+# Foreground cascade + --wait: the JobSet, its Jobs and pods are gone before the
+# next release is installed (TPU clusters require zero pods before resubmitting).
+uninstall_release() {
+  local rel="$1"
+  echo "Uninstalling Helm release ${rel}..."
+  helm uninstall "$rel" --kube-context "$KUBE_CONTEXT" --namespace "$NAMESPACE" \
+    --cascade foreground --wait --timeout 15m \
+    || echo "WARNING: helm uninstall ${rel} failed (see above); delete it manually" >&2
+}
 
-while (( NEXT_IDX < TOTAL_PLANNED || ${#ACTIVE_RELEASES[@]} > 0 )); do
-  while (( NEXT_IDX < TOTAL_PLANNED && ${#ACTIVE_RELEASES[@]} < MAX_CONCURRENT )); do
-    if (( $(date +%s) >= DEADLINE_EPOCH )); then
-      echo "ERROR: Deadline (${DEADLINE_SECONDS}s) exceeded before launching remaining releases (${NEXT_IDX}/${TOTAL_PLANNED} launched)." >&2
-      cleanup_all
-      exit 1
-    fi
-    n="${PLAN_NODES[$NEXT_IDX]}"
-    cases_str="${PLAN_CASES[$NEXT_IDX]}"
-    NEXT_IDX=$((NEXT_IDX + 1))
-    HEX8=$(rand_hex8)
-    HEX4="${HEX8:0:4}"
-    ABBR=$(abbreviate_group "$GROUP" "$n")
-    RELEASE="ssb-${ABBR}-${n}n-${HEX4}"
-    BPREFIX="${BUCKET_PREFIX:-ssb-${ACCELERATOR}-${HEX8}}"
-    build_helm_cmd "$RELEASE" "$n" "$cases_str" "$BPREFIX"
-    ACTIVE_RELEASES+=("$RELEASE")
-    ACTIVE_NODES["$RELEASE"]="$n"
-    if ! "${HELM_CMD[@]}"; then
-      echo "ERROR: helm install failed for ${RELEASE}" >&2
-      uninstall_release "$RELEASE"
-      unset 'ACTIVE_NODES[$RELEASE]'
-      ACTIVE_RELEASES=("${ACTIVE_RELEASES[@]:0:${#ACTIVE_RELEASES[@]}-1}")
-      OVERALL_RC=1
-      continue
-    fi
-    echo "Waiting for JobSet ${RELEASE} (${KUBE_CONTEXT}, ns=${NAMESPACE})..."
-  done
+# A failed install may be a name collision with another build's release, so only
+# uninstall a release whose recorded buildId is ours.
+release_is_ours() {
+  local rel="$1" owner
+  owner=$(helm get values "$rel" --kube-context "$KUBE_CONTEXT" --namespace "$NAMESPACE" -o json \
+    | python3 -c 'import json, sys; print((json.load(sys.stdin) or {}).get("buildId", ""))') || return 1
+  [[ "$owner" == "$BUILD_ID" ]]
+}
 
-  if (( ${#ACTIVE_RELEASES[@]} == 0 )); then
-    break
+ACTIVE_RELEASE=""
+ACTIVE_NODES=0
+# shellcheck disable=SC2329  # invoked by the EXIT trap
+cleanup_active() {
+  if [[ -n "$ACTIVE_RELEASE" ]]; then
+    print_release_logs "$ACTIVE_RELEASE" "$ACTIVE_NODES" 1
+    uninstall_release "$ACTIVE_RELEASE"
+    ACTIVE_RELEASE=""
   fi
+}
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap cleanup_active EXIT
 
-  declare -A COND_BY_REL=()
-  while IFS=$'\t' read -r js_name js_cond; do
-    [[ -n "$js_name" ]] || continue
-    COND_BY_REL["$js_name"]="$js_cond"
-  done < <(kubectl --context "$KUBE_CONTEXT" -n "$NAMESPACE" get jobsets \
-    -l "gcsfs-ssb/build-id=${EFFECTIVE_BUILD_ID}" \
-    -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{range .status.conditions[*]}{.type}={.status}{" "}{end}{"\n"}{end}' \
-    2>/dev/null || true)
+# Fails when fewer Ready A3 Ultra nodes exist than the release needs; the GPU
+# pool does not autoscale, so the release would stay Pending until the deadline.
+check_gpu_capacity() {
+  local n="$1" ready
+  ready=$(kubectl --context "$KUBE_CONTEXT" get nodes \
+    -l "node.kubernetes.io/instance-type=${GPU_MACHINE_TYPE}" \
+    -o jsonpath='{range .items[*]}{range .status.conditions[?(@.type=="Ready")]}{.status}{"\n"}{end}{end}') || return 1
+  ready=$(grep -c '^True$' <<< "$ready" || true)
+  if (( ready < n )); then
+    echo "ERROR: ${ready} Ready ${GPU_MACHINE_TYPE} node(s), but the release needs ${n}" >&2
+    return 1
+  fi
+}
 
-  STILL_ACTIVE=()
-  for rel in "${ACTIVE_RELEASES[@]}"; do
-    cond="${COND_BY_REL[$rel]:-}"
-    if [[ "$cond" == *"Completed=True"* ]]; then
-      echo "JobSet ${rel} completed."
-      print_release_logs "$rel" "${ACTIVE_NODES[$rel]}" 0
-      uninstall_release "$rel"
-      unset 'ACTIVE_NODES[$rel]'
-    elif [[ "$cond" == *"Failed=True"* ]]; then
-      echo "JobSet ${rel} failed." >&2
-      print_release_logs "$rel" "${ACTIVE_NODES[$rel]}" 1
-      uninstall_release "$rel"
-      unset 'ACTIVE_NODES[$rel]'
-      OVERALL_RC=1
+# Polls the active release and sets RELEASE_STATE to completed, failed or
+# deadline. A Kueue Workload that was deactivated or evicted (e.g. by a queue
+# time limit), or a JobSet deleted after it was seen, counts as failed.
+# Suspended alone is the normal queued state.
+wait_for_release() {
+  local rel="$1" seen=0 out uid cond workloads
+  local poll="${SSB_POLL_SECONDS:-10}"
+  RELEASE_STATE=""
+  while :; do
+    if out=$(kube get jobset "$rel" --ignore-not-found \
+      -o jsonpath='{.metadata.uid}{"\t"}{range .status.conditions[*]}{.type}={.status} {end}'); then
+      if [[ -z "$out" ]]; then
+        if (( seen )); then
+          echo "ERROR: JobSet ${rel} was deleted before it finished" >&2
+          RELEASE_STATE=failed
+          return
+        fi
+      else
+        seen=1
+        uid="${out%%$'\t'*}"
+        cond="${out#*$'\t'}"
+        if [[ "$cond" == *"Completed=True"* ]]; then
+          RELEASE_STATE=completed
+          return
+        elif [[ "$cond" == *"Failed=True"* ]]; then
+          RELEASE_STATE=failed
+          return
+        fi
+        if [[ "$ACCELERATOR" == "tpu" || -n "$QUEUE_NAME" ]]; then
+          if workloads=$(kube get workloads -l "kueue.x-k8s.io/job-uid=${uid}" \
+            -o jsonpath='{range .items[*]}active={.spec.active} {range .status.conditions[*]}{.type}={.status} {end}{"\n"}{end}'); then
+            if [[ "$workloads" == *"active=false"* || "$workloads" == *"Evicted=True"* ]]; then
+              echo "ERROR: Kueue deactivated or evicted the workload of ${rel}: ${workloads}" >&2
+              RELEASE_STATE=failed
+              return
+            fi
+          else
+            echo "WARNING: could not read the Kueue workload of ${rel} (see above)" >&2
+          fi
+        fi
+      fi
     else
-      STILL_ACTIVE+=("$rel")
+      echo "WARNING: could not read JobSet ${rel} (see above); retrying" >&2
     fi
-  done
-  unset COND_BY_REL
-  ACTIVE_RELEASES=("${STILL_ACTIVE[@]}")
-
-  if (( ${#ACTIVE_RELEASES[@]} > 0 )); then
     if (( $(date +%s) >= DEADLINE_EPOCH )); then
-      echo "ERROR: Deadline (${DEADLINE_SECONDS}s) exceeded with active releases: ${ACTIVE_RELEASES[*]}" >&2
-      kubectl --context "$KUBE_CONTEXT" -n "$NAMESPACE" get workloads 2>/dev/null || true
-      kubectl --context "$KUBE_CONTEXT" -n "$NAMESPACE" get pods,events 2>/dev/null || true
-      cleanup_all
-      exit 1
+      RELEASE_STATE=deadline
+      return
     fi
-    if [[ "$POLL_SECONDS" == "0" ]]; then
+    if [[ "$poll" == "0" ]]; then
       sleep 0.05
     else
-      sleep "$POLL_SECONDS"
+      sleep "$poll"
     fi
+  done
+}
+
+OVERALL_RC=0
+for idx in "${!PLAN_NODES[@]}"; do
+  n="${PLAN_NODES[$idx]}"
+  remaining=$(( DEADLINE_EPOCH - $(date +%s) ))
+  if (( remaining <= 0 )); then
+    echo "ERROR: Deadline (${DEADLINE_SECONDS}s) exceeded before launching remaining releases (${idx}/${#PLAN_NODES[@]} launched)." >&2
+    exit 1
   fi
+  if [[ "$ACCELERATOR" == "gpu" ]] && ! check_gpu_capacity "$n"; then
+    OVERALL_RC=1
+    continue
+  fi
+  name_release "$n"
+  build_helm_cmd "$RELEASE" "$n" "${PLAN_CASES[$idx]}" "$BPREFIX" "$remaining"
+  ACTIVE_RELEASE="$RELEASE"
+  ACTIVE_NODES="$n"
+  if ! "${HELM_CMD[@]}"; then
+    echo "ERROR: helm install failed for ${RELEASE}" >&2
+    ACTIVE_RELEASE=""
+    if release_is_ours "$RELEASE"; then
+      uninstall_release "$RELEASE"
+    fi
+    OVERALL_RC=1
+    continue
+  fi
+  echo "Waiting for JobSet ${RELEASE} (${KUBE_CONTEXT}, ns=${NAMESPACE})..."
+  wait_for_release "$RELEASE"
+  case "$RELEASE_STATE" in
+    completed)
+      echo "JobSet ${RELEASE} completed."
+      print_release_logs "$RELEASE" "$n" 0
+      ;;
+    failed)
+      echo "JobSet ${RELEASE} failed." >&2
+      print_release_logs "$RELEASE" "$n" 1
+      OVERALL_RC=1
+      ;;
+    deadline)
+      echo "ERROR: Deadline (${DEADLINE_SECONDS}s) exceeded while ${RELEASE} was active" >&2
+      kube get workloads || true
+      kube get pods,events || true
+      exit 1
+      ;;
+  esac
+  ACTIVE_RELEASE=""
+  uninstall_release "$RELEASE"
 done
 
 exit "$OVERALL_RC"

@@ -1,8 +1,12 @@
+import json
 import os
 import re
+import shlex
 import shutil
+import signal
 import subprocess
 import sys
+import time
 
 import pytest
 import yaml
@@ -546,917 +550,528 @@ def test_launcher_checks_out_exact_commit(tmp_path):
     assert git("-C", str(dest), "rev-parse", "HEAD") == shas[0]
 
 
-# Interim: run-gke.sh tests from before the lifecycle rewrite.
+# --------------------------------------------------------------------------
+# run-gke.sh (real script with stubbed python/helm/kubectl)
+# --------------------------------------------------------------------------
 
-
-def _render_chart(release_name: str, *extra_args: str) -> subprocess.CompletedProcess:
-    cmd = ["helm", "template", release_name, _CHART_DIR, *extra_args]
-    return subprocess.run(cmd, capture_output=True, text=True)
-
-
-def _docs_by_kind(rendered_yaml: str) -> dict[str, list[dict]]:
-    out: dict[str, list[dict]] = {}
-    for doc in yaml.safe_load_all(rendered_yaml):
-        if not doc:
-            continue
-        out.setdefault(doc["kind"], []).append(doc)
-    return out
-
-
-_BASE_GPU_ARGS = [
+_GPU_ARGS = [
     "--accelerator",
     "gpu",
     "--kube-context",
-    "gke_my-project_europe-west1_my-gpu-cluster",
+    "ctx-gpu",
     "--project",
     "my-project",
-    "--location",
-    "europe-west1",
-    "--zone",
-    "europe-west1-b",
-]
-
-
-_BASE_TPU_ARGS = [
-    "--accelerator",
-    "tpu",
-    "--kube-context",
-    "gke_my-tpu-project_us-central1_my-tpu-cluster",
-    "--project",
-    "my-bucket-project",
     "--location",
     "us-central1",
     "--zone",
     "us-central1-c",
+    "--results-uri",
+    "gs://test-results/ssb",
+    "--commit",
+    "deadbeef",
+    "--build-id",
+    "build-1",
+]
+_TPU_ARGS = [a if a != "gpu" else "tpu" for a in _GPU_ARGS] + [
+    "--service-account",
+    "ssb-ksa",
 ]
 
+# helm stub: logs calls; `install` records the release; `get values` reports the
+# owner build in STUB_OWNER; STUB_INSTALL_RC / STUB_UNINSTALL_RC force failures.
+_HELM_STUB = r"""
+echo "helm $*" >> "$STUB_STATE/calls.log"
+case "$1" in
+  version) echo v4.3.2 ;;
+  install)
+    echo "$2" >> "$STUB_STATE/installed"
+    if [[ "${STUB_INSTALL_RC:-0}" != 0 ]]; then
+      echo "Error: INSTALLATION FAILED: cannot re-use a name" >&2
+      exit "$STUB_INSTALL_RC"
+    fi
+    ;;
+  get) printf '{"buildId": "%s"}\n' "${STUB_OWNER:-}" ;;
+  uninstall) exit "${STUB_UNINSTALL_RC:-0}" ;;
+esac
+"""
 
-def test_run_gke_dry_run_one_release_per_node_count(tmp_path):
-    assert os.path.isfile(_RUN_GKE), f"missing {_RUN_GKE}"
+# kubectl stub. STUB_STATES lists, per installed release (in order, separated by
+# ";"), the per-poll JobSet states (comma separated, the last repeats):
+# C=Completed F=Failed S=Suspended R=running G=gone E=API error.
+_KUBECTL_STUB = r"""
+echo "kubectl $*" >> "$STUB_STATE/calls.log"
+args="$*"
+if [[ "$args" == *" get nodes "* ]]; then
+  printf '%b' "${STUB_NODES:-True\nTrue\n}"
+elif [[ "$args" == *" get jobset "* ]]; then
+  rel=$(sed -n 's/.* get jobset \([^ ]*\) .*/\1/p' <<< "$args")
+  idx=$(grep -nx "$rel" "$STUB_STATE/installed" | cut -d: -f1)
+  IFS=';' read -r -a per_release <<< "${STUB_STATES:-C}"
+  IFS=',' read -r -a seq <<< "${per_release[$((idx - 1))]:-C}"
+  polls=$(( $(cat "$STUB_STATE/polls.$rel" 2>/dev/null || echo 0) + 1 ))
+  echo "$polls" > "$STUB_STATE/polls.$rel"
+  i=$(( polls <= ${#seq[@]} ? polls - 1 : ${#seq[@]} - 1 ))
+  case "${seq[$i]}" in
+    C) printf 'uid-%s\tCompleted=True ' "$rel" ;;
+    F) printf 'uid-%s\tFailed=True ' "$rel" ;;
+    S) printf 'uid-%s\tSuspended=True ' "$rel" ;;
+    R) printf 'uid-%s\t' "$rel" ;;
+    G) ;;
+    E) echo "error: Unauthorized" >&2; exit 1 ;;
+  esac
+elif [[ "$args" == *" get workloads -l "* ]]; then
+  printf '%s' "${STUB_WORKLOAD:-}"
+elif [[ "$args" == *" logs "* ]]; then
+  echo "pod log line"
+fi
+exit 0
+"""
+
+
+def _cases_json(*nodes):
+    return json.dumps([{"id": f"c{i}", "nodes": n} for i, n in enumerate(nodes)])
+
+
+def _stub_env(tmp_path, cases=None, **extra):
+    state = tmp_path / "state"
+    state.mkdir(exist_ok=True)
+    (state / "installed").touch()
+    _fake_bin(tmp_path, "helm", _HELM_STUB)
+    bin_dir = _fake_bin(tmp_path, "kubectl", _KUBECTL_STUB)
+    list_log = state / "list_args.txt"
+    stub_py = state / "stub_python.sh"
+    stub_py.write_text(
+        f'#!/usr/bin/env bash\necho "$@" > "{list_log}"\n'
+        f"printf '%s\\n' {shlex.quote(cases or _cases_json(1))}\n"
+    )
+    stub_py.chmod(0o755)
+    env = {k: v for k, v in os.environ.items() if k != "HELM_DRIVER"}
+    env.update(
+        PATH=f"{bin_dir}:{os.environ['PATH']}",
+        SSB_PYTHON=str(stub_py),
+        SSB_POLL_SECONDS="0",
+        STUB_STATE=str(state),
+    )
+    env.update(extra)
+    return env
+
+
+def _run_gke(tmp_path, args, cases=None, **extra):
+    env = _stub_env(tmp_path, cases, **extra)
+    proc = subprocess.run(
+        ["bash", _RUN_GKE, *args], env=env, capture_output=True, text=True
+    )
+    return proc, _calls(tmp_path)
+
+
+def _calls(tmp_path):
+    log = tmp_path / "state" / "calls.log"
+    return log.read_text().splitlines() if log.exists() else []
+
+
+def _helm(calls, verb):
+    return [c.split()[2] for c in calls if c.startswith(f"helm {verb} ")]
+
+
+def _dry_run_releases(stdout):
+    releases = []
+    for line in stdout.splitlines():
+        tokens = shlex.split(line)
+        assert tokens[:2] == ["helm", "install"], line
+        values = {}
+        for i, tok in enumerate(tokens):
+            if tok in ("--set", "--set-string"):
+                key, val = tokens[i + 1].split("=", 1)
+                values[key] = val
+        releases.append((tokens[2], values))
+    return releases
+
+
+def test_run_gke_is_valid_bash():
     subprocess.run(["bash", "-n", _RUN_GKE], check=True)
 
-    # Stub python binary that returns [1, 2] for --list-node-counts.
-    stub_py = tmp_path / "stub_python.sh"
-    stub_py.write_text("#!/usr/bin/env bash\necho '[1, 2]'\n")
-    stub_py.chmod(0o755)
 
-    env = dict(os.environ, SSB_PYTHON=str(stub_py))
-    proc = subprocess.run(
-        [
-            "bash",
-            _RUN_GKE,
-            *_BASE_TPU_ARGS,
-            "--tpu-placement-policy",
-            "my-placement-policy",
-            "--group",
-            "checkpointing/pytorch_save",
-            "--results-uri",
-            "gs://test-results/ssb",
-            "--commit",
-            "deadbeef",
-            "--dry-run",
-        ],
-        env=env,
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    install_lines = [
-        line.strip() for line in proc.stdout.splitlines() if "helm install" in line
-    ]
-    assert len(install_lines) == 2, proc.stdout
-    for line, expected_nodes in zip(install_lines, ("1", "2")):
-        match = re.search(r"helm install\s+(\S+)", line)
-        assert match is not None, line
-        release = match.group(1)
-        assert len(release) <= 20, f"release name too long: {release!r}"
-        assert f"-{expected_nodes}n-" in release, release
-        assert f"nodes={expected_nodes}" in line
-        assert "accelerator=tpu" in line
-
-
-def test_run_gke_dry_run_accepts_kube_context_and_queue_name(tmp_path):
-    stub_py = tmp_path / "stub_python.sh"
-    stub_py.write_text("#!/usr/bin/env bash\necho '[1]'\n")
-    stub_py.chmod(0o755)
-
-    env = dict(os.environ, SSB_PYTHON=str(stub_py))
-    proc = subprocess.run(
-        [
-            "bash",
-            _RUN_GKE,
-            *_BASE_GPU_ARGS,
-            "--queue-name",
-            "default",
-            "--group",
-            "dataloading/webdataset",
-            "--results-uri",
-            "gs://test-results/ssb",
-            "--commit",
-            "deadbeef",
-            "--dry-run",
-        ],
-        env=env,
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    assert "--kube-context gke_my-project_europe-west1_my-gpu-cluster" in proc.stdout
-    assert "kueueQueue=default" in proc.stdout
-
-
-def test_run_gke_resolves_repo_root_from_other_cwd(tmp_path):
-    # Create a fake cwd containing a broken gcsfs/ package that would shadow REPO_ROOT
-    # if run-gke.sh ran python -m from the caller's cwd instead of REPO_ROOT.
-    other_cwd = tmp_path / "other"
-    (other_cwd / "gcsfs").mkdir(parents=True)
-    (other_cwd / "gcsfs" / "__init__.py").write_text(
-        "raise RuntimeError('imported shadowed gcsfs from caller cwd')\n"
-    )
-    proc = subprocess.run(
-        [
-            "bash",
-            _RUN_GKE,
-            *_BASE_GPU_ARGS,
-            "--group",
-            "dataloading/webdataset",
-            "--results-uri",
-            "gs://test-results/ssb",
-            "--commit",
-            "deadbeef",
-            "--dry-run",
-        ],
-        cwd=str(other_cwd),
-        env=dict(os.environ, SSB_PYTHON=sys.executable),
-        capture_output=True,
-        text=True,
+def test_run_gke_gpu_plans_one_release_per_node_count(tmp_path):
+    proc, _ = _run_gke(
+        tmp_path,
+        [*_GPU_ARGS, "--group", "checkpointing/pytorch_save", "--dry-run"],
+        cases=_cases_json(1, 1, 2),
     )
     assert proc.returncode == 0, proc.stdout + proc.stderr
-    assert "helm install" in proc.stdout
+    releases = _dry_run_releases(proc.stdout)
+    assert [(v["nodes"], v["cases"]) for _, v in releases] == [("1", ""), ("2", "")]
+    for (name, values), n in zip(releases, (1, 2)):
+        assert re.fullmatch(rf"ssb-save-{n}n-[0-9a-f]{{8}}", name), name
+        assert re.fullmatch(r"ssb-gpu-[0-9a-f]{8}", values["bucketPrefix"])
+        assert values["accelerator"] == "gpu"
+        assert values["buildId"] == "build-1"
+        assert values["activeDeadlineSeconds"] == "16200"
+        assert "tpu.serviceAccount" not in values
+    list_args = (tmp_path / "state" / "list_args.txt").read_text().split()
+    assert "--list-cases" in list_args
+    assert "--list-node-counts" not in list_args
+    assert list_args[list_args.index("--device") + 1] == "cuda"
+    assert list_args[list_args.index("--devices-per-node") + 1] == "8"
 
 
-def test_run_gke_fetches_logs_by_jobset_label_selector(tmp_path):
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
-    kubectl_log = tmp_path / "kubectl.log"
-    rel_file = tmp_path / "release.txt"
-    (bin_dir / "helm").write_text(
-        f"#!/usr/bin/env bash\n"
-        f'if [[ "$1" == "install" ]]; then echo "$2" > "{rel_file}"; fi\n'
-        f"exit 0\n"
+@pytest.mark.parametrize(
+    ("extra", "expected_batches"),
+    [
+        ([], [10, 2, 1]),  # min(180, 270) min: (180 - 30) / 15 = 10 cases
+        (["--duration", "60"], [4, 4, 4, 1]),  # min(180, 90): (90 - 30) / 15
+        (["--max-cases-per-release", "5"], [5, 5, 2, 1]),
+    ],
+)
+def test_run_gke_tpu_batches_cases_under_queue_limit(tmp_path, extra, expected_batches):
+    proc, _ = _run_gke(
+        tmp_path,
+        [*_TPU_ARGS, "--group", "checkpointing/pytorch_save", "--dry-run", *extra],
+        cases=_cases_json(*([1] * 12), 2),
     )
-    (bin_dir / "helm").chmod(0o755)
-    (bin_dir / "kubectl").write_text(
-        f"#!/usr/bin/env bash\n"
-        f'echo "$@" >> "{kubectl_log}"\n'
-        f'if [[ "$*" == *"get jobset"* ]]; then\n'
-        f'  printf "%s\\tCompleted=True \\n" "$(cat "{rel_file}")"\n'
-        f"fi\n"
-        f"exit 0\n"
-    )
-    (bin_dir / "kubectl").chmod(0o755)
-    stub_py = tmp_path / "stub_python.sh"
-    stub_py.write_text("#!/usr/bin/env bash\necho '[1]'\n")
-    stub_py.chmod(0o755)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    releases = _dry_run_releases(proc.stdout)
+    assert [len(v["cases"].split()) for _, v in releases] == expected_batches
+    assert [v["nodes"] for _, v in releases][-1] == "2"
+    for name, values in releases:
+        assert len(name) == 20, name
+        assert values["tpu.serviceAccount"] == "ssb-ksa"
+        assert "tpu.multiNodePlacementPolicy" not in values
 
-    env = dict(
-        os.environ,
-        PATH=f"{bin_dir}:{os.environ['PATH']}",
-        SSB_PYTHON=str(stub_py),
-        SSB_POLL_SECONDS="0",
-    )
-    subprocess.run(
+
+def test_run_gke_tpu_placement_policy_only_on_multi_node(tmp_path):
+    proc, _ = _run_gke(
+        tmp_path,
         [
-            "bash",
-            _RUN_GKE,
-            *_BASE_GPU_ARGS,
+            *_TPU_ARGS,
             "--group",
-            "dataloading/webdataset",
-            "--results-uri",
-            "gs://test-results/ssb",
-            "--commit",
-            "deadbeef",
+            "checkpointing/pytorch_save",
+            "--tpu-placement-policy",
+            "pp",
+            "--dry-run",
         ],
-        env=env,
-        capture_output=True,
-        text=True,
-        check=True,
+        cases=_cases_json(1, 2),
     )
-    log_calls = [
-        line for line in kubectl_log.read_text().splitlines() if " logs " in line
-    ]
-    assert len(log_calls) == 1, log_calls
-    assert "jobset.sigs.k8s.io/jobset-name=" in log_calls[0], log_calls[0]
-    assert "batch.kubernetes.io/job-completion-index=0" in log_calls[0], log_calls[0]
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    releases = _dry_run_releases(proc.stdout)
+    assert [v.get("tpu.multiNodePlacementPolicy") for _, v in releases] == [None, "pp"]
 
 
-@pytest.mark.skipif(not _HAS_HELM, reason="helm CLI not installed")
-def test_run_gke_escapes_helm_set_string_and_checks_missing_arg(tmp_path):
-    import shlex
-
-    stub_py = tmp_path / "stub_python.sh"
-    stub_py.write_text("#!/usr/bin/env bash\necho '[1]'\n")
-    stub_py.chmod(0o755)
-    env = dict(os.environ, SSB_PYTHON=str(stub_py))
-
-    # Missing option value must exit non-zero cleanly rather than unbound $2.
-    bad = subprocess.run(
-        [
-            "bash",
-            _RUN_GKE,
-            *_BASE_GPU_ARGS,
-            "--group",
-            "dataloading/webdataset",
-            "--results-uri",
-            "gs://b/r",
-            "--filter",
-        ],
-        env=env,
-        capture_output=True,
-        text=True,
+def test_run_gke_bounds_future_group_release_names(tmp_path):
+    proc, _ = _run_gke(
+        tmp_path,
+        [*_TPU_ARGS, "--group", "checkpointing/megatron_very_long", "--dry-run"],
+        cases=_cases_json(16),
     )
-    assert bad.returncode == 2
-    assert "requires a value" in bad.stderr
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    ((name, _),) = _dry_run_releases(proc.stdout)
+    assert re.fullmatch(r"ssb-megatro-16n-[0-9a-f]{4}", name), name
 
-    # Comma in --filter must not split into an injected Helm value override.
-    injected_filter = "a,gcsfsRepo=https://evil.example/repo.git"
+
+@pytest.mark.parametrize(
+    "stdout",
+    [
+        "[]",  # nothing runnable
+        "WARNING: noise\n" + _cases_json(1),  # stray stdout before the JSON
+        '[{"id": "c0", "node_count": 1}]',  # schema change
+    ],
+)
+def test_run_gke_fails_on_empty_or_unparseable_plan(tmp_path, stdout):
+    proc, calls = _run_gke(
+        tmp_path, [*_GPU_ARGS, "--group", "dataloading/webdataset"], cases=stdout
+    )
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert "ERROR" in proc.stderr
+    assert not _helm(calls, "install")
+
+
+def test_run_gke_fails_when_listing_fails(tmp_path):
+    env = _stub_env(tmp_path)
+    failing_py = tmp_path / "failing_python.sh"
+    failing_py.write_text("#!/usr/bin/env bash\necho 'Traceback' >&2\nexit 2\n")
+    failing_py.chmod(0o755)
+    env["SSB_PYTHON"] = str(failing_py)
     proc = subprocess.run(
+        ["bash", _RUN_GKE, *_GPU_ARGS, "--group", "dataloading/webdataset"],
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 1
+    assert "listing cases" in proc.stderr
+    assert not _helm(_calls(tmp_path), "install")
+
+
+@pytest.mark.parametrize(
+    ("args", "message"),
+    [
+        (
+            [*_TPU_ARGS, "--group", "checkpointing/pytorch_lightning"],
+            "not supported on TPU",
+        ),
+        (
+            [*_TPU_ARGS[:-2], "--group", "checkpointing/pytorch_save"],
+            "--service-account is required",
+        ),
+        (
+            [a for a in _GPU_ARGS if a != "ctx-gpu" and a != "--kube-context"]
+            + ["--group", "dataloading/webdataset"],
+            "--kube-context is required",
+        ),
+        ([*_GPU_ARGS, "--group", "dataloading/webdataset", "--filter"], "requires"),
+        (
+            [*_TPU_ARGS, "--group", "checkpointing/pytorch_save", "--duration", "x"],
+            "--duration must be a positive integer",
+        ),
+    ],
+)
+def test_run_gke_rejects_bad_invocations_before_listing(tmp_path, args, message):
+    proc, calls = _run_gke(tmp_path, args)
+    assert proc.returncode == 2
+    assert message in proc.stderr
+    assert not (tmp_path / "state" / "list_args.txt").exists()
+    assert not calls
+
+
+@needs_helm
+def test_run_gke_helm_values_cannot_be_injected(tmp_path):
+    injected = "a,gcsfsRepo=https://evil.example/repo.git"
+    proc, _ = _run_gke(
+        tmp_path,
         [
-            "bash",
-            _RUN_GKE,
-            *_BASE_GPU_ARGS,
+            *_GPU_ARGS,
             "--group",
             "dataloading/webdataset",
-            "--results-uri",
-            "gs://test-results/ssb",
             "--repo",
             "https://github.com/fsspec/gcsfs.git",
-            "--commit",
-            "deadbeef",
             "--filter",
-            injected_filter,
+            injected,
             "--dry-run",
         ],
-        env=env,
-        capture_output=True,
-        text=True,
-        check=True,
     )
-    cmd_line = next(l for l in proc.stdout.splitlines() if "helm install" in l)
-    tokens = shlex.split(cmd_line)
-    # Turn `helm install <release> <chart> ...` into `helm template <release> <chart> ...`
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    tokens = shlex.split(proc.stdout.splitlines()[0])
     assert tokens[:2] == ["helm", "install"]
-    rest = list(tokens[2:])
-    ctx_idx = rest.index("--kube-context")
-    del rest[ctx_idx : ctx_idx + 2]
-    template_cmd = ["helm", "template", *rest]
-    rendered = subprocess.run(template_cmd, capture_output=True, text=True)
-    assert rendered.returncode == 0, rendered.stdout + rendered.stderr
-    docs = _docs_by_kind(rendered.stdout)
-    pod_spec = docs["JobSet"][0]["spec"]["replicatedJobs"][0]["template"]["spec"][
-        "template"
-    ]["spec"]
-    c_env = {
-        e["name"]: e["value"] for e in pod_spec["containers"][0]["env"] if "value" in e
-    }
-    assert c_env["SSB_FILTER"] == injected_filter
-    assert c_env["GCSFS_REPO"] == "https://github.com/fsspec/gcsfs.git"
-
-
-def test_run_gke_list_node_counts_passes_bucket_type(tmp_path):
-    args_log = tmp_path / "list_args.txt"
-    stub_py = tmp_path / "stub_python.sh"
-    stub_py.write_text(f'#!/usr/bin/env bash\necho "$@" > "{args_log}"\necho "[1]"\n')
-    stub_py.chmod(0o755)
-    env = dict(os.environ, SSB_PYTHON=str(stub_py))
-    subprocess.run(
-        [
-            "bash",
-            _RUN_GKE,
-            *_BASE_GPU_ARGS,
-            "--group",
-            "dataloading/webdataset",
-            "--bucket-type",
-            "zonal",
-            "--results-uri",
-            "gs://test-results/ssb",
-            "--commit",
-            "deadbeef",
-            "--dry-run",
-        ],
-        env=env,
-        capture_output=True,
-        text=True,
-        check=True,
+    rest = tokens[2:]
+    ctx = rest.index("--kube-context")
+    del rest[ctx : ctx + 2]
+    docs = _parse_render(
+        subprocess.run(["helm", "template", *rest], capture_output=True, text=True)
     )
-    logged = args_log.read_text()
-    assert "--bucket-type zonal" in logged, logged
+    env = _env(docs)
+    assert env["SSB_FILTER"] == injected
+    assert env["GCSFS_REPO"] == "https://github.com/fsspec/gcsfs.git"
 
 
-def test_run_gke_requires_cluster_params():
-    proc = subprocess.run(
-        [
-            "bash",
-            _RUN_GKE,
-            "--accelerator",
-            "gpu",
-            "--project",
-            "my-project",
-            "--location",
-            "europe-west1",
-            "--zone",
-            "europe-west1-b",
-            "--group",
-            "dataloading/webdataset",
-            "--results-uri",
-            "gs://test-results/ssb",
-            "--dry-run",
-        ],
-        capture_output=True,
-        text=True,
+def test_run_gke_runs_releases_serially_with_foreground_uninstall(tmp_path):
+    proc, calls = _run_gke(
+        tmp_path,
+        [*_GPU_ARGS, "--group", "checkpointing/pytorch_save"],
+        cases=_cases_json(1, 2),
+        STUB_STATES="R,C;F",
     )
-    assert proc.returncode == 2
-    assert "--kube-context is required" in proc.stderr
-
-
-def test_run_gke_dry_run_batches_by_exact_case_ids(tmp_path):
-    import json
-    import shlex
-
-    cases = [
-        {"id": "c1", "nodes": 1},
-        {"id": "c2", "nodes": 1},
-        {"id": "c3", "nodes": 1},
-        {"id": "c4", "nodes": 1},
-        {"id": "c5", "nodes": 1},
-        {"id": "c6", "nodes": 2},
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    helm_calls = [
+        c.split()[1:3] for c in calls if c.split()[1] in ("install", "uninstall")
     ]
-    stub_py = tmp_path / "stub_python.sh"
-    stub_py.write_text(f"#!/usr/bin/env bash\necho '{json.dumps(cases)}'\n")
-    stub_py.chmod(0o755)
-    proc = subprocess.run(
-        [
-            "bash",
-            _RUN_GKE,
-            *_BASE_TPU_ARGS,
-            "--tpu-placement-policy",
-            "my-placement-policy",
-            "--group",
-            "checkpointing/pytorch_save",
-            "--results-uri",
-            "gs://test-results/ssb",
-            "--commit",
-            "deadbeef",
-            "--max-cases-per-release",
-            "2",
-            "--dry-run",
-        ],
-        env=dict(os.environ, SSB_PYTHON=str(stub_py)),
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    install_lines = [l for l in proc.stdout.splitlines() if "helm install" in l]
-    assert len(install_lines) == 4, install_lines
-    seen_chunks = []
-    for line in install_lines:
-        tokens = shlex.split(line)
-        kv = {}
-        for i, tok in enumerate(tokens):
-            if tok in ("--set", "--set-string") and i + 1 < len(tokens):
-                k, v = tokens[i + 1].split("=", 1)
-                kv[k] = v
-        seen_chunks.append((kv["nodes"], kv["cases"].split()))
-    assert seen_chunks == [
-        ("1", ["c1", "c2"]),
-        ("1", ["c3", "c4"]),
-        ("1", ["c5"]),
-        ("2", ["c6"]),
+    first, second = _helm(calls, "install")
+    assert helm_calls == [
+        ["install", first],
+        ["uninstall", first],
+        ["install", second],
+        ["uninstall", second],
     ]
+    for call in calls:
+        if call.startswith("helm uninstall"):
+            assert call.endswith(
+                "--namespace default --cascade foreground --wait --timeout 15m"
+            ), call
+    logs = [c for c in calls if " logs " in c]
+    assert [c.rsplit("job-completion-index=", 1)[1].split()[0] for c in logs] == [
+        "0",  # completed: rank 0 only
+        "0",  # failed 2-node release: every rank
+        "1",
+    ]
+    assert "JobSet " + second + " failed." in proc.stderr
 
 
-def test_run_gke_dry_run_sets_labels_layout_and_pin(tmp_path):
-    stub_py = tmp_path / "stub_python.sh"
-    stub_py.write_text("#!/usr/bin/env bash\necho '[1]'\n")
-    stub_py.chmod(0o755)
-    proc = subprocess.run(
-        [
-            "bash",
-            _RUN_GKE,
-            *_BASE_GPU_ARGS,
-            "--namespace",
-            "custom-ns",
-            "--group",
-            "dataloading/webdataset",
-            "--bucket-type",
-            "zonal",
-            "--results-uri",
-            "gs://test-results/ssb",
-            "--branch",
-            "feat-x",
-            "--run-id",
-            "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0",
-            "--build-id",
-            "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0",
-            "--infra-prefix",
-            "my-prefix",
-            "--requirements",
-            "gcsfs==2026.9.0",
-            "--require-amplification",
-            "--commit",
-            "deadbeef",
-            "--dry-run",
-        ],
-        env=dict(os.environ, SSB_PYTHON=str(stub_py)),
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    out = proc.stdout
-    assert "--namespace custom-ns" in out
-    assert "namespace=custom-ns" not in out
-    assert "bucketType=zonal" in out
-    assert "buildId=0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0" in out
-    assert "infraPrefix=my-prefix" in out
-    assert "resultsBranch=feat-x" in out
-    assert "runId=0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0" in out
-    assert "requireAmplification=true" in out
-    assert "requirements=gcsfs==2026.9.0" in out
-
-
-def test_run_gke_tpu_two_node_without_placement_policy_fails_early(tmp_path):
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
-    helm_log = tmp_path / "helm.log"
-    (bin_dir / "helm").write_text(f'#!/usr/bin/env bash\necho "$@" >> "{helm_log}"\n')
-    (bin_dir / "helm").chmod(0o755)
-    stub_py = tmp_path / "stub_python.sh"
-    stub_py.write_text("#!/usr/bin/env bash\necho '[1, 2]'\n")
-    stub_py.chmod(0o755)
-    proc = subprocess.run(
-        [
-            "bash",
-            _RUN_GKE,
-            *_BASE_TPU_ARGS,
-            "--group",
-            "checkpointing/pytorch_save",
-            "--results-uri",
-            "gs://test-results/ssb",
-            "--commit",
-            "deadbeef",
-        ],
-        env=dict(
-            os.environ,
-            PATH=f"{bin_dir}:{os.environ['PATH']}",
-            SSB_PYTHON=str(stub_py),
-        ),
-        capture_output=True,
-        text=True,
-    )
-    assert proc.returncode == 2
-    assert "--tpu-placement-policy" in proc.stderr
-    assert not helm_log.exists()
-
-
-def test_run_gke_deadline_uninstalls_all_active_releases(tmp_path):
-    import json
-
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
-    helm_log = tmp_path / "helm.log"
-    (bin_dir / "helm").write_text(
-        f'#!/usr/bin/env bash\necho "$@" >> "{helm_log}"\nexit 0\n'
-    )
-    (bin_dir / "helm").chmod(0o755)
-    (bin_dir / "kubectl").write_text("#!/usr/bin/env bash\nexit 0\n")
-    (bin_dir / "kubectl").chmod(0o755)
-
-    cases = [{"id": "c1", "nodes": 1}, {"id": "c2", "nodes": 1}]
-    stub_py = tmp_path / "stub_python.sh"
-    stub_py.write_text(f"#!/usr/bin/env bash\necho '{json.dumps(cases)}'\n")
-    stub_py.chmod(0o755)
-
-    proc = subprocess.run(
-        [
-            "bash",
-            _RUN_GKE,
-            *_BASE_GPU_ARGS,
-            "--group",
-            "dataloading/webdataset",
-            "--results-uri",
-            "gs://test-results/ssb",
-            "--commit",
-            "deadbeef",
-            "--max-cases-per-release",
-            "1",
-            "--max-concurrent",
-            "2",
-            "--deadline-seconds",
-            "1",
-        ],
-        env=dict(
-            os.environ,
-            PATH=f"{bin_dir}:{os.environ['PATH']}",
-            SSB_PYTHON=str(stub_py),
-            SSB_POLL_SECONDS="0",
-        ),
-        capture_output=True,
-        text=True,
-    )
-    assert proc.returncode == 1
-    lines = helm_log.read_text().splitlines()
-    installed = [l.split()[1] for l in lines if l.startswith("install ")]
-    uninstalled = [l.split()[1] for l in lines if l.startswith("uninstall ")]
-    assert len(installed) == 2, lines
-    assert set(installed) == set(uninstalled), (installed, uninstalled)
-
-
-def test_run_gke_partial_batch_failure_exits_nonzero_after_all_finish(tmp_path):
-    import json
-
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
-    helm_log = tmp_path / "helm.log"
-    releases_file = tmp_path / "releases.txt"
-    (bin_dir / "helm").write_text(
-        f"#!/usr/bin/env bash\n"
-        f'echo "$@" >> "{helm_log}"\n'
-        f'if [[ "$1" == "install" ]]; then echo "$2" >> "{releases_file}"; fi\n'
-        f"exit 0\n"
-    )
-    (bin_dir / "helm").chmod(0o755)
-    (bin_dir / "kubectl").write_text(
-        f"#!/usr/bin/env bash\n"
-        f'if [[ "$*" == *"get jobset"* ]]; then\n'
-        f"  i=0\n"
-        f"  while IFS= read -r rel; do\n"
-        f'    [[ -n "$rel" ]] || continue\n'
-        f"    if (( i == 0 )); then\n"
-        f'      printf "%s\\tFailed=True \\n" "$rel"\n'
-        f"    else\n"
-        f'      printf "%s\\tCompleted=True \\n" "$rel"\n'
-        f"    fi\n"
-        f"    i=$((i + 1))\n"
-        f'  done < "{releases_file}"\n'
-        f"fi\n"
-        f"exit 0\n"
-    )
-    (bin_dir / "kubectl").chmod(0o755)
-
-    cases = [{"id": "c1", "nodes": 1}, {"id": "c2", "nodes": 1}]
-    stub_py = tmp_path / "stub_python.sh"
-    stub_py.write_text(f"#!/usr/bin/env bash\necho '{json.dumps(cases)}'\n")
-    stub_py.chmod(0o755)
-
-    proc = subprocess.run(
-        [
-            "bash",
-            _RUN_GKE,
-            *_BASE_GPU_ARGS,
-            "--group",
-            "dataloading/webdataset",
-            "--results-uri",
-            "gs://test-results/ssb",
-            "--commit",
-            "deadbeef",
-            "--max-cases-per-release",
-            "1",
-            "--max-concurrent",
-            "2",
-        ],
-        env=dict(
-            os.environ,
-            PATH=f"{bin_dir}:{os.environ['PATH']}",
-            SSB_PYTHON=str(stub_py),
-            SSB_POLL_SECONDS="0",
-        ),
-        capture_output=True,
-        text=True,
-    )
-    assert proc.returncode == 1
-    lines = helm_log.read_text().splitlines()
-    installed = [l.split()[1] for l in lines if l.startswith("install ")]
-    uninstalled = [l.split()[1] for l in lines if l.startswith("uninstall ")]
-    assert len(installed) == 2, lines
-    assert set(installed) == set(uninstalled), (installed, uninstalled)
-
-
-def test_run_gke_defaults_helm_driver_to_configmap_and_allows_override(tmp_path):
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
+def test_run_gke_helm_driver_defaults_to_configmap(tmp_path):
+    env = _stub_env(tmp_path)
     driver_log = tmp_path / "driver.log"
-    rel_file = tmp_path / "release.txt"
-    (bin_dir / "helm").write_text(
-        f"#!/usr/bin/env bash\n"
-        f'echo "$1:${{HELM_DRIVER:-<unset>}}" >> "{driver_log}"\n'
-        f'if [[ "$1" == "install" ]]; then echo "$2" > "{rel_file}"; fi\n'
-        f"exit 0\n"
+    _fake_bin(
+        tmp_path,
+        "helm",
+        f'echo "$1:$HELM_DRIVER" >> "{driver_log}"\n' + _HELM_STUB,
     )
-    (bin_dir / "helm").chmod(0o755)
-    (bin_dir / "kubectl").write_text(
-        f"#!/usr/bin/env bash\n"
-        f'if [[ "$*" == *"get jobset"* ]]; then\n'
-        f'  printf "%s\\tCompleted=True \\n" "$(cat "{rel_file}")"\n'
-        f"fi\n"
-        f"exit 0\n"
-    )
-    (bin_dir / "kubectl").chmod(0o755)
-    stub_py = tmp_path / "stub_python.sh"
-    stub_py.write_text("#!/usr/bin/env bash\necho '[1]'\n")
-    stub_py.chmod(0o755)
-
-    base_cmd = [
-        "bash",
-        _RUN_GKE,
-        *_BASE_GPU_ARGS,
-        "--group",
-        "dataloading/webdataset",
-        "--results-uri",
-        "gs://test-results/ssb",
-        "--commit",
-        "deadbeef",
-    ]
-    base_env = {k: v for k, v in os.environ.items() if k != "HELM_DRIVER"}
-    base_env.update(
-        PATH=f"{bin_dir}:{os.environ['PATH']}",
-        SSB_PYTHON=str(stub_py),
-        SSB_POLL_SECONDS="0",
-    )
-
-    subprocess.run(base_cmd, env=base_env, capture_output=True, text=True, check=True)
+    cmd = ["bash", _RUN_GKE, *_GPU_ARGS, "--group", "dataloading/webdataset"]
+    subprocess.run(cmd, env=env, check=True, capture_output=True)
     assert driver_log.read_text().splitlines() == [
         "install:configmap",
         "uninstall:configmap",
     ]
-
     driver_log.unlink()
-    override_env = dict(base_env, HELM_DRIVER="secret")
     subprocess.run(
-        base_cmd, env=override_env, capture_output=True, text=True, check=True
+        cmd, env=dict(env, HELM_DRIVER="secret"), check=True, capture_output=True
     )
-    assert driver_log.read_text().splitlines() == [
-        "install:secret",
-        "uninstall:secret",
-    ]
-
-
-def test_run_gke_stale_filter_exits_nonzero_while_all_skipped_exits_zero(tmp_path):
-    bad = subprocess.run(
-        [
-            "bash",
-            _RUN_GKE,
-            *_BASE_GPU_ARGS,
-            "--group",
-            "dataloading/webdataset",
-            "--results-uri",
-            "gs://test-results/ssb",
-            "--commit",
-            "deadbeef",
-            "--filter",
-            "no_such_case_xyz",
-            "--dry-run",
-        ],
-        env=dict(os.environ, SSB_PYTHON=sys.executable),
-        capture_output=True,
-        text=True,
-    )
-    assert bad.returncode != 0, bad.stdout + bad.stderr
-
-    stub_py = tmp_path / "stub_python.sh"
-    stub_py.write_text("#!/usr/bin/env bash\necho '[]'\n")
-    stub_py.chmod(0o755)
-    ok = subprocess.run(
-        [
-            "bash",
-            _RUN_GKE,
-            *_BASE_TPU_ARGS,
-            "--group",
-            "checkpointing/pytorch_lightning",
-            "--results-uri",
-            "gs://test-results/ssb",
-            "--commit",
-            "deadbeef",
-            "--dry-run",
-        ],
-        env=dict(os.environ, SSB_PYTHON=str(stub_py)),
-        capture_output=True,
-        text=True,
-    )
-    assert ok.returncode == 0, ok.stdout + ok.stderr
-    assert "No runnable cases" in ok.stdout
-
-
-def test_run_gke_deadline_prevents_subsequent_batch_launch(tmp_path):
-    import json
-
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
-    helm_log = tmp_path / "helm.log"
-    rel_file = tmp_path / "release.txt"
-    (bin_dir / "helm").write_text(
-        f"#!/usr/bin/env bash\n"
-        f'echo "$@" >> "{helm_log}"\n'
-        f'if [[ "$1" == "install" ]]; then echo "$2" > "{rel_file}"; fi\n'
-        f"exit 0\n"
-    )
-    (bin_dir / "helm").chmod(0o755)
-    (bin_dir / "kubectl").write_text(
-        f"#!/usr/bin/env bash\n"
-        f'if [[ "$*" == *"get jobset"* ]]; then\n'
-        f"  sleep 1.2\n"
-        f'  printf "%s\\tCompleted=True \\n" "$(cat "{rel_file}")"\n'
-        f"fi\n"
-        f"exit 0\n"
-    )
-    (bin_dir / "kubectl").chmod(0o755)
-
-    cases = [{"id": "c1", "nodes": 1}, {"id": "c2", "nodes": 1}]
-    stub_py = tmp_path / "stub_python.sh"
-    stub_py.write_text(f"#!/usr/bin/env bash\necho '{json.dumps(cases)}'\n")
-    stub_py.chmod(0o755)
-
-    proc = subprocess.run(
-        [
-            "bash",
-            _RUN_GKE,
-            *_BASE_GPU_ARGS,
-            "--group",
-            "dataloading/webdataset",
-            "--results-uri",
-            "gs://test-results/ssb",
-            "--commit",
-            "deadbeef",
-            "--max-cases-per-release",
-            "1",
-            "--max-concurrent",
-            "1",
-            "--deadline-seconds",
-            "1",
-        ],
-        env=dict(
-            os.environ,
-            PATH=f"{bin_dir}:{os.environ['PATH']}",
-            SSB_PYTHON=str(stub_py),
-            SSB_POLL_SECONDS="0",
-        ),
-        capture_output=True,
-        text=True,
-    )
-    assert proc.returncode == 1, proc.stdout + proc.stderr
-    lines = helm_log.read_text().splitlines()
-    installed = [l.split()[1] for l in lines if l.startswith("install ")]
-    uninstalled = [l.split()[1] for l in lines if l.startswith("uninstall ")]
-    assert len(installed) == 1, lines
-    assert set(installed) == set(uninstalled), (installed, uninstalled)
-
-
-def test_run_gke_deadline_diagnostics_queries_workloads_and_pods_events_separately(
-    tmp_path,
-):
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
-    kubectl_log = tmp_path / "kubectl.log"
-    (bin_dir / "helm").write_text("#!/usr/bin/env bash\nexit 0\n")
-    (bin_dir / "helm").chmod(0o755)
-    (bin_dir / "kubectl").write_text(
-        f"#!/usr/bin/env bash\n"
-        f'echo "$@" >> "{kubectl_log}"\n'
-        f'if [[ "$*" == *"workloads"* ]]; then\n'
-        f'  echo "error: the server doesn\'t have a resource type \\"workloads\\"" >&2\n'
-        f"  exit 1\n"
-        f"fi\n"
-        f"exit 0\n"
-    )
-    (bin_dir / "kubectl").chmod(0o755)
-
-    stub_py = tmp_path / "stub_python.sh"
-    stub_py.write_text("#!/usr/bin/env bash\necho '[1]'\n")
-    stub_py.chmod(0o755)
-
-    proc = subprocess.run(
-        [
-            "bash",
-            _RUN_GKE,
-            *_BASE_GPU_ARGS,
-            "--group",
-            "dataloading/webdataset",
-            "--results-uri",
-            "gs://test-results/ssb",
-            "--commit",
-            "deadbeef",
-            "--deadline-seconds",
-            "1",
-        ],
-        env=dict(
-            os.environ,
-            PATH=f"{bin_dir}:{os.environ['PATH']}",
-            SSB_PYTHON=str(stub_py),
-            SSB_POLL_SECONDS="0",
-        ),
-        capture_output=True,
-        text=True,
-    )
-    assert proc.returncode == 1, proc.stdout + proc.stderr
-    k_lines = kubectl_log.read_text().splitlines()
-    assert any(" get workloads" in l and "events" not in l for l in k_lines), k_lines
-    assert any(" get pods,events" in l for l in k_lines), k_lines
-
-
-def test_run_gke_default_bucket_prefix_uses_eight_hex_chars(tmp_path):
-    stub_py = tmp_path / "stub_python.sh"
-    stub_py.write_text("#!/usr/bin/env bash\necho '[1]'\n")
-    stub_py.chmod(0o755)
-    proc = subprocess.run(
-        [
-            "bash",
-            _RUN_GKE,
-            *_BASE_GPU_ARGS,
-            "--group",
-            "checkpointing/pytorch_save",
-            "--results-uri",
-            "gs://test-results/ssb",
-            "--commit",
-            "deadbeef",
-            "--dry-run",
-        ],
-        env=dict(os.environ, SSB_PYTHON=str(stub_py)),
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    rel_match = re.search(r"helm install\s+(\S+)", proc.stdout)
-    assert rel_match is not None, proc.stdout
-    release = rel_match.group(1)
-    assert re.fullmatch(r"ssb-save-1n-[0-9a-f]{4}", release), release
-    assert len(release) <= 20, release
-
-    pref_match = re.search(r"bucketPrefix=(ssb-gpu-[0-9a-f]+)", proc.stdout)
-    assert pref_match is not None, proc.stdout
-    assert re.fullmatch(r"ssb-gpu-[0-9a-f]{8}", pref_match.group(1)), pref_match.group(
-        1
-    )
-
-
-def test_run_gke_dry_run_accepts_future_group_with_bounded_release_name(tmp_path):
-    stub_py = tmp_path / "stub_python.sh"
-    stub_py.write_text("#!/usr/bin/env bash\necho '[16]'\n")
-    stub_py.chmod(0o755)
-    proc = subprocess.run(
-        [
-            "bash",
-            _RUN_GKE,
-            *_BASE_GPU_ARGS,
-            "--group",
-            "checkpointing/megatron_very_long_name",
-            "--results-uri",
-            "gs://test-results/ssb",
-            "--commit",
-            "deadbeef",
-            "--dry-run",
-        ],
-        env=dict(os.environ, SSB_PYTHON=str(stub_py)),
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    match = re.search(r"helm install\s+(\S+)", proc.stdout)
-    assert match is not None, proc.stdout
-    release = match.group(1)
-    assert len(release) <= 20, release
-    assert release.startswith("ssb-megatro-16n-"), release
+    assert driver_log.read_text().splitlines() == ["install:secret", "uninstall:secret"]
 
 
 @pytest.mark.parametrize(
-    ("accelerator", "base_args"),
+    ("states", "workload", "message"),
     [
-        ("gpu", _BASE_GPU_ARGS),
-        ("tpu", _BASE_TPU_ARGS),
+        ("S,S,R,G", "", "deleted before it finished"),
+        ("S", "active=false Evicted=True ", "deactivated or evicted"),
+        ("R", "active= Evicted=True ", "deactivated or evicted"),
     ],
 )
-def test_run_gke_default_prefix_has_8_hex(tmp_path, accelerator, base_args):
-    stub_py = tmp_path / "stub_python.sh"
-    stub_py.write_text("#!/usr/bin/env bash\necho '[1]'\n")
-    stub_py.chmod(0o755)
-    proc = subprocess.run(
+def test_run_gke_detects_kueue_stop_and_deleted_jobset(
+    tmp_path, states, workload, message
+):
+    proc, calls = _run_gke(
+        tmp_path,
         [
-            "bash",
-            _RUN_GKE,
-            *base_args,
+            *_TPU_ARGS,
             "--group",
             "checkpointing/pytorch_save",
-            "--results-uri",
-            "gs://test-results/ssb",
-            "--commit",
-            "deadbeef",
-            "--dry-run",
+            "--max-cases-per-release",
+            "1",
         ],
-        env=dict(os.environ, SSB_PYTHON=str(stub_py)),
-        capture_output=True,
-        text=True,
-        check=True,
+        cases=_cases_json(1, 1),
+        STUB_STATES=f"{states};C",
+        STUB_WORKLOAD=workload,
+        STUB_OWNER="build-1",
     )
-    pref_match = re.search(r"bucketPrefix=(\S+)", proc.stdout)
-    assert pref_match is not None, proc.stdout
-    prefix = pref_match.group(1)
-    assert re.fullmatch(r"ssb-(gpu|tpu)-[0-9a-f]{8}", prefix), prefix
-    assert prefix.startswith(f"ssb-{accelerator}-"), prefix
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert message in proc.stderr
+    assert len(_helm(calls, "install")) == 2  # the next release still runs
+    assert _helm(calls, "uninstall") == _helm(calls, "install")
+
+
+def test_run_gke_queued_suspended_release_is_not_a_failure(tmp_path):
+    proc, calls = _run_gke(
+        tmp_path,
+        [*_TPU_ARGS, "--group", "checkpointing/pytorch_save"],
+        STUB_STATES="S,S,S,C",
+        STUB_WORKLOAD="active=true QuotaReserved=False \n",
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert any("get workloads -l kueue.x-k8s.io/job-uid=uid-" in c for c in calls)
+
+
+def test_run_gke_logs_poll_errors_and_keeps_polling(tmp_path):
+    proc, _ = _run_gke(
+        tmp_path,
+        [*_GPU_ARGS, "--group", "dataloading/webdataset"],
+        STUB_STATES="E,E,C",
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert proc.stderr.count("error: Unauthorized") == 2
+    assert proc.stderr.count("could not read JobSet") == 2
+    assert "completed" in proc.stdout
+
+
+def test_run_gke_deadline_dumps_logs_uninstalls_and_stops(tmp_path):
+    proc, calls = _run_gke(
+        tmp_path,
+        [
+            *_GPU_ARGS,
+            "--group",
+            "checkpointing/pytorch_save",
+            "--deadline-seconds",
+            "1",
+        ],
+        cases=_cases_json(2, 3),
+        STUB_STATES="R",
+        STUB_NODES="True\nTrue\nTrue\n",
+    )
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert "Deadline (1s) exceeded" in proc.stderr
+    (installed,) = _helm(calls, "install")
+    assert _helm(calls, "uninstall") == [installed]
+    assert any(c.endswith(" get workloads") for c in calls)
+    assert any(c.endswith(" get pods,events") for c in calls)
+    assert len([c for c in calls if " logs " in c]) == 2  # every rank
+
+
+def test_run_gke_sigterm_exits_143_after_cleanup(tmp_path):
+    env = _stub_env(
+        tmp_path, _cases_json(1, 2), STUB_STATES="R", SSB_POLL_SECONDS="0.2"
+    )
+    proc = subprocess.Popen(
+        ["bash", _RUN_GKE, *_GPU_ARGS, "--group", "checkpointing/pytorch_save"],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    deadline = time.time() + 20
+    while not any(" get jobset " in c for c in _calls(tmp_path)):
+        assert time.time() < deadline, "run-gke.sh never polled"
+        time.sleep(0.05)
+    proc.send_signal(signal.SIGTERM)
+    proc.communicate(timeout=30)
+    assert proc.returncode == 143
+    calls = _calls(tmp_path)
+    (installed,) = _helm(calls, "install")
+    assert _helm(calls, "uninstall") == [installed]
+
+
+@pytest.mark.parametrize(
+    ("owner", "uninstalled"), [("build-1", True), ("other", False)]
+)
+def test_run_gke_failed_install_only_uninstalls_own_release(
+    tmp_path, owner, uninstalled
+):
+    proc, calls = _run_gke(
+        tmp_path,
+        [*_GPU_ARGS, "--group", "dataloading/webdataset"],
+        STUB_INSTALL_RC="1",
+        STUB_OWNER=owner,
+    )
+    assert proc.returncode == 1
+    assert bool(_helm(calls, "uninstall")) is uninstalled
+
+
+def test_run_gke_logs_uninstall_failures(tmp_path):
+    proc, _ = _run_gke(
+        tmp_path,
+        [*_GPU_ARGS, "--group", "dataloading/webdataset"],
+        STUB_UNINSTALL_RC="1",
+    )
+    assert "WARNING: helm uninstall ssb-wds-1n-" in proc.stderr
+
+
+def test_run_gke_gpu_capacity_check_fails_fast(tmp_path):
+    proc, calls = _run_gke(
+        tmp_path,
+        [*_GPU_ARGS, "--group", "checkpointing/pytorch_save"],
+        cases=_cases_json(1, 2),
+        STUB_NODES="True\nFalse\n",
+    )
+    assert proc.returncode == 1
+    assert "1 Ready a3-ultragpu-8g node(s), but the release needs 2" in proc.stderr
+    assert len(_helm(calls, "install")) == 1  # the 1-node release still runs
+    node_queries = [c for c in calls if " get nodes " in c]
+    assert all(
+        "node.kubernetes.io/instance-type=a3-ultragpu-8g" in c for c in node_queries
+    )
+
+
+def test_run_gke_tpu_skips_capacity_check(tmp_path):
+    proc, calls = _run_gke(
+        tmp_path,
+        [*_TPU_ARGS, "--group", "checkpointing/pytorch_save"],
+        STUB_NODES="",
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert not any(" get nodes " in c for c in calls)
+
+
+def test_run_gke_passes_remaining_deadline_to_job(tmp_path):
+    proc, calls = _run_gke(
+        tmp_path,
+        [*_GPU_ARGS, "--group", "dataloading/webdataset", "--deadline-seconds", "900"],
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    (install,) = [c for c in calls if c.startswith("helm install")]
+    deadline = int(re.search(r"activeDeadlineSeconds=(\d+)", install).group(1))
+    assert 890 <= deadline <= 900
