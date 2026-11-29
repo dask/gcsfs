@@ -10,10 +10,12 @@ import sys
 from collections.abc import Mapping, Sequence
 
 from gcsfs.tests.perf.subsystembenchmarks._common import accelerator
+from gcsfs.tests.perf.subsystembenchmarks._common.child_env import (
+    TPU_SLICE_ADDRESSES_ENV,
+    TPU_SLICE_TOPOLOGY_ENV,
+)
 from gcsfs.tests.perf.subsystembenchmarks._common.nodes import NodeGroup
 
-TPU_SLICE_TOPOLOGY_ENV = "GCSFS_SUBSYSTEM_TPU_SLICE_TOPOLOGY"
-TPU_SLICE_ADDRESSES_ENV = "GCSFS_SUBSYSTEM_TPU_SLICE_ADDRESSES"
 RDZV_READ_TIMEOUT_S = 1800
 RDZV_JOIN_TIMEOUT_S = 7200
 
