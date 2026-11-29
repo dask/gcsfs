@@ -12,7 +12,10 @@ torch = pytest.importorskip("torch")
 pytest.importorskip("datasets")
 pytest.importorskip("pyarrow")
 
-from gcsfs.tests.perf.subsystembenchmarks._common import accelerator  # noqa: E402
+from gcsfs.tests.perf.subsystembenchmarks._common import (  # noqa: E402
+    accelerator,
+    launcher,
+)
 from gcsfs.tests.perf.subsystembenchmarks.dataloading import datagen  # noqa: E402
 from gcsfs.tests.perf.subsystembenchmarks.dataloading.huggingface_datasets.parameters import (  # noqa: E402
     HFReadParameters,
@@ -95,12 +98,19 @@ def test_build_loader_pins_memory_only_when_requested():
     assert _hf_read._build_loader([1, 2], pin_memory=True, **kwargs).pin_memory
 
 
-def test_build_loader_spawns_workers_and_keeps_in_process_loading_unchanged():
+@pytest.mark.parametrize(
+    "kind, start", [("cpu", None), ("cuda", "spawn"), ("tpu", "spawn")]
+)
+def test_build_loader_spawns_workers_only_off_cpu(monkeypatch, kind, start):
+    """CPU keeps main's default worker start method; accelerators spawn."""
+    monkeypatch.setattr(accelerator, "device_kind", lambda: kind)
     kwargs = dict(batch_size=2, prefetch_factor=2)
     in_process = _hf_read._build_loader([1, 2], num_workers=0, **kwargs)
     assert in_process.multiprocessing_context is None
-    with_workers = _hf_read._build_loader([1, 2], num_workers=2, **kwargs)
-    assert with_workers.multiprocessing_context.get_start_method() == "spawn"
+    context = _hf_read._build_loader(
+        [1, 2], num_workers=2, **kwargs
+    ).multiprocessing_context
+    assert (context and context.get_start_method()) == start
 
 
 def test_run_epochs_feeds_rank0_device_with_pinned_loader(
@@ -179,8 +189,10 @@ def test_run_epochs_delivers_batches_on_real_gpu(tmp_path, monkeypatch):
     assert all(b["label"].device == device for b in batches)
 
 
-def test_hf_driver_split_by_node_uses_distributed_runner(tmp_path, monkeypatch):
+@pytest.mark.parametrize("kind", ["cuda", "tpu"])
+def test_hf_driver_split_by_node_uses_distributed_runner(tmp_path, monkeypatch, kind):
     prefix, manifest = _ingest(tmp_path)
+    monkeypatch.setattr(accelerator, "device_kind", lambda: kind)
     calls = []
 
     def fake_distributed(kind, pfx, params, **kwargs):
@@ -263,7 +275,7 @@ def test_hf_split_world_size_one_on_accelerator_runs_isolated(
     monkeypatch.setattr(accelerator, "device_kind", lambda: kind)
     monkeypatch.setattr(
         _hf_read,
-        "run_split_epochs",
+        "run_rank_epochs_distributed",
         lambda *a, **kw: pytest.fail("world_size=1 must not launch torchrun"),
     )
     isolated = []
@@ -280,7 +292,7 @@ def test_hf_split_world_size_one_on_accelerator_runs_isolated(
     assert result.rows_per_epoch == [manifest["sample_count"]]
 
 
-def test_hf_single_rank_cpu_stays_in_process(tmp_path, monkeypatch):
+def test_hf_single_rank_cpu_stays_in_process(tmp_path, monkeypatch, no_launcher):
     """Single-rank CPU runs in-process without spawning a subprocess."""
     prefix, manifest = _ingest(tmp_path)
     monkeypatch.setattr(accelerator, "device_kind", lambda: "cpu")
@@ -357,3 +369,49 @@ def test_worker_entry_forwards_split_extra(
     )
 
     assert [rows for _, _, rows in per_epoch] == [manifest["sample_count"]]
+
+
+@pytest.fixture
+def no_launcher(monkeypatch):
+    """Fail if a CPU run reaches torchrun or an isolated subprocess."""
+    for name in ("run_torchrun", "run_subprocess", "run_json_worker"):
+        monkeypatch.setattr(
+            launcher,
+            name,
+            lambda *a, _name=name, **kw: pytest.fail(f"CPU must not call {_name}"),
+        )
+
+
+@pytest.mark.parametrize("world_size", [1, 2])
+def test_hf_cpu_split_by_node_spawns_ranks_like_main(
+    tmp_path, monkeypatch, no_launcher, world_size
+):
+    """CPU split_by_node runs main's mp.spawn ranks (even world_size=1)."""
+    prefix, manifest = _ingest(tmp_path)
+    monkeypatch.setattr(accelerator, "device_kind", lambda: "cpu")
+    spawned = []
+
+    def fake_spawn(entry, pfx, params, *rank_args):
+        spawned.append((entry, pfx, params.world_size, rank_args))
+        return ([0.1], [manifest["sample_count"]], 0.05, 0.01)
+
+    monkeypatch.setattr(_hf_read, "spawn_rank_epochs", fake_spawn)
+    params = _params(manifest, split_by_node=True, world_size=world_size, rounds=1)
+
+    result = _hf_read.HFReadDriver().run_read(prefix, params, manifest)
+
+    assert spawned == [(_hf_read._rank_entry, prefix, world_size, ())]
+    assert result.rows_per_epoch == [manifest["sample_count"]]
+
+
+def test_hf_cpu_split_by_node_reads_disjoint_shards_with_real_spawn(
+    tmp_path, monkeypatch, no_launcher
+):
+    """End to end: main's mp.spawn ranks split the corpus on CPU."""
+    prefix, manifest = _ingest(tmp_path)
+    monkeypatch.setattr(accelerator, "device_kind", lambda: "cpu")
+    params = _params(manifest, split_by_node=True, world_size=2, rounds=1)
+
+    result = _hf_read.HFReadDriver().run_read(prefix, params, manifest)
+
+    assert result.rows_per_epoch == [manifest["sample_count"]]

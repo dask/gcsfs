@@ -31,6 +31,12 @@ Data-loading groups follow `--device` (`accelerator.device_kind()`): with
 accelerator (except WebDataset with `decode: false` and Ray Data cases with
 feature columns, where there is nothing to copy), and passing `--device=cpu`
 keeps them on CPU.
+On CPU, data-loading ranks run as `mp.spawn` processes and Ray runs inside the
+benchmark process; on `cuda` or `tpu`, ranks run in isolated subprocesses
+(`torchrun` for multi-rank cases) so the benchmark process never initializes a
+device. Multi-rank Ray Data cases split the dataset once per case, so shuffled
+files come in a new order every round (re-splitting every round repeated round
+1's order).
 Checkpointing groups run on the `--device` device (`gloo` on CPU,
 `cpu:gloo,cuda:nccl` on CUDA GPU, `cpu:gloo,tpu:tpu_dist` on TPU), placing models,
 optimizer states, and meshes on the active accelerator and synchronizing before

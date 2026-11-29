@@ -2,6 +2,7 @@ import os
 
 import pytest
 
+from gcsfs.tests.perf.subsystembenchmarks._common import accelerator, launcher
 from gcsfs.tests.perf.subsystembenchmarks.dataloading.webdataset import (
     configs,
     gcsfs_opener,
@@ -385,8 +386,22 @@ def test_loader_yields_list_batches_for_variable_shape_samples(tmp_path):
     assert sum(len(batch) for batch in batches) == 12
 
 
-def test_run_split_epochs_live_torchrun_e2e(tmp_path):
-    """Run WebDatasetReadDriver end-to-end through real torchrun and dataloading._worker."""
+@pytest.mark.parametrize("kind, torchrun_calls", [("cpu", 0), ("cuda", 1)])
+def test_run_split_epochs_live_e2e(tmp_path, monkeypatch, kind, torchrun_calls):
+    """End to end: CPU spawns main's ranks; accelerator hosts use real torchrun.
+
+    Undecoded ranks are host-only, so the ``cuda`` run executes on this CPU host
+    through torchrun and ``dataloading._worker`` with ``cpu_only``.
+    """
+    monkeypatch.setenv(accelerator.DEVICE_ENV, kind)
+    launches = []
+    real_run_torchrun = launcher.run_torchrun
+
+    def spy_run_torchrun(*args, **kwargs):
+        launches.append(kwargs)
+        return real_run_torchrun(*args, **kwargs)
+
+    monkeypatch.setattr(launcher, "run_torchrun", spy_run_torchrun)
     file_count, rows_per_file = 4, 4
     expected_samples = file_count * rows_per_file
     prefix = str(tmp_path) + "/data/"
@@ -418,6 +433,8 @@ def test_run_split_epochs_live_torchrun_e2e(tmp_path):
         prefix, params, {"sample_count": expected_samples}
     )
 
+    assert len(launches) == torchrun_calls
+    assert all(call["cpu_only"] for call in launches)
     assert result.rows_per_epoch == [expected_samples, expected_samples]
     assert len(result.durations) == 2
     assert all(0.0 < d < 300.0 for d in result.durations)

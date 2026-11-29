@@ -12,7 +12,10 @@ torch = pytest.importorskip("torch")
 pytest.importorskip("webdataset")
 pytest.importorskip("PIL")
 
-from gcsfs.tests.perf.subsystembenchmarks._common import accelerator  # noqa: E402
+from gcsfs.tests.perf.subsystembenchmarks._common import (  # noqa: E402
+    accelerator,
+    launcher,
+)
 from gcsfs.tests.perf.subsystembenchmarks.dataloading.webdataset import (  # noqa: E402
     configs,
     imagegen,
@@ -172,8 +175,10 @@ def test_run_rank_epochs_on_cpu_neither_pins_nor_synchronizes(
     assert sync_calls == []
 
 
+@pytest.mark.parametrize("kind", ["cuda", "tpu"])
 @pytest.mark.parametrize("decode", [False, True])
-def test_split_run_launches_undecoded_ranks_on_cpu(prefix, monkeypatch, decode):
+def test_split_run_launches_undecoded_ranks_on_cpu(prefix, monkeypatch, decode, kind):
+    monkeypatch.setattr(accelerator, "device_kind", lambda: kind)
     seen = []
 
     def fake_distributed(entry, pfx, params, *, extra=None, cpu_only=False):
@@ -435,10 +440,45 @@ def test_worker_runs_the_entry_with_rebuilt_params(
     assert "WORLD_SIZE" not in os.environ
 
 
-def test_build_loader_spawns_workers_and_keeps_in_process_loading_unchanged(prefix):
+@pytest.mark.parametrize(
+    "kind, start", [("cpu", None), ("cuda", "spawn"), ("tpu", "spawn")]
+)
+def test_build_loader_spawns_workers_only_off_cpu(prefix, monkeypatch, kind, start):
+    """CPU keeps main's default worker start method; accelerators spawn."""
+    monkeypatch.setattr(accelerator, "device_kind", lambda: kind)
     params = _params()
     dataset = driver.build_dataset(prefix, params, split_by_node=False)
     assert driver.build_loader(dataset, params).multiprocessing_context is None
     params.num_workers = 1
-    loader = driver.build_loader(dataset, params)
-    assert loader.multiprocessing_context.get_start_method() == "spawn"
+    context = driver.build_loader(dataset, params).multiprocessing_context
+    assert (context and context.get_start_method()) == start
+
+
+@pytest.mark.parametrize("decode", [False, True])
+@pytest.mark.parametrize("world_size", [1, 2])
+def test_cpu_split_by_node_spawns_ranks_like_main(
+    prefix, monkeypatch, world_size, decode
+):
+    """CPU split_by_node runs main's mp.spawn ranks and never launches workers."""
+    monkeypatch.setattr(accelerator, "device_kind", lambda: "cpu")
+    for name in ("run_torchrun", "run_subprocess", "run_json_worker"):
+        monkeypatch.setattr(
+            launcher,
+            name,
+            lambda *a, _name=name, **kw: pytest.fail(f"CPU must not call {_name}"),
+        )
+    spawned = []
+
+    def fake_spawn(entry, pfx, params, *rank_args):
+        spawned.append((entry, pfx, params.world_size, rank_args))
+        return ([0.1], [_FILES * _ROWS], 0.05, 0.01)
+
+    monkeypatch.setattr(driver, "spawn_rank_epochs", fake_spawn)
+    params = _params(split_by_node=True, world_size=world_size, decode=decode, rounds=1)
+
+    result = driver.WebDatasetReadDriver().run_read(
+        prefix, params, {"sample_count": _FILES * _ROWS}
+    )
+
+    assert spawned == [(driver._rank_entry, prefix, world_size, (None, _FILES * _ROWS))]
+    assert result.rows_per_epoch == [_FILES * _ROWS]

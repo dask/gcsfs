@@ -8,13 +8,14 @@ is not used because it would create accelerator tensors inside DataLoader worker
 import dataclasses
 import time
 
-from gcsfs.tests.perf.subsystembenchmarks._common import accelerator
+from gcsfs.tests.perf.subsystembenchmarks._common import launcher
 from gcsfs.tests.perf.subsystembenchmarks.dataloading import device as device_lib
 from gcsfs.tests.perf.subsystembenchmarks.dataloading.driver import (
     ReadResult,
     measure_epochs,
     run_rank_epochs_distributed,
     run_single_rank_isolated,
+    spawn_rank_epochs,
 )
 
 _EXT = {"pretok_parquet": "parquet", "text_parquet": "parquet", "pretok_jsonl": "jsonl"}
@@ -65,8 +66,7 @@ def _build_loader(ds, *, batch_size, num_workers, prefetch_factor, pin_memory=Fa
     if num_workers > 0:
         kwargs["prefetch_factor"] = prefetch_factor
         kwargs["persistent_workers"] = True
-        # Rank processes may already hold CUDA/libtpu state; never fork them.
-        kwargs["multiprocessing_context"] = "spawn"
+        kwargs.update(device_lib.loader_worker_kwargs())
     return DataLoader(ds, **kwargs)
 
 
@@ -164,15 +164,19 @@ def run_rank_epochs(rank, world_size, prefix, params, barrier=None, *, split=Tru
     return per_epoch, ttfb, build_seconds
 
 
-def worker_entry(rank, world_size, prefix, params, barrier, extra):
-    """Rank entry point run by ``dataloading._worker``."""
-    split = extra.get("split", True) if extra else True
-    return run_rank_epochs(rank, world_size, prefix, params, barrier, split=split)
+def _rank_entry(rank, world_size, prefix, params, barrier, queue):
+    queue.put(run_rank_epochs(rank, world_size, prefix, params, barrier))
 
 
 def run_split_epochs(prefix, params):
-    """Run `world_size` ranks via torchrun and reduce results across ranks."""
-    return run_rank_epochs_distributed(worker_entry, prefix, params)
+    """Spawn `world_size` ranks running `run_rank_epochs` and reduce results across ranks."""
+    return spawn_rank_epochs(_rank_entry, prefix, params)
+
+
+def worker_entry(rank, world_size, prefix, params, barrier, extra):
+    """Rank entry point run by ``dataloading._worker`` on accelerator hosts."""
+    split = extra.get("split", True) if extra else True
+    return run_rank_epochs(rank, world_size, prefix, params, barrier, split=split)
 
 
 class HFReadDriver:
@@ -182,9 +186,29 @@ class HFReadDriver:
 
     def run_read(self, prefix, params, manifest):
         del manifest  # HuggingFace reads full shards rather than a sample budget.
-        if params.split_by_node and params.world_size > 1:
-            durations, rows_list, ttfb, build_seconds = run_split_epochs(prefix, params)
-        elif accelerator.device_kind() != "cpu":
+        if not launcher.use_torchrun(None):
+            # CPU keeps main's process model: mp.spawn ranks in this process group.
+            if params.split_by_node:
+                durations, rows_list, ttfb, build_seconds = run_split_epochs(
+                    prefix, params
+                )
+            else:
+                durations, rows_list, ttfb, build_seconds = run_epochs(
+                    prefix=prefix,
+                    fmt=params.fmt,
+                    access=params.access,
+                    num_workers=params.num_workers,
+                    batch_size=params.batch_size,
+                    prefetch_factor=params.prefetch_factor,
+                    rounds=params.rounds,
+                    shuffle_buffer_size=params.shuffle_buffer_size,
+                    max_buffer_input_shards=params.max_buffer_input_shards,
+                )
+        elif params.split_by_node and params.world_size > 1:
+            durations, rows_list, ttfb, build_seconds = run_rank_epochs_distributed(
+                worker_entry, prefix, params
+            )
+        else:
             # Isolate accelerator init inside a subprocess so the pytest parent
             # never initializes CUDA or locks libtpu.
             durations, rows_list, ttfb, build_seconds = run_single_rank_isolated(
@@ -192,17 +216,5 @@ class HFReadDriver:
                 prefix,
                 dataclasses.replace(params, world_size=1),
                 extra={"split": False},
-            )
-        else:
-            durations, rows_list, ttfb, build_seconds = run_epochs(
-                prefix=prefix,
-                fmt=params.fmt,
-                access=params.access,
-                num_workers=params.num_workers,
-                batch_size=params.batch_size,
-                prefetch_factor=params.prefetch_factor,
-                rounds=params.rounds,
-                shuffle_buffer_size=params.shuffle_buffer_size,
-                max_buffer_input_shards=params.max_buffer_input_shards,
             )
         return ReadResult(durations, rows_list, ttfb, build_seconds)
