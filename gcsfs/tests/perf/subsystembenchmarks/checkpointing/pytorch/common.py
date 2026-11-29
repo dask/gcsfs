@@ -163,30 +163,20 @@ def run_worker(
     node_group: NodeGroup | None = None,
     expect_result: bool = False,
 ) -> dict | None:
-    """Launch ``_worker.py`` via torchrun and return parsed result.json on leader."""
-    with tempfile.TemporaryDirectory() as tmp_dir:
-        spec_file = os.path.join(tmp_dir, "spec.json")
-        result_file = os.path.join(tmp_dir, "result.json")
-        with open(spec_file, "w") as f:
-            json.dump({"prefix": prefix, "params": dataclasses.asdict(params)}, f)
-
-        args = ["--op", op, "--spec-file", spec_file]
-        if expect_result:
-            args.extend(["--result-file", result_file])
-
-        launched = launcher.run_torchrun(
-            WORKER_MODULE,
-            args,
+    """Launch ``_worker.py`` via torchrun; return its result on the leader node."""
+    return launcher.run_json_worker(
+        functools.partial(
+            launcher.run_torchrun,
             world_size=world_size,
             rdzv_id=rdzv_id,
             node_group=node_group,
-        )
-        if not expect_result or not launched:
-            return None
-        if node_group is not None and not node_group.is_leader:
-            return None
-        with open(result_file) as f:
-            return json.load(f)
+        ),
+        WORKER_MODULE,
+        ["--op", op],
+        {"prefix": prefix, "params": dataclasses.asdict(params)},
+        # Global rank 0, which writes the result, runs on the leader node.
+        expect_result=expect_result and (node_group is None or node_group.is_leader),
+    )
 
 
 class DCPDriver(CheckpointDriver):

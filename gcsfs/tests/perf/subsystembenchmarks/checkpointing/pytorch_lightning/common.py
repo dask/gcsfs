@@ -1,9 +1,7 @@
 from __future__ import annotations
 
 import dataclasses
-import json
-import os
-import tempfile
+import functools
 
 import lightning.pytorch as L
 import torch
@@ -208,27 +206,8 @@ def get_strategy(params, setup=False):
         raise ValueError(f"Unknown strategy: {strategy_name}")
 
 
-def _invoke_worker(
-    op: str,
-    prefix: str,
-    params,
-    launch_fn,
-    *,
-    expect_result: bool = False,
-) -> dict | None:
-    with tempfile.TemporaryDirectory(prefix="ssb-pl-") as tmp_dir:
-        spec_file = os.path.join(tmp_dir, "spec.json")
-        result_file = os.path.join(tmp_dir, "result.json")
-        with open(spec_file, "w", encoding="utf-8") as f:
-            json.dump({"prefix": prefix, "params": dataclasses.asdict(params)}, f)
-        args = ["--op", op, "--spec-file", spec_file]
-        if expect_result:
-            args.extend(["--result-file", result_file])
-        launch_fn(_WORKER_MODULE, args)
-        if not expect_result:
-            return None
-        with open(result_file, encoding="utf-8") as f:
-            return json.load(f)
+def _spec(prefix, params) -> dict:
+    return {"prefix": prefix, "params": dataclasses.asdict(params)}
 
 
 def run_worker(
@@ -241,16 +220,13 @@ def run_worker(
     expect_result: bool = False,
 ) -> dict | None:
     """Launch ``pytorch_lightning._worker`` via single-node ``torchrun``."""
-    return _invoke_worker(
-        op,
-        prefix,
-        params,
-        lambda module, args: launcher.run_torchrun(
-            module,
-            args,
-            world_size=world_size,
-            rdzv_id=rdzv_id,
+    return launcher.run_json_worker(
+        functools.partial(
+            launcher.run_torchrun, world_size=world_size, rdzv_id=rdzv_id
         ),
+        _WORKER_MODULE,
+        ["--op", op],
+        _spec(prefix, params),
         expect_result=expect_result,
     )
 
@@ -263,10 +239,10 @@ def run_single_worker(
     expect_result: bool = False,
 ) -> dict | None:
     """Launch ``pytorch_lightning._worker`` in an isolated single-device subprocess."""
-    return _invoke_worker(
-        op,
-        prefix,
-        params,
-        lambda module, args: launcher.run_subprocess(module, args),
+    return launcher.run_json_worker(
+        launcher.run_subprocess,
+        _WORKER_MODULE,
+        ["--op", op],
+        _spec(prefix, params),
         expect_result=expect_result,
     )

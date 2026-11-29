@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
-import json
 import logging
 import os
 import shutil
@@ -266,19 +265,13 @@ def run_subprocess_worker(
     expect_result: bool = False,
 ) -> dict | None:
     """Launch ``ray_pytorch._worker`` in an isolated subprocess."""
-    with tempfile.TemporaryDirectory(prefix="ssb-ray-ckpt-") as tmp_dir:
-        spec_file = os.path.join(tmp_dir, "spec.json")
-        result_file = os.path.join(tmp_dir, "result.json")
-        with open(spec_file, "w", encoding="utf-8") as f:
-            json.dump({"prefix": prefix, "params": dataclasses.asdict(params)}, f)
-        args = ["--op", op, "--spec-file", spec_file]
-        if expect_result:
-            args.extend(["--result-file", result_file])
-        launcher.run_subprocess(_WORKER_MODULE, args)
-        if not expect_result:
-            return None
-        with open(result_file, encoding="utf-8") as f:
-            return json.load(f)
+    return launcher.run_json_worker(
+        launcher.run_subprocess,
+        _WORKER_MODULE,
+        ["--op", op],
+        {"prefix": prefix, "params": dataclasses.asdict(params)},
+        expect_result=expect_result,
+    )
 
 
 def is_distributed_strategy(strategy: str) -> bool:
