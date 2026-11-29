@@ -12,7 +12,7 @@ from torch.distributed.tensor._utils import compute_local_shape_and_global_offse
 from transformers import AutoConfig, AutoModelForCausalLM
 
 import gcsfs
-from gcsfs.tests.perf.subsystembenchmarks.checkpointing.model_staging import model_dir
+from gcsfs.tests.perf.subsystembenchmarks.checkpointing import model_staging
 from gcsfs.tests.perf.subsystembenchmarks.checkpointing.pytorch.layout import Layout
 from gcsfs.tests.perf.subsystembenchmarks.checkpointing.pytorch.parallelize import (
     build_mesh,
@@ -30,8 +30,10 @@ RUN_SEED = 1
 
 def _resolve_model_config(model_id: str) -> AutoConfig:
     if model_id.startswith("gs://"):
-        staged_dir = model_dir(model_id)
-        if os.path.exists(os.path.join(staged_dir, "config.json")):
+        staged_dir = model_staging.model_dir(model_id)
+        if model_staging.validate_owned_dir(
+            staged_dir, label="Model staging target", allow_missing=True
+        ) and os.path.exists(os.path.join(staged_dir, "config.json")):
             return AutoConfig.from_pretrained(staged_dir, local_files_only=True)
 
         fs = gcsfs.GCSFileSystem()

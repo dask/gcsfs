@@ -83,6 +83,7 @@ def _run_load(
     trainer = _setup_read_trainer(
         prefix, params, world_size=world_size, strategy=get_strategy(params)
     )
+    accelerator.synchronize(device)
     durations: list[tuple[float, float]] = []
     for _ in range(params.rounds):
         dist.barrier()

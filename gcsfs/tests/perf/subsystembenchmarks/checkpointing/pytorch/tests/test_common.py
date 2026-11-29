@@ -68,7 +68,14 @@ def test_prepare_rejects_bad_layouts_before_staging_and_ensures_canonical(
             finally:
                 events.append(("lock_exit", mid))
 
+    real_build_model = common.build_model
+
+    def spy_build_model(mid):
+        events.append(("build_model", mid))
+        return real_build_model(mid)
+
     monkeypatch.setattr(common, "model_lock", spy_lock)
+    monkeypatch.setattr(common, "build_model", spy_build_model)
     monkeypatch.setattr(
         common, "_stage_model_locked", lambda mid: events.append(("stage", mid))
     )
@@ -94,15 +101,75 @@ def test_prepare_rejects_bad_layouts_before_staging_and_ensures_canonical(
     for layouts in ((tp,), (fsdp, tp)):
         with pytest.raises(ValueError, match="MoE"):
             driver.prepare(olmoe, *layouts)
-    assert events == []
+    assert not any(ev[0] in ("stage", "canonical") for ev in events)
+    assert events == [
+        ("lock_enter", str(tied_dir)),
+        ("build_model", str(tied_dir)),
+        ("lock_exit", str(tied_dir)),
+        ("lock_enter", tiny_models["olmoe"]),
+        ("build_model", tiny_models["olmoe"]),
+        ("lock_exit", tiny_models["olmoe"]),
+        ("lock_enter", tiny_models["olmoe"]),
+        ("build_model", tiny_models["olmoe"]),
+        ("lock_exit", tiny_models["olmoe"]),
+    ]
 
+    events.clear()
     driver.prepare(olmoe, fsdp, fsdp)
     assert events == [
         ("lock_enter", tiny_models["olmoe"]),
+        ("build_model", tiny_models["olmoe"]),
         ("stage", tiny_models["olmoe"]),
         ("canonical", tiny_models["olmoe"]),
         ("lock_exit", tiny_models["olmoe"]),
     ]
+
+
+def test_prepare_rejects_symlink_staged_dir_before_autoconfig(
+    tmp_path, tiny_models, monkeypatch
+):
+    import os
+    import shutil
+
+    from gcsfs.tests.perf.subsystembenchmarks.checkpointing.pytorch import (
+        model as model_mod,
+    )
+
+    monkeypatch.setenv(model_staging.MODEL_CACHE_DIR_ENV, str(tmp_path / "cache"))
+    decoy = tmp_path / "decoy"
+    decoy.mkdir()
+    shutil.copyfile(
+        os.path.join(tiny_models["llama"], "config.json"),
+        decoy / "config.json",
+    )
+
+    model_id = "gs://bucket/symlink-decoy"
+    staged_dir = model_staging.model_dir(model_id)
+    os.symlink(decoy, staged_dir)
+
+    monkeypatch.setattr(
+        model_mod.AutoConfig,
+        "from_pretrained",
+        lambda *a, **k: pytest.fail(
+            "AutoConfig.from_pretrained must not open a symlinked staged_dir"
+        ),
+    )
+    monkeypatch.setattr(
+        common,
+        "_stage_model_locked",
+        lambda mid: pytest.fail("_stage_model_locked must not run on symlink"),
+    )
+    monkeypatch.setattr(
+        common,
+        "ensure_canonical_weights",
+        lambda mid: pytest.fail("ensure_canonical_weights must not run on symlink"),
+    )
+
+    driver = common.DCPDriver()
+    fsdp = Layout("fsdp", world_size=2, data_parallel_size=2)
+    with pytest.raises(ValueError, match="symlink"):
+        driver.prepare(make_params(model_id), fsdp)
+    assert os.path.islink(staged_dir)
 
 
 def test_is_checkpoint_file():

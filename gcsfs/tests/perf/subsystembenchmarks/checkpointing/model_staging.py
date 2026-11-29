@@ -20,7 +20,7 @@ _DEFAULT_CACHE_ROOT = "~/.cache/gcsfs-subsystembenchmarks"
 _INDEX_FILE = "model.safetensors.index.json"
 
 
-def _validate_owned_dir(path: str, *, label: str, allow_missing: bool = False) -> bool:
+def validate_owned_dir(path: str, *, label: str, allow_missing: bool = False) -> bool:
     """Verify ``path`` is a real directory owned by the current uid."""
     try:
         st = os.lstat(path)
@@ -53,7 +53,7 @@ def cache_root() -> str:
         pass
     else:
         os.chmod(root, 0o700)
-    _validate_owned_dir(root, label="Model cache root")
+    validate_owned_dir(root, label="Model cache root")
     return root
 
 
@@ -187,7 +187,7 @@ def _stage_model_locked(model_id: str) -> str:
             raise FileNotFoundError(f"no safetensors in {target_dir}")
         return target_dir
 
-    exists = _validate_owned_dir(
+    exists = validate_owned_dir(
         target_dir, label="Model staging target", allow_missing=True
     )
     if exists and _is_staged(target_dir):
@@ -205,7 +205,7 @@ def _stage_model_locked(model_id: str) -> str:
             raise FileNotFoundError(f"no safetensors in {model_id}")
         # Only an incomplete earlier attempt can be here; holding the lock means
         # no other stager is writing it.
-        if _validate_owned_dir(
+        if validate_owned_dir(
             target_dir, label="Model staging target", allow_missing=True
         ):
             shutil.rmtree(target_dir)

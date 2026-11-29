@@ -101,6 +101,7 @@ def run_single_load(prefix, params) -> list[float]:
     device = accelerator.bind_rank(0)
     ckpt_path = os.path.join(prefix, "model.ckpt")
     trainer = _setup_read_trainer(prefix, params, world_size=1)
+    accelerator.synchronize(device)
 
     durations = []
     for _ in range(params.rounds):

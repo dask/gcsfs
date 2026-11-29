@@ -568,3 +568,118 @@ def test_ddp_read_via_torchrun_completes_two_rounds(
     res = driver.run(ddp_dir, params)
     assert len(res.durations) == 2
     assert all(d > 0 for d in res.durations)
+
+
+def test_read_load_synchronizes_setup_before_first_round_timer(monkeypatch):
+    from gcsfs.tests.perf.subsystembenchmarks.checkpointing.pytorch_lightning import (
+        _worker,
+    )
+
+    fake_dev = torch.device("cuda", 0)
+    fake_trainer = object()
+    params = _make_params(strategy="single", world_size=1, rounds=2)
+
+    # Single-process load: bind -> _setup_read_trainer -> synchronize -> timed rounds.
+    single_events = []
+    clock = iter([10.0, 11.0, 20.0, 22.0])
+
+    def _record_perf_counter(events_list):
+        def _tick():
+            events_list.append("perf_counter")
+            return next(clock)
+
+        return _tick
+
+    monkeypatch.setattr(
+        accelerator,
+        "bind_rank",
+        lambda r: single_events.append(("bind", r)) or fake_dev,
+    )
+    monkeypatch.setattr(
+        accelerator,
+        "synchronize",
+        lambda d: single_events.append(("sync", d)),
+    )
+    monkeypatch.setattr(
+        read_driver,
+        "_setup_read_trainer",
+        lambda *a, **k: single_events.append("setup_read_trainer") or fake_trainer,
+    )
+    monkeypatch.setattr(
+        read_driver,
+        "_load_step",
+        lambda t, p: single_events.append(("load_step", p)),
+    )
+    monkeypatch.setattr(
+        read_driver.time, "perf_counter", _record_perf_counter(single_events)
+    )
+
+    durations = read_driver.run_single_load("gs://b/p", params)
+    assert durations == [1.0, 2.0]
+    assert single_events == [
+        ("bind", 0),
+        "setup_read_trainer",
+        ("sync", fake_dev),
+        "perf_counter",
+        ("load_step", "gs://b/p/model.ckpt"),
+        ("sync", fake_dev),
+        "perf_counter",
+        "perf_counter",
+        ("load_step", "gs://b/p/model.ckpt"),
+        ("sync", fake_dev),
+        "perf_counter",
+    ]
+
+    # Distributed worker _run_load: _setup_read_trainer -> synchronize -> barrier/timer/rounds.
+    dist_events = []
+    clock = iter([10.0, 11.0, 20.0, 22.0])
+    dist_params = _make_params(strategy="ddp", world_size=2, rounds=2)
+
+    monkeypatch.setattr(
+        accelerator,
+        "synchronize",
+        lambda d: dist_events.append(("sync", d)),
+    )
+    monkeypatch.setattr(_worker.dist, "get_world_size", lambda: 2)
+    monkeypatch.setattr(_worker.dist, "barrier", lambda: dist_events.append("barrier"))
+    monkeypatch.setattr(_worker, "get_strategy", lambda p: "fake-strategy")
+    monkeypatch.setattr(
+        _worker,
+        "_setup_read_trainer",
+        lambda *a, **k: dist_events.append("setup_read_trainer") or fake_trainer,
+    )
+    monkeypatch.setattr(
+        _worker,
+        "_load_step",
+        lambda t, p: dist_events.append(("load_step", p)),
+    )
+    monkeypatch.setattr(_worker.time, "perf_counter", _record_perf_counter(dist_events))
+    gathered = []
+    monkeypatch.setattr(
+        _worker,
+        "_gather_and_write",
+        lambda durs, rounds, rf: (
+            dist_events.append("gather"),
+            gathered.append((durs, rounds, rf)),
+        ),
+    )
+
+    _worker._run_load("gs://b/p", dist_params, device=fake_dev, result_file="out.json")
+    assert gathered == [([(10.0, 11.0), (20.0, 22.0)], 2, "out.json")]
+    assert dist_events == [
+        "setup_read_trainer",
+        ("sync", fake_dev),
+        "barrier",
+        "perf_counter",
+        ("load_step", "gs://b/p/model.ckpt"),
+        ("sync", fake_dev),
+        "barrier",
+        "perf_counter",
+        "barrier",
+        "perf_counter",
+        ("load_step", "gs://b/p/model.ckpt"),
+        ("sync", fake_dev),
+        "barrier",
+        "perf_counter",
+        "gather",
+    ]

@@ -138,10 +138,10 @@ class DCPDriver(CheckpointDriver):
         Runs in the benchmark parent on every node before ranks start, so ranks
         only open the prepared files (``reference.load_weights``).
         """
-        meta_model = build_model(params.model_id)
-        for layout in set(layouts):
-            check_model_layout(meta_model, layout)
         with model_lock(params.model_id):
+            meta_model = build_model(params.model_id)
+            for layout in set(layouts):
+                check_model_layout(meta_model, layout)
             _stage_model_locked(params.model_id)
             ensure_canonical_weights(params.model_id)
 
