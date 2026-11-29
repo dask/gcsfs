@@ -39,9 +39,6 @@ class ReadParameters:
     LOADER_TAG = "base"
     # Format to case ID token mapping for loader-supported formats.
     FMT_TAGS = {}
-    # GPU ranks share devices (rank % gpu_count, fractional Ray GPUs), so placement
-    # never skips a dataloading case for having more ranks than GPUs.
-    GPU_RANKS_SHARE_DEVICES = True
 
     name: str
     bucket_name: str

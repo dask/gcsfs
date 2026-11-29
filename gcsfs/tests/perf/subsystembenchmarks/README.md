@@ -35,8 +35,7 @@ where there is nothing to copy), and passing `--device=cpu` keeps them on CPU.
 
 - **Skip rules:** without `--nodes`, a case that needs more devices than the host
   has skips (`needs W devices; host has D`; CPU hosts allow up to 16 ranks).
-  Ranks own one device each, except data loading on GPU, where ranks share GPUs
-  and any host with a GPU runs every case. With `--nodes`, multi-node cases must
+  Accelerator ranks own one device each. With `--nodes`, multi-node cases must
   divide evenly across `devices_per_node`, multi-node TPU runs require a full
   slice (`active_nodes == nodes`), and an unmatched `--nodes` exits 2.
   Unsupported framework/accelerator combinations are documented with repros in

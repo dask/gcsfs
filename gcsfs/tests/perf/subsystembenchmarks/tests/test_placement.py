@@ -19,14 +19,13 @@ from gcsfs.tests.perf.subsystembenchmarks.dataloading.configurator import ReadPa
 from gcsfs.tests.perf.subsystembenchmarks.tests._device import fake_device
 
 
-def _case(name="c", ws=8, *, multi_node=False, gpu_share=False, host_only=False):
+def _case(name="c", ws=8, *, multi_node=False, host_only=False):
     return types.SimpleNamespace(
         name=name,
         max_world_size=lambda: ws,
         host_only=lambda: host_only,
         strategy="fsdp",
         MULTI_NODE=multi_node,
-        GPU_RANKS_SHARE_DEVICES=gpu_share,
     )
 
 
@@ -307,63 +306,48 @@ def test_machine_info_records_nodes(on_cpu, monkeypatch):
         (_case(ws=16), 8, "gpu", placement.Skip("needs 16 devices; host has 8")),
         (_case(ws=16, multi_node=True), 8, "gpu", placement.Placement(2, 8, 8)),
         (_case(ws=16, multi_node=True), 8, "tpu", placement.Placement(2, 8, 8)),
-        (_case(ws=8, gpu_share=True), 1, "gpu", placement.Placement(1, 8, 1)),
-        (_case(ws=8, gpu_share=True), 1, "cuda", placement.Placement(1, 8, 1)),
-        (
-            _case(ws=8, gpu_share=True),
-            4,
-            "tpu",
-            placement.Skip("needs 8 devices; host has 4"),
-        ),
-        (
-            _case(ws=8, gpu_share=True),
-            4,
-            "cpu",
-            placement.Skip("needs 8 devices; host has 4"),
-        ),
-        (_case(ws=8, gpu_share=True), 16, "cpu", placement.Placement(1, 8, 8)),
+        (_case(ws=8), 1, "cuda", placement.Skip("needs 8 devices; host has 1")),
+        (_case(ws=8), 4, "tpu", placement.Skip("needs 8 devices; host has 4")),
+        (_case(ws=4), 4, "tpu", placement.Placement(1, 4, 4)),
+        (_case(ws=8), 4, "cpu", placement.Skip("needs 8 devices; host has 4")),
+        (_case(ws=8), 16, "cpu", placement.Placement(1, 8, 8)),
     ],
 )
 def test_plan_sizing_table(case, per_node, accel, expected):
     assert placement.plan(case, accel, per_node, nodes=None) == expected
 
 
-def test_gpu_dataloading_ranks_share_devices():
-    shared = _case(ws=8, gpu_share=True)
-    assert placement.plan(shared, "gpu", 4, None) == placement.Placement(
-        active_nodes=1, local_nprocs=8, devices_needed=1
+def test_dataloading_ranks_own_one_gpu_each():
+    read_params = types.SimpleNamespace(
+        name="r", max_world_size=lambda: 8, host_only=lambda: False
     )
-    assert placement.plan(_case(ws=8), "gpu", 4, None) == placement.Skip(
+    assert not hasattr(ReadParameters, "GPU_RANKS_SHARE_DEVICES")
+    assert not hasattr(placement, "devices_needed")
+    assert placement.plan(read_params, "gpu", 4, None) == placement.Skip(
         "needs 8 devices; host has 4"
     )
-
-
-def test_tpu_dataloading_ranks_stay_exclusive():
-    assert placement.plan(
-        _case(ws=8, gpu_share=True), "tpu", 4, None
-    ) == placement.Skip("needs 8 devices; host has 4")
-    assert placement.plan(
-        _case(ws=4, gpu_share=True), "tpu", 4, None
-    ) == placement.Placement(active_nodes=1, local_nprocs=4, devices_needed=4)
+    assert placement.plan(read_params, "gpu", 8, None) == placement.Placement(
+        active_nodes=1, local_nprocs=8, devices_needed=8
+    )
 
 
 def test_select_multi_node_job_drops_single_node_cases(on_cpu, monkeypatch):
     monkeypatch.setenv(placement.NODES_ENV, "2")
     monkeypatch.setenv(placement.DEVICES_PER_NODE_ENV, "4")
-    cases = [_case("wds8", 8, gpu_share=True), _case("ray8", 8)]
+    cases = [_case("wds8", 8), _case("ray8", 8)]
     assert placement.select(cases) == []
 
 
 def test_list_node_counts_keeps_single_node_groups_on_one_node(monkeypatch):
     pytest.importorskip("webdataset")
     pytest.importorskip("ray")
-    monkeypatch.setenv(placement.DEVICES_PER_NODE_ENV, "4")
+    monkeypatch.setenv(placement.DEVICES_PER_NODE_ENV, "8")
     monkeypatch.setenv(accelerator.DEVICE_ENV, "cuda")
     root = os.path.dirname(os.path.dirname(__file__))
     for group in ("dataloading/webdataset", "checkpointing/ray_pytorch"):
         assert cli.collect_node_counts(os.path.join(root, group)) == [1], group
     save_dir = os.path.join(root, "checkpointing", "pytorch_save")
-    assert cli.collect_node_counts(save_dir) == [2, 4]
+    assert cli.collect_node_counts(save_dir) == [1, 2]
 
 
 def test_list_cases_off_cluster_tpu_never_probes_and_drops_indivisible(monkeypatch):

@@ -97,7 +97,6 @@ def _timed_phase_nodes(params) -> int:
     dpn = placement.devices_per_node()
     timed_params = types.SimpleNamespace(
         MULTI_NODE=True,
-        GPU_RANKS_SHARE_DEVICES=getattr(params, "GPU_RANKS_SHARE_DEVICES", False),
         host_only=getattr(params, "host_only", False),
         max_world_size=lambda: world_size,
     )

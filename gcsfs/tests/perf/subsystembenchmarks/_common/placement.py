@@ -68,19 +68,6 @@ def nodes_needed(world_size: int, per_node: int) -> int:
     return math.ceil(world_size / per_node)
 
 
-def devices_needed(params, accel: str) -> int:
-    """Return how many accelerator devices one node must provide for ``params``.
-
-    Ranks own one device each, except where ``params`` declares
-    ``GPU_RANKS_SHARE_DEVICES`` (dataloading binds ranks to ``rank % gpu_count``
-    and gives Ray tasks fractional GPUs), which needs only one GPU per node.
-    """
-    norm_accel = _normalize_accel(accel)
-    if norm_accel == "gpu" and getattr(params, "GPU_RANKS_SHARE_DEVICES", False):
-        return 1
-    return params.max_world_size()
-
-
 def _size_placement(
     *,
     world_size: int,
@@ -147,7 +134,7 @@ def plan(
     norm_accel = _normalize_accel(accel)
     max_ws = params.max_world_size()
     host_only = is_host_only(params)
-    need = 0 if host_only else devices_needed(params, norm_accel)
+    need = 0 if host_only else max_ws
 
     result = _size_placement(
         world_size=max_ws,
@@ -244,9 +231,7 @@ def select(cases) -> list:
         if isinstance(result, Skip):
             marks = (pytest.mark.skip(reason=result.reason),)
         elif not listing and result.active_nodes > 1:
-            reason = (
-                f"needs {devices_needed(case, accel)} devices; host has {per_node()}"
-            )
+            reason = f"needs {case.max_world_size()} devices; host has {per_node()}"
             marks = (pytest.mark.skip(reason=reason),)
         else:
             marks = ()
