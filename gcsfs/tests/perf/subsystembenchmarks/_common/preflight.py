@@ -11,7 +11,6 @@ import os
 from gcsfs.tests.perf.subsystembenchmarks._common import (
     accelerator,
     config_loader,
-    limitations,
     placement,
 )
 from gcsfs.tests.perf.subsystembenchmarks.dataloading import bucket
@@ -158,8 +157,8 @@ def config_model_ids(
     """Return ``gs://`` model IDs referenced by the selected cases in ``group_dir``.
 
     Reuses the group's configurator with the current sweep axes, ``--model-id``
-    override, ``--cases``/``--filter`` selections, and placement/limitation
-    filtering so preflight only checks models that the run will actually use.
+    override, ``--cases``/``--filter`` selections, and placement filtering so
+    preflight only checks models that the run will actually use.
     """
     configurator = _group_configurator(group_dir)
     if configurator is None:
@@ -192,31 +191,19 @@ def config_model_ids(
             cases = [c for c in cases if _matches_filter(c, compiled, parts or ())]
 
     if cases:
-        group_name = f"{parts[0]}/{parts[1]}" if parts else None
         job_n = placement.job_nodes()
         accel = accelerator.accelerator_type()
         dpn: int | None = None
 
         kept = []
         for case in cases:
-            if (
-                group_name is not None
-                and limitations.limitation_reason(group_name, case, accel) is not None
-            ):
-                continue
             if placement.is_host_only(case):
                 case_dpn = 1
             else:
                 if dpn is None:
                     dpn = placement.devices_per_node()
                 case_dpn = dpn
-            result = placement.plan(
-                case,
-                accel,
-                case_dpn,
-                job_n,
-                group=group_name,
-            )
+            result = placement.plan(case, accel, case_dpn, job_n)
             if isinstance(result, placement.Placement) and (
                 job_n is not None or result.active_nodes == 1
             ):

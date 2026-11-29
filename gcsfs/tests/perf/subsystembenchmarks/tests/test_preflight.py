@@ -158,31 +158,6 @@ def test_config_model_ids_includes_pinned_variants(monkeypatch):
     assert preflight.config_model_ids(hf_dir) == set()
 
 
-def test_config_model_ids_skips_limited_group_without_probing(monkeypatch):
-    from gcsfs.tests.perf.subsystembenchmarks._common import accelerator, placement
-
-    monkeypatch.setenv(accelerator.DEVICE_ENV, "tpu")
-    monkeypatch.delenv(placement.NODES_ENV, raising=False)
-    monkeypatch.delenv(placement.DEVICES_PER_NODE_ENV, raising=False)
-    monkeypatch.delenv(placement.COLLECTED_CASES_FILE_ENV, raising=False)
-    monkeypatch.setattr(
-        accelerator,
-        "local_device_count",
-        lambda: pytest.fail("must not probe local_device_count for limited group"),
-    )
-
-    ssb_root = os.path.dirname(os.path.dirname(__file__))
-    pl_dir = os.path.join(ssb_root, "checkpointing", "pytorch_lightning")
-
-    # Without NODES_ENV, limitation filtering drops all cases without probing devices.
-    assert preflight.config_model_ids(pl_dir) == set()
-
-    # With NODES_ENV=1, limitation filtering also drops all cases.
-    monkeypatch.setenv(placement.NODES_ENV, "1")
-    monkeypatch.setenv(placement.DEVICES_PER_NODE_ENV, "4")
-    assert preflight.config_model_ids(pl_dir) == set()
-
-
 def test_config_model_ids_filters_capacity_without_nodes_env(monkeypatch):
     import types
 
@@ -273,7 +248,7 @@ def test_run_py_preflight_flag(monkeypatch, tmp_path):
                     f"--results-dir={tmp_path}",
                 ]
             )
-    assert exc.value.code == 0
+    assert exc.value.code == 1  # no rows, as on main
     assert calls[0][0] == "preflight"
     assert calls[0][1:4] == ("proj", "us-central1", "ssb-pf")
     assert "gs://gcs-aiml-huggingface-model-weights/Llama-3.1-8B" in calls[0][4]
@@ -589,5 +564,5 @@ def test_config_model_ids_respects_sweep_axes_and_filters(monkeypatch, tmp_path)
                     f"--results-dir={tmp_path}",
                 ]
             )
-    assert exc.value.code == 0
+    assert exc.value.code == 1  # no rows, as on main
     assert seen_models == [{llama}]

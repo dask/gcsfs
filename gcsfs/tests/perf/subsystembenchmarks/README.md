@@ -38,12 +38,10 @@ where there is nothing to copy), and passing `--device=cpu` keeps them on CPU.
   Ranks own one device each, except data loading on GPU, where ranks share GPUs
   and any host with a GPU runs every case. With `--nodes`, multi-node cases must
   divide evenly across `devices_per_node`, multi-node TPU runs require a full
-  slice (`active_nodes == nodes`), and node filtering runs before known limitations so an
-  unmatched `--nodes` exits 2. Known framework limitations on a specific
-  accelerator are declared explicitly in `_common/limitations.py` and documented
-  with repros in [`limitations.md`](limitations.md) (for example,
-  `checkpointing/pytorch_lightning` skips on TPU because Lightning does not
-  support TorchTPU).
+  slice (`active_nodes == nodes`), and an unmatched `--nodes` exits 2.
+  Unsupported framework/accelerator combinations are documented with repros in
+  [`limitations.md`](limitations.md) (for example, Lightning does not support
+  TorchTPU, so `checkpointing/pytorch_lightning` does not run on TPU).
 
 ### Wide-table projected reads (`dataloading/ray_data`)
 
@@ -291,8 +289,8 @@ pytest gcsfs/tests/perf/_common gcsfs/tests/perf/subsystembenchmarks --run-bench
 subsystembenchmarks/
 ├── run.py              # CLI, group discovery, node-count listing, preflight, amplification
 ├── conftest.py
-├── limitations.md      # proven accelerator/framework limitations cited by _common/limitations.py
-├── _common/            # accelerator, placement, limitations, multi-node identity & launcher, preflight, CLI, CSV report
+├── limitations.md      # unsupported accelerator/framework combinations, with repros
+├── _common/            # accelerator, placement, multi-node identity & launcher, preflight, CLI, CSV report
 ├── dataloading/
 │   ├── read_case.py    # shared data-loading case lifecycle
 │   ├── driver.py       # read-driver interface, rank reduction

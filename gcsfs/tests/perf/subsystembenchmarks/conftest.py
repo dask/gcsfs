@@ -26,37 +26,6 @@ multiprocessing.set_start_method("spawn", force=True)
 
 CASES_ENV = placement.CASES_ENV
 
-# Per-session test outcomes, written to $GCSFS_SUBSYSTEM_OUTCOME_FILE so the runner can
-# tell "every case skipped by a known limitation" apart from "nothing ran".
-_OUTCOME = {"passed": 0, "failed": 0, "limitation_skipped": 0, "other_skipped": 0}
-
-
-def pytest_configure(config):
-    config.addinivalue_line(
-        "markers",
-        "limitation: skipped because of a known framework limitation "
-        "(_common/limitations.py)",
-    )
-
-
-def pytest_runtest_logreport(report):
-    if report.passed and report.when == "call":
-        _OUTCOME["passed"] += 1
-    elif report.skipped:
-        key = (
-            "limitation_skipped" if "limitation" in report.keywords else "other_skipped"
-        )
-        _OUTCOME[key] += 1
-    elif report.failed:
-        _OUTCOME["failed"] += 1
-
-
-def pytest_sessionfinish(session, exitstatus):
-    out_path = os.environ.get(placement.OUTCOME_FILE_ENV)
-    if out_path:
-        with open(out_path, "w") as f:
-            json.dump(_OUTCOME, f)
-
 
 @pytest.hookimpl(trylast=True)
 def pytest_collection_modifyitems(config, items):

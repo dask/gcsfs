@@ -129,9 +129,7 @@ def test_ws16_rows_skip_on_8_rank_host(monkeypatch):
     }
     for group, expected_id in expected_skipped.items():
         cls, path = GROUP_SPECS[group]
-        params = placement.select(
-            cls(path).generate_cases(), group=f"checkpointing/pytorch_{group}"
-        )
+        params = placement.select(cls(path).generate_cases())
         assert len(params) == 12
         assert all(p.id == p.values[0].name for p in params)
         skipped = {}
@@ -154,10 +152,7 @@ def test_placement_select_default_host_follows_cuda_device_count(monkeypatch):
     assert placement.devices_per_node() == 8
 
     fake_device(monkeypatch, "cuda", 4)
-    default_params = placement.select(
-        PyTorchLoadConfigurator(CONFIG).generate_cases(),
-        group="checkpointing/pytorch_load",
-    )
+    default_params = placement.select(PyTorchLoadConfigurator(CONFIG).generate_cases())
     assert len(default_params) == 12
     assert all(p.marks for p in default_params)
 
@@ -421,18 +416,18 @@ def test_columns_in_schema():
 
 def test_placement_plan_cuda_capacity(monkeypatch):
     ws16 = make_params(strategy="pp_hsdp_tp", pp=2, dpr=2, dp=2, tp=2, world_size=16)
-    assert placement.plan(
-        ws16, "gpu", 8, None, group="checkpointing/pytorch_load"
-    ) == placement.Placement(active_nodes=2, local_nprocs=8, devices_needed=8)
-    assert placement.plan(
-        ws16, "gpu", 16, None, group="checkpointing/pytorch_load"
-    ) == placement.Placement(active_nodes=1, local_nprocs=16, devices_needed=16)
-    assert placement.plan(
-        ws16, "gpu", 8, 2, group="checkpointing/pytorch_load"
-    ) == placement.Placement(active_nodes=2, local_nprocs=8, devices_needed=8)
+    assert placement.plan(ws16, "gpu", 8, None) == placement.Placement(
+        active_nodes=2, local_nprocs=8, devices_needed=8
+    )
+    assert placement.plan(ws16, "gpu", 16, None) == placement.Placement(
+        active_nodes=1, local_nprocs=16, devices_needed=16
+    )
+    assert placement.plan(ws16, "gpu", 8, 2) == placement.Placement(
+        active_nodes=2, local_nprocs=8, devices_needed=8
+    )
 
     monkeypatch.setenv(placement.DEVICES_PER_NODE_ENV, "8")
-    (ws16_param,) = placement.select([ws16], group="checkpointing/pytorch_load")
+    (ws16_param,) = placement.select([ws16])
     assert ws16_param.marks[0].mark.kwargs["reason"] == "needs 16 devices; host has 8"
 
     reshard = make_params(
@@ -440,17 +435,15 @@ def test_placement_plan_cuda_capacity(monkeypatch):
         world_size=4,
         source={"strategy": "fsdp", "data_parallel_size": 8, "world_size": 8},
     )
-    assert placement.plan(
-        reshard, "gpu", 4, None, group="checkpointing/pytorch_reshard"
-    ) == placement.Placement(active_nodes=2, local_nprocs=4, devices_needed=4)
-    assert placement.plan(
-        reshard, "gpu", 8, None, group="checkpointing/pytorch_reshard"
-    ) == placement.Placement(active_nodes=1, local_nprocs=8, devices_needed=8)
+    assert placement.plan(reshard, "gpu", 4, None) == placement.Placement(
+        active_nodes=2, local_nprocs=4, devices_needed=4
+    )
+    assert placement.plan(reshard, "gpu", 8, None) == placement.Placement(
+        active_nodes=1, local_nprocs=8, devices_needed=8
+    )
 
     monkeypatch.setenv(placement.DEVICES_PER_NODE_ENV, "4")
-    (reshard_param,) = placement.select(
-        [reshard], group="checkpointing/pytorch_reshard"
-    )
+    (reshard_param,) = placement.select([reshard])
     assert reshard_param.marks[0].mark.kwargs["reason"] == "needs 8 devices; host has 4"
 
 

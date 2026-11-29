@@ -19,10 +19,7 @@ pytestmark = pytest.mark.skipif(
 @pytest.mark.timeout(7200)
 @pytest.mark.parametrize(
     "params",
-    placement.select(
-        PyTorchSaveConfigurator(configs.__file__).generate_cases(),
-        group="checkpointing/pytorch_save",
-    ),
+    placement.select(PyTorchSaveConfigurator(configs.__file__).generate_cases()),
 )
 def test_checkpoint_save(benchmark, params, monitor):
     from gcsfs.tests.perf.subsystembenchmarks.checkpointing.checkpoint_case import (

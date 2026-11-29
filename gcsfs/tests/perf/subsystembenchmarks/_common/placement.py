@@ -6,7 +6,7 @@ import dataclasses
 import math
 import os
 
-from gcsfs.tests.perf.subsystembenchmarks._common import accelerator, limitations
+from gcsfs.tests.perf.subsystembenchmarks._common import accelerator
 from gcsfs.tests.perf.subsystembenchmarks._common.nodes import (
     NODES_ENV,
     NodeGroup,
@@ -15,7 +15,6 @@ from gcsfs.tests.perf.subsystembenchmarks._common.nodes import (
 
 DEVICES_PER_NODE_ENV = accelerator.DEVICES_PER_NODE_ENV
 COLLECTED_CASES_FILE_ENV = "GCSFS_SUBSYSTEM_COLLECTED_CASES_FILE"
-OUTCOME_FILE_ENV = "GCSFS_SUBSYSTEM_OUTCOME_FILE"
 GROUP_ENV = "GCSFS_SUBSYSTEM_GROUP"
 CASES_ENV = "GCSFS_SUBSYSTEM_CASES"
 
@@ -32,7 +31,6 @@ class Placement:
 @dataclasses.dataclass(frozen=True)
 class Skip:
     reason: str
-    limitation: bool = False
 
 
 def _normalize_accel(accel: str) -> str:
@@ -144,8 +142,6 @@ def plan(
     devices_per_node: int,
     nodes: int | None,
     node_rank: int = 0,
-    *,
-    group: str | None = None,
 ) -> Placement | Skip:
     """Plan node and rank placement for ``params``, or return a ``Skip`` decision."""
     norm_accel = _normalize_accel(accel)
@@ -169,12 +165,6 @@ def plan(
     if nodes is not None and result.active_nodes != nodes:
         unit = "node" if result.active_nodes == 1 else "nodes"
         return Skip(f"needs {result.active_nodes} {unit}; job has {nodes}")
-
-    if group is not None:
-        lim = limitations.limitation_reason(group, params, norm_accel)
-        if lim is not None:
-            return Skip(lim, limitation=True)
-
     return result
 
 
@@ -225,12 +215,10 @@ def plan_world_size(
     return result
 
 
-def select(cases, group: str) -> list:
+def select(cases) -> list:
     """Filter cases by ``job_nodes()`` and wrap each as a pytest.param with skip marks.
 
-    Cases skipped by a known limitation also carry ``pytest.mark.limitation`` so the
-    run can tell them apart from capacity skips. Devices per node are resolved only
-    when a case needs them.
+    Devices per node are resolved only when a case needs them.
     """
     import pytest
 
@@ -246,40 +234,15 @@ def select(cases, group: str) -> list:
 
     selected = []
     for case in cases:
-        if nodes is None:
-            lim = limitations.limitation_reason(group, case, accel)
-            if lim is not None:
-                marks = (pytest.mark.skip(reason=lim), pytest.mark.limitation)
-                selected.append(pytest.param(case, id=case.name, marks=marks))
-                continue
-
         dpn = 1 if is_host_only(case) else per_node()
-        result = plan(
-            case,
-            accel,
-            dpn,
-            nodes,
-            group=group,
-        )
+        result = plan(case, accel, dpn, nodes)
         if nodes is not None:
-            if isinstance(result, Skip):
-                if not result.limitation:
-                    continue
-                marks = (
-                    pytest.mark.skip(reason=result.reason),
-                    pytest.mark.limitation,
-                )
-            else:
-                marks = ()
-            selected.append(pytest.param(case, id=case.name, marks=marks))
+            if not isinstance(result, Skip):
+                selected.append(pytest.param(case, id=case.name))
             continue
 
         if isinstance(result, Skip):
-            marks = (
-                (pytest.mark.skip(reason=result.reason), pytest.mark.limitation)
-                if result.limitation
-                else (pytest.mark.skip(reason=result.reason),)
-            )
+            marks = (pytest.mark.skip(reason=result.reason),)
         elif not listing and result.active_nodes > 1:
             reason = (
                 f"needs {devices_needed(case, accel)} devices; host has {per_node()}"

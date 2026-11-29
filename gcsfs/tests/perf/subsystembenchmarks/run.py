@@ -335,17 +335,8 @@ def main(argv=None):
         )
         raise SystemExit(rc)
     if csv_path is None:
-        if rc == 0:
-            # cli.run_suite fails a clean exit without rows unless every case was
-            # skipped by a known limitation (_common/limitations.py).
-            logging.info(
-                "every selected case in group %s is skipped by a known limitation; "
-                "exiting cleanly",
-                args.group,
-            )
-            raise SystemExit(0)
         logging.error("no benchmark results produced by group %s", args.group)
-        raise SystemExit(rc)
+        raise SystemExit(rc or 1)
     _scrape_amplification(csv_path, args)
     report.print_csv_to_shell(csv_path)
     logging.info("subsystembenchmarks run rc=%s csv=%s", rc, csv_path)

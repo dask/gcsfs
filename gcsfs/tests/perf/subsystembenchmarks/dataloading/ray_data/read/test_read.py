@@ -28,9 +28,7 @@ def shutdown_ray_after_cases():
     shutdown_ray()
 
 
-@pytest.mark.parametrize(
-    "params", placement.select(CASES, group="dataloading/ray_data")
-)
+@pytest.mark.parametrize("params", placement.select(CASES))
 def test_read(benchmark, params, monitor):
     from gcsfs.tests.perf.subsystembenchmarks.dataloading.ray_data.read.driver import (
         RayDataReadDriver,

@@ -1,3 +1,4 @@
+import dataclasses
 import os
 import types
 from unittest import mock
@@ -8,7 +9,6 @@ from gcsfs.tests.perf.subsystembenchmarks._common import (
     accelerator,
     benchmark_publish,
     cli,
-    limitations,
     nodes,
     placement,
 )
@@ -77,52 +77,10 @@ def test_nodes_needed():
         placement.nodes_needed(8, 0)
 
 
-def test_plan_limitation_applies_after_nodes_filter(monkeypatch):
-    entry = limitations.Limitation(
-        group="checkpointing/pytorch_lightning",
-        accelerator="tpu",
-        applies=lambda p: True,
-        reason="unsupported; see limitations.md#lightning-tpu",
-    )
-    monkeypatch.setattr(limitations, "KNOWN", (entry,))
-    case = _case("pl", ws=4)
-
-    with mock.patch.object(accelerator, "local_device_count", return_value=4):
-        result_nodes2 = placement.plan(
-            case,
-            "tpu",
-            devices_per_node=4,
-            nodes=2,
-            group="checkpointing/pytorch_lightning",
-        )
-    assert isinstance(result_nodes2, placement.Skip)
-    assert result_nodes2.limitation is False
-    assert "needs 1 node" in result_nodes2.reason
-
-    result_unfiltered = placement.plan(
-        case,
-        "tpu",
-        devices_per_node=4,
-        nodes=None,
-        group="checkpointing/pytorch_lightning",
-    )
-    assert result_unfiltered == placement.Skip(entry.reason, limitation=True)
-
-    result_nodes1 = placement.plan(
-        case,
-        "tpu",
-        devices_per_node=4,
-        nodes=1,
-        group="checkpointing/pytorch_lightning",
-    )
-    assert result_nodes1 == placement.Skip(entry.reason, limitation=True)
-
-
 def test_plan_rejects_indivisible_multi_node():
     case = _case(ws=8, multi_node=True)
     result = placement.plan(case, "gpu", devices_per_node=3, nodes=None)
     assert isinstance(result, placement.Skip)
-    assert result.limitation is False
     assert "not evenly divisible" in result.reason
 
 
@@ -220,21 +178,11 @@ def test_plan_world_size_asymmetric_and_validation():
         placement.plan_world_size(16, "gpu", 8, pod0, multi_node_ok=False)
 
 
-def test_plan_normalizes_cuda_to_gpu(monkeypatch):
-    entry = limitations.Limitation(
-        group="g",
-        accelerator="gpu",
-        applies=lambda p: True,
-        reason="gpu-only limitation",
-    )
-    monkeypatch.setattr(limitations, "KNOWN", (entry,))
-    shared = _case(ws=8, gpu_share=True)
-    assert placement.plan(shared, "cuda", 1, None) == placement.Placement(
-        active_nodes=1, local_nprocs=8, devices_needed=1
-    )
-    assert placement.plan(shared, "cuda", 1, None, group="g") == placement.Skip(
-        entry.reason, limitation=True
-    )
+def test_plan_normalizes_cuda_to_gpu():
+    case = _case(ws=8)
+    assert placement.plan(case, "cuda", 8, None) == placement.plan(case, "gpu", 8, None)
+    with pytest.raises(ValueError, match="Unsupported accelerator"):
+        placement.plan(case, "xpu", 8, None)
 
 
 def test_plan_defaults_host_only_false_when_method_absent():
@@ -273,28 +221,40 @@ def test_base_parameters_default_host_only_false():
     assert ckpt_params.host_only() is False
 
 
+def test_limitation_registry_removed():
+    import importlib.util
+
+    assert (
+        importlib.util.find_spec(
+            "gcsfs.tests.perf.subsystembenchmarks._common.limitations"
+        )
+        is None
+    )
+    assert [f.name for f in dataclasses.fields(placement.Skip)] == ["reason"]
+
+
 def test_legacy_placement_helpers_removed():
-    for removed in ("case_nodes", "skip_reason", "_width_reason"):
+    for removed in ("case_nodes", "skip_reason", "_width_reason", "OUTCOME_FILE_ENV"):
         assert not hasattr(placement, removed), removed
 
 
 def test_skip_wider_than_host_on_accelerator():
-    assert placement.plan(
-        _case(ws=16), "gpu", 8, None, group="checkpointing/pytorch_save"
-    ) == placement.Skip("needs 16 devices; host has 8")
-    assert placement.plan(
-        _case(ws=8), "gpu", 8, None, group="checkpointing/pytorch_save"
-    ) == placement.Placement(active_nodes=1, local_nprocs=8, devices_needed=8)
+    assert placement.plan(_case(ws=16), "gpu", 8, None) == placement.Skip(
+        "needs 16 devices; host has 8"
+    )
+    assert placement.plan(_case(ws=8), "gpu", 8, None) == placement.Placement(
+        active_nodes=1, local_nprocs=8, devices_needed=8
+    )
 
 
 def test_no_width_skip_on_cpu_up_to_16(on_cpu):
     dpn = placement.devices_per_node()
-    assert placement.plan(
-        _case(ws=16), "cpu", dpn, None, group="checkpointing/pytorch_save"
-    ) == placement.Placement(active_nodes=1, local_nprocs=16, devices_needed=16)
-    assert placement.plan(
-        _case(ws=32), "cpu", dpn, None, group="checkpointing/pytorch_save"
-    ) == placement.Skip("needs 32 devices; host has 16")
+    assert placement.plan(_case(ws=16), "cpu", dpn, None) == placement.Placement(
+        active_nodes=1, local_nprocs=16, devices_needed=16
+    )
+    assert placement.plan(_case(ws=32), "cpu", dpn, None) == placement.Skip(
+        "needs 32 devices; host has 16"
+    )
 
 
 def test_select_keeps_only_matching_nodes(on_cpu, monkeypatch):
@@ -306,40 +266,17 @@ def test_select_keeps_only_matching_nodes(on_cpu, monkeypatch):
         _case("w16b", 16, multi_node=True),
         _case("single16", 16),
     ]
-    selected = placement.select(cases, group="checkpointing/pytorch_save")
+    selected = placement.select(cases)
     assert [p.id for p in selected] == ["w16a", "w16b"]
     assert all(not p.marks for p in selected)
-
-
-def test_select_drops_limited_cases_that_do_not_match_nodes(on_tpu_4, monkeypatch):
-    monkeypatch.setenv(placement.NODES_ENV, "2")
-    monkeypatch.setenv(placement.DEVICES_PER_NODE_ENV, "4")
-    cases = [_case("pl1", 1), _case("pl8", 8)]
-    assert placement.select(cases, group="checkpointing/pytorch_lightning") == []
 
 
 def test_select_uses_devices_per_node_env_over_cuda_count(on_cuda_4, monkeypatch):
     monkeypatch.setenv(placement.DEVICES_PER_NODE_ENV, "8")
     monkeypatch.setenv(placement.NODES_ENV, "1")
-    selected = placement.select([_case("w8", 8)], group="checkpointing/pytorch_save")
+    selected = placement.select([_case("w8", 8)])
     assert [p.id for p in selected] == ["w8"]
     assert selected[0].marks == ()
-
-
-def test_select_marks_limitations_as_skipped(on_cuda_8, monkeypatch):
-    entry = limitations.Limitation(
-        group="g",
-        accelerator="gpu",
-        applies=lambda p: p.name == "bad",
-        reason="broken; see limitations.md#bad",
-    )
-    monkeypatch.setattr(limitations, "KNOWN", (entry,))
-    selected = placement.select([_case("ok", 8), _case("bad", 8)], group="g")
-    assert selected[0].marks == ()
-    skip, limitation = selected[1].marks
-    assert skip.mark.name == "skip"
-    assert skip.mark.kwargs["reason"] == entry.reason
-    assert limitation.mark.name == "limitation"
 
 
 def test_collect_node_counts_dcp_group(monkeypatch):
@@ -361,31 +298,6 @@ def test_machine_info_records_nodes(on_cpu, monkeypatch):
     info2 = {}
     benchmark_publish.pytest_benchmark_update_machine_info(None, info2)
     assert info2["nodes"] == 2
-
-
-def test_select_during_node_count_listing_skips_limitations_not_multi_node_width(
-    on_cpu, monkeypatch
-):
-    entry = limitations.Limitation(
-        group="checkpointing/pytorch_lightning",
-        accelerator="tpu",
-        applies=lambda p: True,
-        reason="unsupported; see limitations.md#lightning-tpu",
-    )
-    monkeypatch.setattr(limitations, "KNOWN", (entry,))
-    monkeypatch.setenv(placement.COLLECTED_CASES_FILE_ENV, "/tmp/unused.json")
-    monkeypatch.setenv(placement.DEVICES_PER_NODE_ENV, "8")
-    monkeypatch.setenv(accelerator.DEVICE_ENV, "tpu")
-
-    (dcp_param,) = placement.select(
-        [_case("w16", 16, multi_node=True)], group="checkpointing/pytorch_save"
-    )
-    assert dcp_param.marks == ()
-
-    (pl_param,) = placement.select(
-        [_case("pl", 8)], group="checkpointing/pytorch_lightning"
-    )
-    assert pl_param.marks[0].mark.kwargs["reason"] == entry.reason
 
 
 @pytest.mark.parametrize(
@@ -418,20 +330,20 @@ def test_plan_sizing_table(case, per_node, accel, expected):
 
 def test_gpu_dataloading_ranks_share_devices():
     shared = _case(ws=8, gpu_share=True)
-    assert placement.plan(
-        shared, "gpu", 4, None, group="dataloading/huggingface_datasets"
-    ) == placement.Placement(active_nodes=1, local_nprocs=8, devices_needed=1)
-    assert placement.plan(
-        _case(ws=8), "gpu", 4, None, group="checkpointing/ray_pytorch"
-    ) == placement.Skip("needs 8 devices; host has 4")
+    assert placement.plan(shared, "gpu", 4, None) == placement.Placement(
+        active_nodes=1, local_nprocs=8, devices_needed=1
+    )
+    assert placement.plan(_case(ws=8), "gpu", 4, None) == placement.Skip(
+        "needs 8 devices; host has 4"
+    )
 
 
 def test_tpu_dataloading_ranks_stay_exclusive():
     assert placement.plan(
-        _case(ws=8, gpu_share=True), "tpu", 4, None, group="dataloading/webdataset"
+        _case(ws=8, gpu_share=True), "tpu", 4, None
     ) == placement.Skip("needs 8 devices; host has 4")
     assert placement.plan(
-        _case(ws=4, gpu_share=True), "tpu", 4, None, group="dataloading/webdataset"
+        _case(ws=4, gpu_share=True), "tpu", 4, None
     ) == placement.Placement(active_nodes=1, local_nprocs=4, devices_needed=4)
 
 
@@ -439,26 +351,7 @@ def test_select_multi_node_job_drops_single_node_cases(on_cpu, monkeypatch):
     monkeypatch.setenv(placement.NODES_ENV, "2")
     monkeypatch.setenv(placement.DEVICES_PER_NODE_ENV, "4")
     cases = [_case("wds8", 8, gpu_share=True), _case("ray8", 8)]
-    assert placement.select(cases, group="dataloading/webdataset") == []
-
-
-def test_select_limited_group_does_not_probe_devices_when_listing(on_cpu, monkeypatch):
-    entry = limitations.Limitation(
-        group="checkpointing/pytorch_lightning",
-        accelerator="tpu",
-        applies=lambda p: True,
-        reason="unsupported; see limitations.md#lightning-tpu",
-    )
-    monkeypatch.setattr(limitations, "KNOWN", (entry,))
-    monkeypatch.setenv(placement.COLLECTED_CASES_FILE_ENV, "/tmp/unused.json")
-    monkeypatch.setenv(accelerator.DEVICE_ENV, "tpu")
-    monkeypatch.setattr(
-        accelerator, "local_device_count", lambda: pytest.fail("should not probe")
-    )
-    (param,) = placement.select(
-        [_case("pl", 8)], group="checkpointing/pytorch_lightning"
-    )
-    assert param.marks[0].mark.kwargs["reason"] == entry.reason
+    assert placement.select(cases) == []
 
 
 def test_list_node_counts_keeps_single_node_groups_on_one_node(monkeypatch):
@@ -471,17 +364,6 @@ def test_list_node_counts_keeps_single_node_groups_on_one_node(monkeypatch):
         assert cli.collect_node_counts(os.path.join(root, group)) == [1], group
     save_dir = os.path.join(root, "checkpointing", "pytorch_save")
     assert cli.collect_node_counts(save_dir) == [2, 4]
-
-
-def test_list_cases_without_devices_per_node_skips_probe_for_limited_group(monkeypatch):
-    pytest.importorskip("lightning")
-    monkeypatch.setenv(accelerator.DEVICE_ENV, "tpu")
-    pl_dir = os.path.join(
-        os.path.dirname(os.path.dirname(__file__)),
-        "checkpointing",
-        "pytorch_lightning",
-    )
-    assert cli.collect_cases(pl_dir) == []
 
 
 def test_list_cases_off_cluster_tpu_never_probes_and_drops_indivisible(monkeypatch):

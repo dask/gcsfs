@@ -17,9 +17,7 @@ pytestmark = pytest.mark.skipif(
 CASES = configs.WebDatasetReadConfigurator(configs.__file__).generate_cases()
 
 
-@pytest.mark.parametrize(
-    "params", placement.select(CASES, group="dataloading/webdataset")
-)
+@pytest.mark.parametrize("params", placement.select(CASES))
 def test_read(benchmark, params, monitor):
     from gcsfs.tests.perf.subsystembenchmarks.dataloading.read_case import run_read_case
     from gcsfs.tests.perf.subsystembenchmarks.dataloading.webdataset.read.driver import (

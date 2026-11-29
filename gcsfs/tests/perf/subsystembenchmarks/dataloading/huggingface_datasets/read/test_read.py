@@ -19,9 +19,7 @@ pytestmark = pytest.mark.skipif(
 CASES = configs.HuggingFaceReadConfigurator(configs.__file__).generate_cases()
 
 
-@pytest.mark.parametrize(
-    "params", placement.select(CASES, group="dataloading/huggingface_datasets")
-)
+@pytest.mark.parametrize("params", placement.select(CASES))
 def test_read(benchmark, params, monitor):
     from gcsfs.tests.perf.subsystembenchmarks.dataloading.huggingface_datasets.read.driver import (
         HFReadDriver,

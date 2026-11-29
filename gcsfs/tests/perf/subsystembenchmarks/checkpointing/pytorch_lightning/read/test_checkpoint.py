@@ -24,9 +24,7 @@ CASES = [
 
 
 @pytest.mark.timeout(7200)
-@pytest.mark.parametrize(
-    "params", placement.select(CASES, group="checkpointing/pytorch_lightning")
-)
+@pytest.mark.parametrize("params", placement.select(CASES))
 def test_checkpoint_load(benchmark, params, monitor):
     from gcsfs.tests.perf.subsystembenchmarks.checkpointing.checkpoint_case import (
         run_checkpoint_case,

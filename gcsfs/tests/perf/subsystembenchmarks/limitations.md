@@ -1,14 +1,15 @@
 # Known Accelerator and Framework Limitations
 
-Each entry in `_common/limitations.py` cites an anchor in this file with a
-minimal standalone repro and error output.
+Accelerator and framework combinations these benchmarks do not support, each
+with a minimal standalone repro and error output. Launchers must not schedule
+them.
 
 <a id="lightning-tpu"></a>
 ## lightning-tpu
 
 - **Group:** `checkpointing/pytorch_lightning`
 - **Accelerator:** `tpu` (TorchTPU)
-- **Status:** Permanent skip (Lightning does not support TorchTPU).
+- **Status:** Not supported (Lightning does not support TorchTPU).
 
 PyTorch Lightning does not support the TorchTPU (`torch_tpu`) backend:
 
@@ -30,5 +31,5 @@ python -c 'import lightning.pytorch as pl; pl.Trainer(accelerator="cpu", strateg
 ```
 
 Because Lightning only targets `torch_xla` for TPUs (which is outside the
-TorchTPU stack used by these benchmarks), all `checkpointing/pytorch_lightning`
-cases skip on TPU hosts.
+TorchTPU stack used by these benchmarks), `checkpointing/pytorch_lightning`
+does not run on TPU.

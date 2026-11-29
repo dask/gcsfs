@@ -571,8 +571,11 @@ def test_run_exits_nonzero_when_nodes_selects_nothing(monkeypatch, tmp_path):
     assert exc.value.code == 2
 
 
-def test_main_all_skipped_exits_zero(monkeypatch, tmp_path):
-    monkeypatch.setattr(run.cli, "run_suite", lambda *a, **kw: (0, None))
+@pytest.mark.parametrize("suite_rc, expected", [(0, 1), (3, 3)])
+def test_main_without_rows_exits_nonzero_like_main(
+    monkeypatch, tmp_path, suite_rc, expected
+):
+    monkeypatch.setattr(run.cli, "run_suite", lambda *a, **kw: (suite_rc, None))
     with mock.patch.dict(os.environ, {}, clear=False):
         os.environ.pop("GCSFS_SUBSYSTEM_NODES", None)
         with pytest.raises(SystemExit) as exc:
@@ -583,7 +586,7 @@ def test_main_all_skipped_exits_zero(monkeypatch, tmp_path):
                 ]
                 + _REQUIRED
             )
-    assert exc.value.code == 0
+    assert exc.value.code == expected
 
 
 def test_list_node_counts_prints_json_without_bucket_args(monkeypatch, capsys):
@@ -661,39 +664,6 @@ def test_run_exits_nonzero_when_nodes_selects_nothing_end_to_end(tmp_path, caplo
     assert not (tmp_path / "results.csv").exists()
 
 
-def test_run_exits_2_when_nodes_selects_nothing_for_limited_group_end_to_end(
-    tmp_path, caplog
-):
-    """A4: --nodes filter runs before limitations, so 2-node TPU Lightning exits 2."""
-    pytest.importorskip("lightning")
-    from gcsfs.tests.perf.subsystembenchmarks._common import nodes, placement
-
-    with caplog.at_level("ERROR"):
-        with mock.patch.dict(
-            os.environ,
-            {
-                nodes.NODE_RANK_ENV: "0",
-                nodes.LEADER_ADDR_ENV: "127.0.0.1",
-            },
-            clear=False,
-        ):
-            os.environ.pop(placement.COLLECTED_CASES_FILE_ENV, None)
-            with pytest.raises(SystemExit) as exc:
-                run.main(
-                    [
-                        "--group=checkpointing/pytorch_lightning",
-                        "--device=tpu",
-                        "--devices-per-node=4",
-                        "--nodes=2",
-                        f"--results-dir={tmp_path}",
-                    ]
-                    + _REQUIRED
-                )
-    assert exc.value.code == 2
-    assert "no cases need 2 node(s)" in caplog.text
-    assert not (tmp_path / "results.csv").exists()
-
-
 def test_list_node_counts_respects_bucket_type_and_rcu_write_check(capsys):
     with mock.patch.dict(os.environ, {}, clear=False):
         with pytest.raises(SystemExit) as exc:
@@ -762,7 +732,7 @@ def test_cases_selects_exact_ids_only(tmp_path, monkeypatch):
                 ]
                 + _REQUIRED
             )
-    assert exc.value.code == 0
+    assert exc.value.code == 1  # no rows, as on main
     assert seen["cases"] == "idA idB"
 
 
@@ -822,68 +792,33 @@ def test_collect_cases_raises_on_unmatched_filter():
         run.cli.collect_cases(suite_dir, filter_expr="no_such_case_xyz")
 
 
-def test_collect_cases_returns_empty_when_all_cases_skipped_by_limitation():
-    pytest.importorskip("lightning")
-    pl_dir = os.path.join(
-        os.path.dirname(os.path.dirname(__file__)),
-        "checkpointing",
-        "pytorch_lightning",
-    )
-    with mock.patch.dict(
-        os.environ,
-        {
-            "GCSFS_SUBSYSTEM_DEVICE": "tpu",
-            "GCSFS_SUBSYSTEM_DEVICES_PER_NODE": "8",
-        },
-        clear=False,
-    ):
-        assert run.cli.collect_cases(pl_dir) == []
-
-
-def _fake_pytest_run(outcome, monkeypatch, *, write_json=False):
-    """Stub the pytest subprocess in cli.run_suite, writing ``outcome`` like conftest."""
-    from gcsfs.tests.perf.subsystembenchmarks._common import placement
+def _fake_pytest_run(monkeypatch, *, rc=0, write_json=False):
+    """Stub the pytest subprocess in cli.run_suite."""
 
     def fake_run(cmd, env=None, text=None):
-        with open(env[placement.OUTCOME_FILE_ENV], "w") as f:
-            json.dump(outcome, f)
         if write_json:
             json_arg = next(a for a in cmd if a.startswith("--benchmark-json="))
             with open(json_arg.split("=", 1)[1], "w") as f:
                 json.dump({"benchmarks": [{"name": "c", "stats": {}}]}, f)
-        return subprocess.CompletedProcess(cmd, 0)
+        return subprocess.CompletedProcess(cmd, rc)
 
     monkeypatch.setattr(run.cli.subprocess, "run", fake_run)
 
 
-_LIMITED = {"passed": 0, "failed": 0, "limitation_skipped": 3, "other_skipped": 0}
-
-
-@pytest.mark.parametrize(
-    "outcome, expected_rc",
-    [
-        (_LIMITED, 0),
-        ({**_LIMITED, "limitation_skipped": 0, "other_skipped": 3}, 1),
-        ({**_LIMITED, "other_skipped": 1}, 1),
-        ({**_LIMITED, "limitation_skipped": 0, "passed": 2}, 1),
-    ],
-)
-def test_run_suite_fails_clean_exit_without_rows_unless_limited(
-    monkeypatch, tmp_path, outcome, expected_rc
-):
+@pytest.mark.parametrize("rc", [0, 1, 5])
+def test_run_suite_returns_pytest_rc_without_rows(monkeypatch, tmp_path, rc):
     from gcsfs.tests.perf.subsystembenchmarks._common import placement
 
     monkeypatch.delenv(placement.NODES_ENV, raising=False)
-    _fake_pytest_run(outcome, monkeypatch)
-    assert run.cli.run_suite("suite", str(tmp_path)) == (expected_rc, None)
-    assert not (tmp_path / "outcome.json").exists()
+    _fake_pytest_run(monkeypatch, rc=rc)
+    assert run.cli.run_suite("suite", str(tmp_path)) == (rc, None)
 
 
 def test_run_suite_keeps_rc_when_rows_written(monkeypatch, tmp_path):
     from gcsfs.tests.perf.subsystembenchmarks._common import placement
 
     monkeypatch.delenv(placement.NODES_ENV, raising=False)
-    _fake_pytest_run({**_LIMITED, "passed": 1}, monkeypatch, write_json=True)
+    _fake_pytest_run(monkeypatch, write_json=True)
     rc, csv_path = run.cli.run_suite("suite", str(tmp_path))
     assert rc == 0 and csv_path == str(tmp_path / "results.csv")
 
@@ -942,8 +877,6 @@ def test_run_suite_passes_exitfirst_only_on_multi_node(
 
     def fake_run(cmd, env=None, text=None):
         seen_cmds.append(cmd)
-        with open(env[placement.OUTCOME_FILE_ENV], "w") as f:
-            json.dump({**_LIMITED, "passed": 1}, f)
         if not expect_benchmark_disable:
             json_arg = next(a for a in cmd if a.startswith("--benchmark-json="))
             with open(json_arg.split("=", 1)[1], "w") as f:
@@ -964,7 +897,7 @@ def test_run_suite_follower_without_rows_is_not_a_failure(monkeypatch, tmp_path)
     monkeypatch.setenv(placement.NODES_ENV, "2")
     monkeypatch.setenv(nodes.NODE_RANK_ENV, "1")
     monkeypatch.setenv(nodes.LEADER_ADDR_ENV, "pod-0.svc")
-    _fake_pytest_run({**_LIMITED, "limitation_skipped": 0, "passed": 1}, monkeypatch)
+    _fake_pytest_run(monkeypatch)
     assert run.cli.run_suite("suite", str(tmp_path)) == (0, None)
 
 
@@ -985,4 +918,4 @@ def test_main_fails_when_every_case_is_skipped_for_capacity(tmp_path, caplog):
                 + _REQUIRED
             )
     assert exc.value.code == 1
-    assert "no benchmark rows written" in caplog.text
+    assert "no benchmark results produced by group" in caplog.text
