@@ -86,16 +86,6 @@ def collect_cases(suite_dir: str, filter_expr: str | None = None) -> list[dict]:
             return json.load(f)
 
 
-def collect_node_counts(suite_dir: str, filter_expr: str | None = None) -> list[int]:
-    """Collect distinct node counts required by enabled, non-skipped cases in ``suite_dir``."""
-    return sorted(
-        {
-            int(entry["nodes"])
-            for entry in collect_cases(suite_dir, filter_expr=filter_expr)
-        }
-    )
-
-
 def run_suite(suite_dir, results_dir, filter_expr=None):
     """Run the suite; return ``(rc, csv_path)`` (no CSV on follower nodes)."""
     from gcsfs.tests.perf.subsystembenchmarks._common.report import generate_csv

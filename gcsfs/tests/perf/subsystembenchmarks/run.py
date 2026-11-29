@@ -60,7 +60,7 @@ def _setup_environment(args):
     else:
         os.environ.pop(placement.CASES_ENV, None)
     os.environ["GCSFS_SUBSYSTEM_BUCKET_TYPE"] = args.bucket_type
-    if args.list_node_counts or args.list_cases:
+    if args.list_cases:
         return
     os.environ["GCSFS_SUBSYSTEM_BUCKET_PREFIX"] = args.bucket_prefix
     os.environ["GCSFS_SUBSYSTEM_PROJECT"] = args.project
@@ -137,11 +137,6 @@ def _build_parser():
         help="accelerators per node (>= 1) used for case sizing and node selection",
     )
     parser.add_argument(
-        "--list-node-counts",
-        action="store_true",
-        help="print JSON list of distinct node counts needed by the group and exit",
-    )
-    parser.add_argument(
         "--list-cases",
         action="store_true",
         help="print JSON list of enabled cases ({id, nodes}) and exit",
@@ -196,7 +191,7 @@ def parse_args(argv=None):
                 f"skipped on --bucket-type={args.bucket_type} "
                 "(use *_rcu_z for RCU checkpoint saves)"
             )
-    if args.list_node_counts or args.list_cases:
+    if args.list_cases:
         return args
     missing = [
         flag
@@ -287,10 +282,6 @@ def main(argv=None):
     if args.list_cases:
         cases = cli.collect_cases(suite_dir, filter_expr=args.filter)
         print(json.dumps(cases))
-        raise SystemExit(0)
-    if args.list_node_counts:
-        counts = cli.collect_node_counts(suite_dir, filter_expr=args.filter)
-        print(json.dumps(counts))
         raise SystemExit(0)
     if args.preflight:
         node_group = nodes.NodeGroup.from_env()

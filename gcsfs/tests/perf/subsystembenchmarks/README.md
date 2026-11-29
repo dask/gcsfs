@@ -222,7 +222,6 @@ For checkpointing groups:
 | `--device` | `cpu` | `cpu`, `cuda`, or `tpu`. |
 | `--nodes` | inherited / unset | Node count (`>= 1`) in a multi-node job; overrides inherited `GCSFS_SUBSYSTEM_NODES` when passed and selects only cases whose evenly-divisible multi-node placement uses this many nodes (see the skip rules above). |
 | `--devices-per-node` | inherited / device default | Accelerators per node (`>= 1`) used for case sizing and listing; overrides inherited `GCSFS_SUBSYSTEM_DEVICES_PER_NODE` when passed. Defaults to 16 on CPU and `torch.cuda.device_count()` on CUDA; required on TPU (TensorCores per host). |
-| `--list-node-counts` | off | Print the sorted JSON list of distinct node counts needed by enabled, non-skipped cases and exit 0. |
 | `--list-cases` | off | Print the JSON list of enabled, non-skipped cases as `{"id", "nodes"}` and exit 0. |
 | `--preflight` | off | Before running cases, create and delete a bucket of `--bucket-type`, and list and read one file (or object metadata for 0-byte objects) of every selected case's `gs://` `model_id`. |
 | `--results-dir` | `__run__/<timestamp>` | Directory for `results.json` and `results.csv`; concurrent runs need distinct directories. |

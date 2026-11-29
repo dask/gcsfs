@@ -19,6 +19,10 @@ from gcsfs.tests.perf.subsystembenchmarks.dataloading.configurator import ReadPa
 from gcsfs.tests.perf.subsystembenchmarks.tests._device import fake_device
 
 
+def _node_counts(suite_dir, filter_expr=None):
+    return sorted({e["nodes"] for e in cli.collect_cases(suite_dir, filter_expr)})
+
+
 def _case(name="c", ws=8, *, multi_node=False, host_only=False):
     return types.SimpleNamespace(
         name=name,
@@ -278,15 +282,15 @@ def test_select_uses_devices_per_node_env_over_cuda_count(on_cuda_4, monkeypatch
     assert selected[0].marks == ()
 
 
-def test_collect_node_counts_dcp_group(monkeypatch):
+def test_list_cases_dcp_group_nodes(monkeypatch):
     pytest.importorskip("torch")
     monkeypatch.setenv(placement.DEVICES_PER_NODE_ENV, "8")
     monkeypatch.setenv(accelerator.DEVICE_ENV, "cpu")
     suite_dir = os.path.join(
         os.path.dirname(os.path.dirname(__file__)), "checkpointing", "pytorch_save"
     )
-    assert cli.collect_node_counts(suite_dir) == [1, 2]
-    assert cli.collect_node_counts(suite_dir, filter_expr="pp-hsdp-tp") == [2]
+    assert _node_counts(suite_dir) == [1, 2]
+    assert _node_counts(suite_dir, filter_expr="pp-hsdp-tp") == [2]
 
 
 def test_machine_info_records_nodes(on_cpu, monkeypatch):
@@ -338,16 +342,16 @@ def test_select_multi_node_job_drops_single_node_cases(on_cpu, monkeypatch):
     assert placement.select(cases) == []
 
 
-def test_list_node_counts_keeps_single_node_groups_on_one_node(monkeypatch):
+def test_list_cases_keeps_single_node_groups_on_one_node(monkeypatch):
     pytest.importorskip("webdataset")
     pytest.importorskip("ray")
     monkeypatch.setenv(placement.DEVICES_PER_NODE_ENV, "8")
     monkeypatch.setenv(accelerator.DEVICE_ENV, "cuda")
     root = os.path.dirname(os.path.dirname(__file__))
     for group in ("dataloading/webdataset", "checkpointing/ray_pytorch"):
-        assert cli.collect_node_counts(os.path.join(root, group)) == [1], group
+        assert _node_counts(os.path.join(root, group)) == [1], group
     save_dir = os.path.join(root, "checkpointing", "pytorch_save")
-    assert cli.collect_node_counts(save_dir) == [1, 2]
+    assert _node_counts(save_dir) == [1, 2]
 
 
 def test_list_cases_off_cluster_tpu_never_probes_and_drops_indivisible(monkeypatch):
@@ -357,7 +361,7 @@ def test_list_cases_off_cluster_tpu_never_probes_and_drops_indivisible(monkeypat
         os.path.dirname(os.path.dirname(__file__)), "checkpointing", "pytorch_save"
     )
     monkeypatch.setenv(placement.DEVICES_PER_NODE_ENV, "4")
-    assert cli.collect_node_counts(save_dir) == [2, 4]
+    assert _node_counts(save_dir) == [2, 4]
 
     # All pytorch_save cases are ws=8 or ws=16, neither evenly divisible by 3.
     monkeypatch.setenv(placement.DEVICES_PER_NODE_ENV, "3")

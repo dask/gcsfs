@@ -589,23 +589,6 @@ def test_main_without_rows_exits_nonzero_like_main(
     assert exc.value.code == expected
 
 
-def test_list_node_counts_prints_json_without_bucket_args(monkeypatch, capsys):
-    monkeypatch.setattr(
-        run.cli, "collect_node_counts", lambda suite_dir, filter_expr=None: [1, 2]
-    )
-    with mock.patch.dict(os.environ, {}, clear=False):
-        with pytest.raises(SystemExit) as exc:
-            run.main(
-                [
-                    "--group=checkpointing/pytorch_save",
-                    "--list-node-counts",
-                    "--devices-per-node=8",
-                ]
-            )
-    assert exc.value.code == 0
-    assert json.loads(capsys.readouterr().out) == [1, 2]
-
-
 def test_main_follower_skips_amplification_and_table(monkeypatch, tmp_path):
     from gcsfs.tests.perf.subsystembenchmarks._common import nodes
 
@@ -664,32 +647,41 @@ def test_run_exits_nonzero_when_nodes_selects_nothing_end_to_end(tmp_path, caplo
     assert not (tmp_path / "results.csv").exists()
 
 
-def test_list_node_counts_respects_bucket_type_and_rcu_write_check(capsys):
+def test_list_cases_respects_bucket_type_and_rcu_write_check(capsys):
     with mock.patch.dict(os.environ, {}, clear=False):
         with pytest.raises(SystemExit) as exc:
             run.main(
                 [
                     "--group=dataloading/webdataset",
-                    "--list-node-counts",
+                    "--list-cases",
                     "--devices-per-node=8",
                     "--bucket-type=zonal",
                     "--filter=zon",
                 ]
             )
     assert exc.value.code == 0
-    assert json.loads(capsys.readouterr().out) == [1]
+    entries = json.loads(capsys.readouterr().out)
+    assert entries and {e["nodes"] for e in entries} == {1}
 
     with pytest.raises(SystemExit) as exc:
         run.main(
             [
                 "--group=checkpointing/pytorch_save",
-                "--list-node-counts",
+                "--list-cases",
                 "--devices-per-node=8",
                 "--bucket-type=standard_rcu_warm",
             ]
         )
     assert exc.value.code != 0
     assert "only write scenarios" in capsys.readouterr().err
+
+
+def test_list_node_counts_flag_removed(capsys):
+    with pytest.raises(SystemExit) as exc:
+        run.parse_args(["--group=checkpointing/pytorch_save", "--list-node-counts"])
+    assert exc.value.code == 2
+    assert "--list-node-counts" in capsys.readouterr().err
+    assert not hasattr(run.cli, "collect_node_counts")
 
 
 def test_list_cases_reports_id_and_nodes(capsys):
@@ -769,19 +761,6 @@ def test_cases_unknown_id_is_usage_error():
     assert proc_ok.returncode == 0, proc_ok.stdout + proc_ok.stderr
     collected = [line for line in proc_ok.stdout.splitlines() if "::test_" in line]
     assert len(collected) == 1 and f"[{first_id}]" in collected[0], collected
-
-
-def test_collect_node_counts_derived_from_cases(monkeypatch):
-    monkeypatch.setattr(
-        run.cli,
-        "collect_cases",
-        lambda suite_dir, filter_expr=None: [
-            {"id": "a", "nodes": 1},
-            {"id": "b", "nodes": 2},
-            {"id": "c", "nodes": 1},
-        ],
-    )
-    assert run.cli.collect_node_counts("unused") == [1, 2]
 
 
 def test_collect_cases_raises_on_unmatched_filter():
