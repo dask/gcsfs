@@ -203,12 +203,25 @@ class DCPDriver(CheckpointDriver):
                 check_model_layout(meta_model, layout)
             stage_model(params.model_id)
             return
-        with model_lock(params.model_id):
-            meta_model = build_model(params.model_id)
+        if NodeGroup.from_env() is None:
+            self._prepare_locked(params.model_id, layouts)
+            return
+        # Multi-node setup() runs in the case process (rendezvous port lockstep), and
+        # canonicalizing may load the whole HF model, so keep its RSS in a child.
+        from gcsfs.tests.perf.subsystembenchmarks.checkpointing.checkpoint_case import (
+            run_in_child,
+        )
+
+        run_in_child(self._prepare_locked, params.model_id, layouts)
+
+    @staticmethod
+    def _prepare_locked(model_id: str, layouts) -> None:
+        with model_lock(model_id):
+            meta_model = build_model(model_id)
             for layout in set(layouts):
                 check_model_layout(meta_model, layout)
-            _stage_model_locked(params.model_id)
-            ensure_canonical_weights(params.model_id)
+            _stage_model_locked(model_id)
+            ensure_canonical_weights(model_id)
 
     def is_checkpoint_file(self, path: str) -> bool:
         return path.endswith((".distcp", ".metadata"))

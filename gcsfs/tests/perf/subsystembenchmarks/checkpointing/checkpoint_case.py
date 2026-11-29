@@ -34,17 +34,12 @@ def _terminate_process_tree(
     psutil.wait_procs(alive, timeout=grace_s)
 
 
-def _run_setup_process(driver: CheckpointDriver, prefix: str, params) -> None:
-    """Runs driver.setup in an isolated OS process so single-node RAM is reclaimed."""
-    # Checkpoint generation uses ~400 GB of RAM. PyTorch's allocators and the gloo
-    # multiprocessing backend leak memory and semaphores back to the parent process.
-    # If we ran setup() natively, the leaked memory combined with the ~400 GB needed
-    # for the subsequent read benchmark (driver.run) would exceed the VM's 732 GB limit
-    # and cause an OOM crash. The OS forcefully reclaims all memory when this process joins.
+def run_in_child(target, *args) -> None:
+    """Runs ``target(*args)`` in a spawned OS process so the OS reclaims its RAM."""
     import multiprocessing as mp
 
     ctx = mp.get_context("spawn")
-    p = ctx.Process(target=driver.setup, args=(prefix, params))
+    p = ctx.Process(target=target, args=args)
     p.start()
     try:
         p.join()
@@ -56,7 +51,9 @@ def _run_setup_process(driver: CheckpointDriver, prefix: str, params) -> None:
                 p.kill()
                 p.join()
     if p.exitcode != 0:
-        raise RuntimeError(f"driver.setup failed with exitcode {p.exitcode}")
+        raise RuntimeError(
+            f"driver.{target.__name__} failed with exitcode {p.exitcode}"
+        )
 
 
 def run_checkpoint_case(
@@ -106,7 +103,14 @@ def run_checkpoint_case(
             # lockstep across setup, run, and verify on every pod.
             driver.setup(prefix, params)
         else:
-            _run_setup_process(driver, prefix, params)
+            # We run the setup phase (which generates the checkpoint) in an isolated OS
+            # process. Checkpoint generation uses ~400 GB of RAM. PyTorch's allocators and
+            # the gloo multiprocessing backend leak memory and semaphores back to the
+            # parent process. If we ran setup() natively, the leaked memory combined with
+            # the ~400 GB needed for the subsequent read benchmark (driver.run) would
+            # exceed the VM's 732 GB limit and cause an OOM crash. The OS forcefully
+            # reclaims all memory when this process joins.
+            run_in_child(driver.setup, prefix, params)
 
         if is_leader and "read" in params.scenario:
             from gcsfs.tests.perf.subsystembenchmarks.dataloading import rapid_cache

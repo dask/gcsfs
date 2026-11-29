@@ -360,3 +360,30 @@ def test_multinode_follower_returns_empty_result_and_joins_verify(
         ("save_source", 2, "case-r-setup", follower),
         ("load", 4, "case-r-load", follower),
     ]
+
+
+def test_multinode_prepare_runs_in_a_child_process(monkeypatch):
+    """Multi-node setup() stays in the case process; prepare's HF load must not."""
+    from gcsfs.tests.perf.subsystembenchmarks.checkpointing import checkpoint_case
+    from gcsfs.tests.perf.subsystembenchmarks.checkpointing.pytorch import common
+
+    leader = nodes.NodeGroup(
+        node_rank=0, num_nodes=2, leader_addr="10.0.0.1", rdzv_port=29400
+    )
+    monkeypatch.setattr(nodes.NodeGroup, "from_env", classmethod(lambda cls: leader))
+    children = []
+    monkeypatch.setattr(
+        checkpoint_case, "run_in_child", lambda fn, *args: children.append((fn, args))
+    )
+    monkeypatch.setattr(
+        common.DCPDriver,
+        "_prepare_locked",
+        staticmethod(lambda *a: pytest.fail("prepare ran in the case process")),
+    )
+    params = make_params("gs://bucket/m", strategy="fsdp", dp=4, world_size=4)
+    layout = params.target_layout()
+
+    common.DCPDriver().prepare(params, layout)
+
+    assert len(children) == 1
+    assert children[0][1] == ("gs://bucket/m", (layout,))
