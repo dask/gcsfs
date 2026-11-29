@@ -54,6 +54,7 @@ EXPECTED_LOAD_IDS = [
     "load-olmoe_1b_7b_0924-fsdp-ws8-reg",
     "load-olmoe_1b_7b_0924-ep-dp8ep8-ws8-reg",
 ]
+from gcsfs.tests.perf.subsystembenchmarks.tests._device import fake_device
 
 
 def _cases(group: str = "load"):
@@ -63,7 +64,6 @@ def _cases(group: str = "load"):
 
 @pytest.fixture(autouse=True)
 def _clean_env(monkeypatch):
-    accelerator.reset_cache()
     for key in (
         "GCSFS_SUBSYSTEM_MODEL_ID",
         "GCSFS_SUBSYSTEM_BUCKET_TYPE",
@@ -78,7 +78,6 @@ def _clean_env(monkeypatch):
     ):
         monkeypatch.delenv(key, raising=False)
     yield
-    accelerator.reset_cache()
 
 
 def test_group_row_counts_and_frameworks():
@@ -148,20 +147,13 @@ def test_placement_select_default_host_follows_cuda_device_count(monkeypatch):
     from gcsfs.tests.perf.subsystembenchmarks.checkpointing._dist import MAX_RANKS
 
     monkeypatch.setenv("GCSFS_SUBSYSTEM_DEVICE", "cpu")
-    accelerator.reset_cache()
     assert placement.devices_per_node() == MAX_RANKS
 
     monkeypatch.setenv("GCSFS_SUBSYSTEM_DEVICE", "cuda")
-    monkeypatch.setattr(
-        accelerator, "_probe_accelerator", lambda: ("cuda", 8, "NVIDIA H200")
-    )
-    accelerator.reset_cache()
+    fake_device(monkeypatch, "cuda", 8)
     assert placement.devices_per_node() == 8
 
-    monkeypatch.setattr(
-        accelerator, "_probe_accelerator", lambda: ("cuda", 4, "NVIDIA H200")
-    )
-    accelerator.reset_cache()
+    fake_device(monkeypatch, "cuda", 4)
     default_params = placement.select(
         PyTorchLoadConfigurator(CONFIG).generate_cases(),
         group="checkpointing/pytorch_load",
@@ -316,8 +308,7 @@ def test_parameters_layouts_max_world_size_and_extra_columns(monkeypatch):
     assert p.max_world_size() == 16
     assert p.target_layout().mesh_dims() == [("dp_shard", 4), ("tp", 2)]
     assert not hasattr(p, "mesh_dims")
-    monkeypatch.setattr(accelerator, "_probe_accelerator", lambda: ("cpu", 0, ""))
-    accelerator.reset_cache()
+    fake_device(monkeypatch, "cpu", 0)
     assert p.extra_columns() == {
         "device": "cpu",
         "world_size": 8,
@@ -336,10 +327,7 @@ def test_parameters_layouts_max_world_size_and_extra_columns(monkeypatch):
     }
 
     monkeypatch.setenv("GCSFS_SUBSYSTEM_DEVICE", "cuda")
-    monkeypatch.setattr(
-        accelerator, "_probe_accelerator", lambda: ("cuda", 8, "NVIDIA H200")
-    )
-    accelerator.reset_cache()
+    fake_device(monkeypatch, "cuda", 8)
     assert p.extra_columns()["device"] == "cuda"
 
     wider_target = make_params(
@@ -514,21 +502,13 @@ def test_group_pytest_collection_honors_benchmark_flags():
         )
 
 
-@pytest.mark.parametrize("raw_env", [None, "", "auto"])
-def test_extra_columns_device_follows_default_auto(monkeypatch, raw_env):
+@pytest.mark.parametrize("raw_env", [None, "", "cpu"])
+def test_extra_columns_device_defaults_to_cpu(monkeypatch, raw_env):
     p = make_params()
     if raw_env is None:
         monkeypatch.delenv(accelerator.DEVICE_ENV, raising=False)
     else:
         monkeypatch.setenv(accelerator.DEVICE_ENV, raw_env)
-    monkeypatch.setattr(accelerator, "_probe_accelerator", lambda: ("cpu", 0, "none"))
-    accelerator.reset_cache()
-    try:
-        assert p.extra_columns()["device"] == accelerator.device_kind() == "cpu"
-        monkeypatch.setattr(
-            accelerator, "_probe_accelerator", lambda: ("cuda", 8, "NVIDIA H200")
-        )
-        accelerator.reset_cache()
-        assert p.extra_columns()["device"] == accelerator.device_kind() == "cuda"
-    finally:
-        accelerator.reset_cache()
+    assert p.extra_columns()["device"] == accelerator.device_kind() == "cpu"
+    fake_device(monkeypatch, "cuda", 8)
+    assert p.extra_columns()["device"] == accelerator.device_kind() == "cuda"

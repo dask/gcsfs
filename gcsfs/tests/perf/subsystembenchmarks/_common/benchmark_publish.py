@@ -106,7 +106,6 @@ def _timed_phase_nodes(params) -> int:
         accel,
         dpn,
         nodes=None,
-        probe_devices=False,
     )
     if isinstance(result, placement.Skip):
         return 1

@@ -10,7 +10,7 @@ os.environ["TORCH_DEVICE_BACKEND_AUTOLOAD"] = "0"
 import pytest
 
 from gcsfs.tests.perf._common.resource_monitor import ResourceMonitor
-from gcsfs.tests.perf.subsystembenchmarks._common import placement
+from gcsfs.tests.perf.subsystembenchmarks._common import accelerator, placement
 from gcsfs.tests.perf.subsystembenchmarks._common.benchmark_publish import (  # noqa: F401
     publish_resource_metrics,
     publish_round_stats,
@@ -106,14 +106,14 @@ def pytest_collection_finish(session):
         params = callspec.params["params"]
         if hasattr(params, "max_world_size") and hasattr(params, "name"):
             if accel is None:
-                accel = placement.target_accelerator()
+                accel = accelerator.accelerator_type()
             if placement.is_host_only(params):
                 dpn = 1
             else:
                 if per_node is None:
                     per_node = placement.devices_per_node()
                 dpn = per_node
-            result = placement.plan(params, accel, dpn, nodes=None, probe_devices=False)
+            result = placement.plan(params, accel, dpn, nodes=None)
             if isinstance(result, placement.Skip):
                 continue
             cases_by_id[params.name] = {"id": params.name, "nodes": result.active_nodes}

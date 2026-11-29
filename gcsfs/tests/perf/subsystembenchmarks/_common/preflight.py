@@ -9,6 +9,7 @@ import logging
 import os
 
 from gcsfs.tests.perf.subsystembenchmarks._common import (
+    accelerator,
     config_loader,
     limitations,
     placement,
@@ -193,7 +194,7 @@ def config_model_ids(
     if cases:
         group_name = f"{parts[0]}/{parts[1]}" if parts else None
         job_n = placement.job_nodes()
-        accel = placement.target_accelerator(probe_devices=False)
+        accel = accelerator.accelerator_type()
         dpn: int | None = None
 
         kept = []
@@ -215,7 +216,6 @@ def config_model_ids(
                 case_dpn,
                 job_n,
                 group=group_name,
-                probe_devices=False,
             )
             if isinstance(result, placement.Placement) and (
                 job_n is not None or result.active_nodes == 1

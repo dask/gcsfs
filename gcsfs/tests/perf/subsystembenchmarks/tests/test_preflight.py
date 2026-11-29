@@ -134,7 +134,6 @@ def test_preflight_uses_gcsfs_even_when_storage_emulator_host_set(monkeypatch):
 def test_config_model_ids_includes_pinned_variants(monkeypatch):
     from gcsfs.tests.perf.subsystembenchmarks._common import accelerator, placement
 
-    accelerator.reset_cache()
     monkeypatch.setenv(accelerator.DEVICE_ENV, "cpu")
     monkeypatch.delenv(placement.NODES_ENV, raising=False)
     monkeypatch.delenv(placement.DEVICES_PER_NODE_ENV, raising=False)
@@ -162,7 +161,6 @@ def test_config_model_ids_includes_pinned_variants(monkeypatch):
 def test_config_model_ids_skips_limited_group_without_probing(monkeypatch):
     from gcsfs.tests.perf.subsystembenchmarks._common import accelerator, placement
 
-    accelerator.reset_cache()
     monkeypatch.setenv(accelerator.DEVICE_ENV, "tpu")
     monkeypatch.delenv(placement.NODES_ENV, raising=False)
     monkeypatch.delenv(placement.DEVICES_PER_NODE_ENV, raising=False)
@@ -171,11 +169,6 @@ def test_config_model_ids_skips_limited_group_without_probing(monkeypatch):
         accelerator,
         "local_device_count",
         lambda: pytest.fail("must not probe local_device_count for limited group"),
-    )
-    monkeypatch.setattr(
-        accelerator,
-        "_probe_accelerator",
-        lambda: pytest.fail("must not probe accelerator when DEVICE_ENV is explicit"),
     )
 
     ssb_root = os.path.dirname(os.path.dirname(__file__))
@@ -195,7 +188,6 @@ def test_config_model_ids_filters_capacity_without_nodes_env(monkeypatch):
 
     from gcsfs.tests.perf.subsystembenchmarks._common import accelerator, placement
 
-    accelerator.reset_cache()
     monkeypatch.delenv(placement.NODES_ENV, raising=False)
     monkeypatch.setenv(placement.DEVICES_PER_NODE_ENV, "4")
     monkeypatch.setenv(accelerator.DEVICE_ENV, "cuda")
@@ -525,7 +517,6 @@ def test_config_model_ids_respects_sweep_axes_and_filters(monkeypatch, tmp_path)
 
     from gcsfs.tests.perf.subsystembenchmarks._common import accelerator, placement
 
-    accelerator.reset_cache()
     monkeypatch.setenv(accelerator.DEVICE_ENV, "cpu")
     monkeypatch.delenv(placement.NODES_ENV, raising=False)
     monkeypatch.delenv(placement.DEVICES_PER_NODE_ENV, raising=False)

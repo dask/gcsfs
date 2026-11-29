@@ -1,4 +1,3 @@
-import json
 import socket
 import subprocess
 
@@ -56,7 +55,7 @@ _DUAL_STACK_IPV4_FIRST = _IPV4_ADDRINFO + _IPV6_ADDRINFO
 
 
 @pytest.fixture(autouse=True)
-def _forbid_real_probe_and_pin_ipv4(monkeypatch):
+def _forbid_subprocess_and_pin_ipv4(monkeypatch):
     monkeypatch.setattr(
         subprocess,
         "run",
@@ -65,38 +64,27 @@ def _forbid_real_probe_and_pin_ipv4(monkeypatch):
     monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **kw: _IPV4_ADDRINFO)
 
 
-def _mock_probe(monkeypatch, kind: str, count: int, name: str) -> str:
-    accelerator.reset_cache()
-    monkeypatch.setattr(accelerator, "_probe_accelerator", lambda: (kind, count, name))
-    return json.dumps({"kind": kind, "count": count, "name": name})
-
-
 @pytest.mark.parametrize(
-    "spec, probe, extra_base",
+    "spec, extra_base",
     [
         (
             LaunchSpec(kind="cpu", world_size=4, local_nprocs=4, active_nodes=1),
-            None,
             {},
         ),
         (
             LaunchSpec(kind="cuda", world_size=4, local_nprocs=4, active_nodes=1),
-            ("cuda", 4, "NVIDIA H200"),
             {},
         ),
         (
             LaunchSpec(kind="tpu", world_size=1, local_nprocs=1, active_nodes=1),
-            ("tpu", 8, "tpu7x"),
             {},
         ),
         (
             LaunchSpec(kind="tpu", world_size=8, local_nprocs=8, active_nodes=1),
-            ("tpu", 8, "tpu7x"),
             {},
         ),
         (
             LaunchSpec(kind="tpu", world_size=16, local_nprocs=8, active_nodes=2),
-            ("tpu", 8, "tpu7x"),
             {
                 TPU_SLICE_TOPOLOGY_ENV: "2,2,2,2",
                 TPU_SLICE_ADDRESSES_ENV: "10.0.0.1:8476,10.0.0.2:8476",
@@ -104,9 +92,7 @@ def _mock_probe(monkeypatch, kind: str, count: int, name: str) -> str:
         ),
     ],
 )
-def test_child_env_drops_inherited_rank_identity(monkeypatch, spec, probe, extra_base):
-    if probe is not None:
-        _mock_probe(monkeypatch, *probe)
+def test_child_env_drops_inherited_rank_identity(spec, extra_base):
     base = {**_RANK_IDENTITY_VARS, "UNRELATED_VAR": "keep-me", **extra_base}
 
     env = child_env(spec, base=base)
@@ -117,7 +103,6 @@ def test_child_env_drops_inherited_rank_identity(monkeypatch, spec, probe, extra
 
 
 def test_tpu_single_process_has_no_world_size(monkeypatch):
-    expected_probe = _mock_probe(monkeypatch, "tpu", 8, "tpu7x")
     base = {
         "WORLD_SIZE": "1",
         "RANK": "0",
@@ -134,7 +119,6 @@ def test_tpu_single_process_has_no_world_size(monkeypatch):
     env = child_env(spec, base=base)
 
     assert env[accelerator.DEVICE_ENV] == "tpu"
-    assert env[accelerator._PROBED_ACCELERATOR_ENV] == expected_probe
     assert env[CHILD_MARKER_ENV] == "1"
     assert "WORLD_SIZE" not in env
     assert "RANK" not in env
@@ -148,7 +132,6 @@ def test_tpu_single_process_has_no_world_size(monkeypatch):
 
 
 def test_tpu_single_host_multi_process_scrubs_gke_multihost_vars(monkeypatch):
-    expected_probe = _mock_probe(monkeypatch, "tpu", 8, "tpu7x")
     base = {
         **_GKE_MULTIHOST_VARS,
         **_GKE_KEPT_TPU_VARS,
@@ -161,7 +144,6 @@ def test_tpu_single_host_multi_process_scrubs_gke_multihost_vars(monkeypatch):
     env = child_env(spec, base=base)
 
     assert env[accelerator.DEVICE_ENV] == "tpu"
-    assert env[accelerator._PROBED_ACCELERATOR_ENV] == expected_probe
     assert env[CHILD_MARKER_ENV] == "1"
     assert "TORCH_DEVICE_BACKEND_AUTOLOAD" not in env
     assert not [k for k in env if k.startswith("TORCH_TPU_")]
@@ -177,7 +159,6 @@ def test_tpu_single_host_multi_process_scrubs_gke_multihost_vars(monkeypatch):
 
 
 def test_tpu_single_host_multi_process_sets_master_for_ray(monkeypatch):
-    _mock_probe(monkeypatch, "tpu", 8, "tpu7x")
     spec_ray = LaunchSpec(
         kind="tpu", world_size=4, local_nprocs=4, active_nodes=1, master_port=23456
     )
@@ -196,7 +177,6 @@ def test_tpu_single_host_multi_process_sets_master_for_ray(monkeypatch):
 
 
 def test_tpu_multi_host_uses_slice_env_and_devices_per_host(monkeypatch):
-    expected_probe = _mock_probe(monkeypatch, "tpu", 8, "tpu7x")
     base = {
         TPU_SLICE_TOPOLOGY_ENV: "2,2,2,2",
         TPU_SLICE_ADDRESSES_ENV: "a,b",
@@ -213,7 +193,6 @@ def test_tpu_multi_host_uses_slice_env_and_devices_per_host(monkeypatch):
     env = child_env(spec, base=base)
 
     assert env[accelerator.DEVICE_ENV] == "tpu"
-    assert env[accelerator._PROBED_ACCELERATOR_ENV] == expected_probe
     assert env[CHILD_MARKER_ENV] == "1"
     assert env["TORCH_TPU_TOPOLOGY"] == "2,2,2,2"
     assert env["TORCH_TPU_SLICEBUILDER_ADDRESSES"] == "a,b"
@@ -226,17 +205,33 @@ def test_tpu_multi_host_uses_slice_env_and_devices_per_host(monkeypatch):
         assert env[key] == val
 
 
-def test_tpu_multi_host_falls_back_to_captured_torch_tpu(monkeypatch):
-    _mock_probe(monkeypatch, "tpu", 8, "tpu7x")
+def test_tpu_multi_host_requires_gcsfs_slice_env():
     spec = LaunchSpec(kind="tpu", world_size=16, local_nprocs=8, active_nodes=2)
+    inherited = {
+        "TORCH_TPU_TOPOLOGY": "2,2,2,2",
+        "TORCH_TPU_SLICEBUILDER_ADDRESSES": "10.0.0.1:8476,10.0.0.2:8476",
+    }
 
-    # Fallback to pre-scrub TORCH_TPU_TOPOLOGY / TORCH_TPU_SLICEBUILDER_ADDRESSES.
+    # Inherited TORCH_TPU_* names are never used as a fallback.
+    for base in (
+        {},
+        inherited,
+        {TPU_SLICE_TOPOLOGY_ENV: "   ", TPU_SLICE_ADDRESSES_ENV: "", **inherited},
+        {TPU_SLICE_TOPOLOGY_ENV: "2,2,2,2", **inherited},
+        {TPU_SLICE_ADDRESSES_ENV: "a,b", **inherited},
+    ):
+        with pytest.raises(
+            accelerator.AcceleratorSetupError, match=TPU_SLICE_TOPOLOGY_ENV
+        ):
+            child_env(spec, base=base)
+
     env = child_env(
         spec,
         base={
-            "TORCH_TPU_TOPOLOGY": "2,2,2,2",
-            "TORCH_TPU_SLICEBUILDER_ADDRESSES": "10.0.0.1:8476,10.0.0.2:8476",
+            TPU_SLICE_TOPOLOGY_ENV: " 2,2,2,2 ",
+            TPU_SLICE_ADDRESSES_ENV: " 10.0.0.1:8476,10.0.0.2:8476 ",
             "TORCH_TPU_STALE": "drop-me",
+            **inherited,
         },
     )
     assert env["TORCH_TPU_TOPOLOGY"] == "2,2,2,2"
@@ -244,45 +239,9 @@ def test_tpu_multi_host_falls_back_to_captured_torch_tpu(monkeypatch):
     assert env["TORCH_TPU_DEVICES_PER_HOST"] == "8"
     assert "TORCH_TPU_STALE" not in env
 
-    # Empty-string slice overrides are treated as unset and fall back cleanly.
-    env_empty_override = child_env(
-        spec,
-        base={
-            TPU_SLICE_TOPOLOGY_ENV: "   ",
-            TPU_SLICE_ADDRESSES_ENV: "",
-            "TORCH_TPU_TOPOLOGY": " 2,2,2,2 ",
-            "TORCH_TPU_SLICEBUILDER_ADDRESSES": " 10.0.0.1:8476,10.0.0.2:8476 ",
-        },
-    )
-    assert env_empty_override["TORCH_TPU_TOPOLOGY"] == "2,2,2,2"
-    assert (
-        env_empty_override["TORCH_TPU_SLICEBUILDER_ADDRESSES"]
-        == "10.0.0.1:8476,10.0.0.2:8476"
-    )
 
-    # Neither source set -> AcceleratorSetupError.
-    with pytest.raises(accelerator.AcceleratorSetupError):
-        child_env(spec, base={})
-
-    # Partial inherited pair -> AcceleratorSetupError.
-    with pytest.raises(accelerator.AcceleratorSetupError):
-        child_env(spec, base={"TORCH_TPU_TOPOLOGY": "2,2,2,2"})
-
-    # Partial GCSFS_SUBSYSTEM_TPU_SLICE_* override must not silently mix with inherited vars.
-    with pytest.raises(accelerator.AcceleratorSetupError):
-        child_env(
-            spec,
-            base={
-                TPU_SLICE_TOPOLOGY_ENV: "2,2,2,2",
-                "TORCH_TPU_TOPOLOGY": "old",
-                "TORCH_TPU_SLICEBUILDER_ADDRESSES": "old-a,old-b",
-            },
-        )
-
-
-def test_cpu_child_disables_autoload_and_drops_probe():
+def test_cpu_child_disables_autoload_and_drops_child_marker():
     base = {
-        accelerator._PROBED_ACCELERATOR_ENV: '{"kind": "tpu", "count": 8, "name": "tpu7x"}',
         CHILD_MARKER_ENV: "1",
         "TORCH_TPU_TOPOLOGY": "stale",
         **_GKE_MULTIHOST_VARS,
@@ -293,7 +252,6 @@ def test_cpu_child_disables_autoload_and_drops_probe():
 
     assert env[accelerator.DEVICE_ENV] == "cpu"
     assert env["TORCH_DEVICE_BACKEND_AUTOLOAD"] == "0"
-    assert accelerator._PROBED_ACCELERATOR_ENV not in env
     assert CHILD_MARKER_ENV not in env
     assert not [k for k in env if k.startswith("TORCH_TPU_")]
     for key in _GKE_MULTIHOST_VARS:
@@ -301,7 +259,6 @@ def test_cpu_child_disables_autoload_and_drops_probe():
 
 
 def test_child_env_keeps_caller_gloo_ifname_single_node(monkeypatch):
-    _mock_probe(monkeypatch, "cuda", 8, "NVIDIA H200")
     cpu_spec = LaunchSpec(kind="cpu", world_size=2, local_nprocs=2, active_nodes=1)
 
     assert (
@@ -323,7 +280,6 @@ def test_child_env_keeps_caller_gloo_ifname_single_node(monkeypatch):
 
 
 def test_multi_node_dual_stack_without_ifname_raises(monkeypatch):
-    _mock_probe(monkeypatch, "cuda", 8, "NVIDIA H200")
     monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **kw: _DUAL_STACK_IPV6_FIRST)
     spec = LaunchSpec(kind="cuda", world_size=16, local_nprocs=8, active_nodes=2)
 
@@ -371,7 +327,6 @@ def test_multi_node_dual_stack_without_ifname_raises(monkeypatch):
     with pytest.raises(NetworkSetupError, match="GLOO_SOCKET_IFNAME"):
         child_env(cpu_multi, base={})
 
-    _mock_probe(monkeypatch, "tpu", 8, "tpu7x")
     tpu_multi = LaunchSpec(kind="tpu", world_size=16, local_nprocs=8, active_nodes=2)
     with pytest.raises(NetworkSetupError, match="GLOO_SOCKET_IFNAME"):
         child_env(
@@ -384,7 +339,6 @@ def test_multi_node_dual_stack_without_ifname_raises(monkeypatch):
 
 
 def test_dual_stack_check_ignores_ipv6_only_host(monkeypatch):
-    _mock_probe(monkeypatch, "cuda", 8, "NVIDIA H200")
     monkeypatch.setattr(socket, "getaddrinfo", lambda *a, **kw: _IPV6_ADDRINFO)
     spec = LaunchSpec(kind="cuda", world_size=16, local_nprocs=8, active_nodes=2)
 
@@ -433,27 +387,14 @@ def test_rank_env_assigns_explicitly():
             rank_env(bad_spec, bad_rank, bad_local)
 
 
-def test_cuda_child_forwards_probe_and_preserves_prepopulated_probe(monkeypatch):
-    spec = LaunchSpec(kind="cuda", world_size=4, local_nprocs=4, active_nodes=1)
-
-    # Without probe in base -> calls accelerator.child_probe_env("cuda").
-    expected_probe = _mock_probe(monkeypatch, "cuda", 4, "NVIDIA A100")
-    env = child_env(spec, base={"TORCH_DEVICE_BACKEND_AUTOLOAD": "0"})
-    assert env[accelerator.DEVICE_ENV] == "cuda"
-    assert env[accelerator._PROBED_ACCELERATOR_ENV] == expected_probe
-    assert env[CHILD_MARKER_ENV] == "1"
-    assert "TORCH_DEVICE_BACKEND_AUTOLOAD" not in env
-
-    # With probe already in base -> preserves it without calling child_probe_env.
-    monkeypatch.setattr(
-        accelerator,
-        "child_probe_env",
-        lambda *a, **kw: pytest.fail("should reuse probe already present in base"),
-    )
-    pre_probe = json.dumps({"kind": "cuda", "count": 2, "name": "NVIDIA L4"})
-    env_pre = child_env(spec, base={accelerator._PROBED_ACCELERATOR_ENV: pre_probe})
-    assert env_pre[accelerator._PROBED_ACCELERATOR_ENV] == pre_probe
-    assert env_pre[CHILD_MARKER_ENV] == "1"
+def test_accelerator_child_gets_marker_and_device_without_probe_env():
+    for kind in ("cuda", "tpu"):
+        spec = LaunchSpec(kind=kind, world_size=4, local_nprocs=4, active_nodes=1)
+        env = child_env(spec, base={"TORCH_DEVICE_BACKEND_AUTOLOAD": "0"})
+        assert env[accelerator.DEVICE_ENV] == kind
+        assert env[CHILD_MARKER_ENV] == "1"
+        assert "TORCH_DEVICE_BACKEND_AUTOLOAD" not in env
+        assert not [k for k in env if "PROBE" in k]
 
 
 def test_child_env_does_not_mutate_base_and_empty_base_ignores_os_environ(monkeypatch):

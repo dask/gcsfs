@@ -114,28 +114,16 @@ def _is_dual_stack_ipv6_first() -> bool:
     return families[0] == socket.AF_INET6 and socket.AF_INET in families
 
 
-def _resolve_tpu_slice_env(
-    env: Mapping[str, str],
-    inherited_topology: str,
-    inherited_addresses: str,
-) -> tuple[str, str]:
+def _tpu_slice_env(env: Mapping[str, str]) -> tuple[str, str]:
     """Return ``(topology, addresses)`` for a multi-host TPU launch."""
-    slice_topology = env.get(TPU_SLICE_TOPOLOGY_ENV, "").strip()
-    slice_addresses = env.get(TPU_SLICE_ADDRESSES_ENV, "").strip()
-    if slice_topology and slice_addresses:
-        return slice_topology, slice_addresses
-    if slice_topology or slice_addresses:
+    topology = env.get(TPU_SLICE_TOPOLOGY_ENV, "").strip()
+    addresses = env.get(TPU_SLICE_ADDRESSES_ENV, "").strip()
+    if not (topology and addresses):
         raise accelerator.AcceleratorSetupError(
-            f"Multi-node TPU launch requires both {TPU_SLICE_TOPOLOGY_ENV} "
-            f"and {TPU_SLICE_ADDRESSES_ENV} when either is set"
+            f"Multi-node TPU launch requires {TPU_SLICE_TOPOLOGY_ENV} "
+            f"and {TPU_SLICE_ADDRESSES_ENV}"
         )
-    if inherited_topology and inherited_addresses:
-        return inherited_topology, inherited_addresses
-    raise accelerator.AcceleratorSetupError(
-        f"Multi-node TPU launch requires {TPU_SLICE_TOPOLOGY_ENV} "
-        f"(or {_TPU_TOPOLOGY_ENV}) and {TPU_SLICE_ADDRESSES_ENV} "
-        f"(or {_TPU_SLICEBUILDER_ADDRESSES_ENV})"
-    )
+    return topology, addresses
 
 
 def child_env(
@@ -144,10 +132,6 @@ def child_env(
 ) -> dict[str, str]:
     """Build the authoritative environment dictionary for a child process."""
     env = dict(os.environ if base is None else base)
-
-    # Capture inherited TorchTPU slice coords before scrubbing TORCH_TPU_*.
-    inherited_topology = env.get(_TPU_TOPOLOGY_ENV, "").strip()
-    inherited_addresses = env.get(_TPU_SLICEBUILDER_ADDRESSES_ENV, "").strip()
 
     for key in _RANK_AND_RENDEZVOUS_KEYS:
         env.pop(key, None)
@@ -162,17 +146,12 @@ def child_env(
     env[accelerator.DEVICE_ENV] = spec.kind
 
     if spec.kind == "cpu":
-        env.pop(accelerator._PROBED_ACCELERATOR_ENV, None)
         env[_TORCH_AUTOLOAD_ENV] = "0"
     else:
-        if not env.get(accelerator._PROBED_ACCELERATOR_ENV, "").strip():
-            env.update(accelerator.child_probe_env(spec.kind))
         env[CHILD_MARKER_ENV] = "1"
 
     if spec.kind == "tpu" and spec.active_nodes > 1:
-        topology, addresses = _resolve_tpu_slice_env(
-            env, inherited_topology, inherited_addresses
-        )
+        topology, addresses = _tpu_slice_env(env)
         env[_TPU_TOPOLOGY_ENV] = topology
         env[_TPU_SLICEBUILDER_ADDRESSES_ENV] = addresses
         env[_TPU_DEVICES_PER_HOST_ENV] = str(spec.local_nprocs)

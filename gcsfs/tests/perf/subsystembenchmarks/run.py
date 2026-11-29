@@ -121,8 +121,8 @@ def _build_parser():
     parser.add_argument(
         "--device",
         choices=accelerator.DEVICES,
-        default="auto",
-        help="execution device (auto detects gpu/tpu/cpu)",
+        default="cpu",
+        help="execution device",
     )
     parser.add_argument(
         "--nodes",

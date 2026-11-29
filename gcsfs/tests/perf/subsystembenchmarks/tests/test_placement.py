@@ -16,6 +16,7 @@ from gcsfs.tests.perf.subsystembenchmarks.checkpointing.configurator import (
     CheckpointParameters,
 )
 from gcsfs.tests.perf.subsystembenchmarks.dataloading.configurator import ReadParameters
+from gcsfs.tests.perf.subsystembenchmarks.tests._device import fake_device
 
 
 def _case(name="c", ws=8, *, multi_node=False, gpu_share=False, host_only=False):
@@ -31,7 +32,6 @@ def _case(name="c", ws=8, *, multi_node=False, gpu_share=False, host_only=False)
 
 @pytest.fixture(autouse=True)
 def _clean_env(monkeypatch):
-    accelerator.reset_cache()
     for key in (
         accelerator.DEVICE_ENV,
         placement.NODES_ENV,
@@ -41,31 +41,26 @@ def _clean_env(monkeypatch):
     ):
         monkeypatch.delenv(key, raising=False)
     yield
-    accelerator.reset_cache()
 
 
 @pytest.fixture
 def on_cpu(monkeypatch):
-    monkeypatch.setattr(accelerator, "_probe_accelerator", lambda: ("cpu", 0, "none"))
+    fake_device(monkeypatch, "cpu", 0)
 
 
 @pytest.fixture
 def on_cuda_8(monkeypatch):
-    monkeypatch.setattr(
-        accelerator, "_probe_accelerator", lambda: ("cuda", 8, "NVIDIA H200")
-    )
+    fake_device(monkeypatch, "cuda", 8)
 
 
 @pytest.fixture
 def on_cuda_4(monkeypatch):
-    monkeypatch.setattr(
-        accelerator, "_probe_accelerator", lambda: ("cuda", 4, "NVIDIA H200")
-    )
+    fake_device(monkeypatch, "cuda", 4)
 
 
 @pytest.fixture
 def on_tpu_4(monkeypatch):
-    monkeypatch.setattr(accelerator, "_probe_accelerator", lambda: ("tpu", 4, "v6e"))
+    fake_device(monkeypatch, "tpu", 4)
 
 
 def test_nodes_needed():
@@ -154,24 +149,12 @@ def test_plan_tpu_partial_slice_skipped(ws, dpn, num_nodes):
     )
 
 
-def test_plan_tpu_devices_per_node_mismatch_is_error():
-    case = _case(ws=8, multi_node=True)
-    with mock.patch.object(accelerator, "local_device_count", return_value=8):
-        with pytest.raises(
-            accelerator.AcceleratorSetupError,
-            match="--devices-per-node=4 but this TPU host exposes 8 devices",
-        ):
-            placement.plan(case, "tpu", devices_per_node=4, nodes=2)
-
-
-def test_plan_skips_device_count_check_when_listing():
+def test_plan_never_reads_local_device_count():
     case = _case(ws=8, multi_node=True)
     with mock.patch.object(
         accelerator, "local_device_count", side_effect=AssertionError("must not probe")
     ) as probe:
-        result = placement.plan(
-            case, "tpu", devices_per_node=4, nodes=2, probe_devices=False
-        )
+        result = placement.plan(case, "tpu", devices_per_node=4, nodes=2)
     assert result == placement.Placement(
         active_nodes=2, local_nprocs=4, devices_needed=4
     )
@@ -220,18 +203,14 @@ def test_plan_world_size_asymmetric_and_validation():
     assert placement.plan_world_size(8, "cuda", 1, None) == placement.Placement(
         active_nodes=1, local_nprocs=8, devices_needed=1
     )
-    with mock.patch.object(accelerator, "local_device_count", return_value=4):
-        with pytest.raises(accelerator.AcceleratorSetupError, match="local_nprocs=8"):
-            placement.plan_world_size(8, "tpu", 4, None)
-    # Multi-node TPU mismatch raises AcceleratorSetupError; partial slice raises ValueError.
-    with mock.patch.object(accelerator, "local_device_count", return_value=8):
-        with pytest.raises(
-            accelerator.AcceleratorSetupError,
-            match="--devices-per-node=4 but this TPU host exposes 8 devices",
-        ):
-            placement.plan_world_size(8, "tpu", 4, pod0)
-        with pytest.raises(ValueError, match="partial multi-host TPU slices"):
-            placement.plan_world_size(12, "tpu", 8, pod0)
+    with pytest.raises(accelerator.AcceleratorSetupError, match="local_nprocs=8"):
+        placement.plan_world_size(8, "tpu", 4, None)
+    assert placement.plan_world_size(4, "tpu", 4, None) == placement.Placement(
+        active_nodes=1, local_nprocs=4, devices_needed=4
+    )
+    # A partial multi-host TPU slice raises ValueError.
+    with pytest.raises(ValueError, match="partial multi-host TPU slices"):
+        placement.plan_world_size(12, "tpu", 8, pod0)
     # Indivisible, too many nodes, and multi_node_ok=False raise ValueError.
     with pytest.raises(ValueError, match="not evenly divisible"):
         placement.plan_world_size(8, "gpu", 3, pod0)
@@ -339,14 +318,9 @@ def test_select_drops_limited_cases_that_do_not_match_nodes(on_tpu_4, monkeypatc
     assert placement.select(cases, group="checkpointing/pytorch_lightning") == []
 
 
-def test_select_uses_devices_per_node_env_over_probe(on_cuda_4, monkeypatch):
+def test_select_uses_devices_per_node_env_over_cuda_count(on_cuda_4, monkeypatch):
     monkeypatch.setenv(placement.DEVICES_PER_NODE_ENV, "8")
     monkeypatch.setenv(placement.NODES_ENV, "1")
-    monkeypatch.setattr(
-        accelerator,
-        "local_device_count",
-        lambda: pytest.fail("should not probe local count"),
-    )
     selected = placement.select([_case("w8", 8)], group="checkpointing/pytorch_save")
     assert [p.id for p in selected] == ["w8"]
     assert selected[0].marks == ()
@@ -439,10 +413,7 @@ def test_select_during_node_count_listing_skips_limitations_not_multi_node_width
     ],
 )
 def test_plan_sizing_table(case, per_node, accel, expected):
-    assert (
-        placement.plan(case, accel, per_node, nodes=None, probe_devices=False)
-        == expected
-    )
+    assert placement.plan(case, accel, per_node, nodes=None) == expected
 
 
 def test_gpu_dataloading_ranks_share_devices():
@@ -527,18 +498,20 @@ def test_list_cases_off_cluster_tpu_never_probes_and_drops_indivisible(monkeypat
     assert cli.collect_cases(save_dir) == []
 
 
-def test_is_host_only_and_target_accelerator_no_probe(monkeypatch):
+def test_is_host_only():
     assert placement.is_host_only(_case(host_only=True)) is True
     assert placement.is_host_only(_case(host_only=False)) is False
     assert placement.is_host_only(types.SimpleNamespace(host_only=True)) is True
     assert placement.is_host_only(types.SimpleNamespace()) is False
 
-    monkeypatch.setenv(accelerator.DEVICE_ENV, "cuda")
-    monkeypatch.setattr(
-        accelerator,
-        "_probe_accelerator",
-        lambda: pytest.fail("must not probe when probe_devices=False"),
-    )
-    assert placement.target_accelerator(probe_devices=False) == "gpu"
-    monkeypatch.setenv(accelerator.DEVICE_ENV, "tpu")
-    assert placement.target_accelerator(probe_devices=False) == "tpu"
+
+def test_probe_helpers_removed():
+    for removed in ("target_accelerator", "_check_tpu_device_count"):
+        assert not hasattr(placement, removed), removed
+
+
+def test_devices_per_node_comes_from_accelerator(monkeypatch):
+    assert placement.DEVICES_PER_NODE_ENV is accelerator.DEVICES_PER_NODE_ENV
+    assert placement.devices_per_node() == accelerator.CPU_MAX_RANKS
+    fake_device(monkeypatch, "tpu", 4)
+    assert placement.devices_per_node() == 4

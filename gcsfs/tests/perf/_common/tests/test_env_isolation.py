@@ -1,4 +1,4 @@
-"""Verify per-test process env and accelerator cache isolation under gcsfs/tests/perf."""
+"""Verify per-test process env isolation under gcsfs/tests/perf."""
 
 import os
 import subprocess
@@ -42,25 +42,6 @@ def test_c_mutates_and_deletes_preexisting_env():
 def test_d_sees_restored_preexisting_env():
     assert os.environ.get("SSB_ENV_ISO_MODIFY_PROBE") == "original"
     assert os.environ.get("SSB_ENV_ISO_DELETE_PROBE") == "keep"
-
-
-def test_e_populates_accelerator_cache():
-    from gcsfs.tests.perf.subsystembenchmarks._common import accelerator
-
-    os.environ[accelerator.DEVICE_ENV] = "auto"
-    os.environ[accelerator._PROBED_ACCELERATOR_ENV] = (
-        '{"kind": "cpu", "count": 0, "name": ""}'
-    )
-    assert accelerator.device_kind() == "cpu"
-    assert accelerator._resolve_device_kind.cache_info().currsize > 0
-    assert accelerator._cached_probe.cache_info().currsize > 0
-
-
-def test_f_sees_cleared_accelerator_cache():
-    from gcsfs.tests.perf.subsystembenchmarks._common import accelerator
-
-    assert accelerator._resolve_device_kind.cache_info().currsize == 0
-    assert accelerator._cached_probe.cache_info().currsize == 0
 
 
 def test_perf_conftest_does_not_import_torch_or_accelerator():

@@ -414,9 +414,15 @@ def test_parse_args_device_sets_env(monkeypatch, capsys):
         monkeypatch.delenv(key, raising=False)
 
     default_args = run.parse_args(["--group=checkpointing/pytorch_load"] + _REQUIRED)
-    assert default_args.device == "auto"
+    assert default_args.device == "cpu"
     run._setup_environment(default_args)
-    assert os.environ["GCSFS_SUBSYSTEM_DEVICE"] == "auto"
+    assert os.environ["GCSFS_SUBSYSTEM_DEVICE"] == "cpu"
+
+    with pytest.raises(SystemExit):
+        run.parse_args(
+            ["--group=checkpointing/pytorch_load", "--device=auto"] + _REQUIRED
+        )
+    capsys.readouterr()
 
     for dev in ("cpu", "cuda", "tpu"):
         dev_args = run.parse_args(
@@ -660,11 +666,7 @@ def test_run_exits_2_when_nodes_selects_nothing_for_limited_group_end_to_end(
 ):
     """A4: --nodes filter runs before limitations, so 2-node TPU Lightning exits 2."""
     pytest.importorskip("lightning")
-    from gcsfs.tests.perf.subsystembenchmarks._common import (
-        accelerator,
-        nodes,
-        placement,
-    )
+    from gcsfs.tests.perf.subsystembenchmarks._common import nodes, placement
 
     with caplog.at_level("ERROR"):
         with mock.patch.dict(
@@ -672,9 +674,6 @@ def test_run_exits_2_when_nodes_selects_nothing_for_limited_group_end_to_end(
             {
                 nodes.NODE_RANK_ENV: "0",
                 nodes.LEADER_ADDR_ENV: "127.0.0.1",
-                accelerator._PROBED_ACCELERATOR_ENV: json.dumps(
-                    {"kind": "tpu", "count": 4, "name": "v6e"}
-                ),
             },
             clear=False,
         ):

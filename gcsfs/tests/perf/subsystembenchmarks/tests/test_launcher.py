@@ -21,16 +21,16 @@ from gcsfs.tests.perf.subsystembenchmarks._common import (
     nodes,
     placement,
 )
+from gcsfs.tests.perf.subsystembenchmarks.tests._device import fake_device
 
 
 @pytest.fixture(autouse=True)
 def _clean_env(monkeypatch):
-    accelerator.reset_cache()
     launcher.reset_rdzv_step()
     monkeypatch.setattr(child_env, "_is_dual_stack_ipv6_first", lambda: False)
     for key in (
         accelerator.DEVICE_ENV,
-        accelerator._PROBED_ACCELERATOR_ENV,
+        accelerator.ACCELERATOR_MODEL_ENV,
         "TORCH_DEVICE_BACKEND_AUTOLOAD",
         "TORCH_TPU_TOPOLOGY",
         "TORCH_TPU_SLICEBUILDER_ADDRESSES",
@@ -46,25 +46,22 @@ def _clean_env(monkeypatch):
     ):
         monkeypatch.delenv(key, raising=False)
     yield
-    accelerator.reset_cache()
     launcher.reset_rdzv_step()
 
 
 @pytest.fixture
 def on_cpu(monkeypatch):
-    monkeypatch.setattr(accelerator, "_probe_accelerator", lambda: ("cpu", 0, "none"))
+    fake_device(monkeypatch, "cpu", 0)
 
 
 @pytest.fixture
 def on_cuda_8(monkeypatch):
-    monkeypatch.setattr(
-        accelerator, "_probe_accelerator", lambda: ("cuda", 8, "NVIDIA H200")
-    )
+    fake_device(monkeypatch, "cuda", 8)
 
 
 @pytest.fixture
 def on_tpu_4(monkeypatch):
-    monkeypatch.setattr(accelerator, "_probe_accelerator", lambda: ("tpu", 4, "v6e"))
+    fake_device(monkeypatch, "tpu", 4)
 
 
 @pytest.fixture
@@ -329,14 +326,11 @@ def test_run_torchrun_cpu_override_on_tpu_host_skips_tpu_setup(
     assert "--nproc_per_node=8" in call["cmd"]
     assert call["env"][accelerator.DEVICE_ENV] == "cpu"
     assert call["env"]["TORCH_DEVICE_BACKEND_AUTOLOAD"] == "0"
-    assert accelerator._PROBED_ACCELERATOR_ENV not in call["env"]
     assert not [k for k in call["env"] if k.startswith("TORCH_TPU_")]
 
 
 def test_run_torchrun_lets_cuda_ranks_share_gpus(capture_popen, monkeypatch):
-    monkeypatch.setattr(
-        accelerator, "_probe_accelerator", lambda: ("cuda", 1, "NVIDIA L4")
-    )
+    fake_device(monkeypatch, "cuda", 1)
 
     assert launcher.run_torchrun("pkg.worker", [], world_size=8, rdzv_id="share")
     assert "--nproc_per_node=8" in capture_popen[-1]["cmd"]
@@ -460,36 +454,19 @@ def test_tpu_torchrun_sets_launch_env_and_execs(monkeypatch):
     )
 
 
-@pytest.mark.parametrize(
-    "kind, count, model",
-    [
-        ("cuda", 8, "NVIDIA H200"),
-        ("tpu", 4, "v6e"),
-    ],
-)
-def test_child_env_skips_probe_subprocess_in_worker(
-    monkeypatch, capture_popen, kind, count, model
-):
-    with monkeypatch.context() as mp:
-        mp.setattr(accelerator, "_probe_accelerator", lambda: (kind, count, model))
-        launcher.run_subprocess("pkg.worker", [])
-        forwarded = capture_popen[-1]["env"]
+@pytest.mark.parametrize("kind", ["cuda", "tpu"])
+def test_worker_child_inherits_explicit_device_env(monkeypatch, capture_popen, kind):
+    monkeypatch.setenv(accelerator.DEVICE_ENV, kind)
+    monkeypatch.setenv(accelerator.DEVICES_PER_NODE_ENV, "8")
+    monkeypatch.setenv(accelerator.ACCELERATOR_MODEL_ENV, "model-x")
 
-    accelerator.reset_cache()
-    monkeypatch.setenv(accelerator.DEVICE_ENV, forwarded[accelerator.DEVICE_ENV])
-    monkeypatch.setenv(
-        accelerator._PROBED_ACCELERATOR_ENV,
-        forwarded[accelerator._PROBED_ACCELERATOR_ENV],
-    )
-    monkeypatch.setattr(
-        subprocess,
-        "run",
-        lambda *a, **kw: pytest.fail("child worker must not spawn probe subprocess"),
-    )
+    launcher.run_subprocess("pkg.worker", [])
+    env = capture_popen[-1]["env"]
 
-    assert accelerator.device_kind() == kind
-    assert accelerator.local_device_count() == count
-    assert accelerator.model_name() == model
+    assert env[accelerator.DEVICE_ENV] == kind
+    assert env[accelerator.DEVICES_PER_NODE_ENV] == "8"
+    assert env[accelerator.ACCELERATOR_MODEL_ENV] == "model-x"
+    assert env[accelerator.CHILD_MARKER_ENV] == "1"
 
 
 def test_run_managed_raises_runtime_error_with_exit_code(monkeypatch):
@@ -780,11 +757,7 @@ def test_tpu_torchrun_child_passes_nnodes_1(on_tpu_4, capture_popen, monkeypatch
 
 
 def test_run_subprocess_cpu_only_sets_autoload_0(capture_popen, monkeypatch):
-    monkeypatch.setattr(
-        accelerator,
-        "_probe_accelerator",
-        lambda: pytest.fail("cpu_only run_subprocess must not probe accelerators"),
-    )
+    monkeypatch.setenv(accelerator.DEVICE_ENV, "tpu")
     monkeypatch.setenv("TORCH_TPU_TOPOLOGY", "stale-topo")
     monkeypatch.setenv("TPU_WORKER_HOSTNAMES", "pod-0,pod-1")
 
@@ -793,7 +766,6 @@ def test_run_subprocess_cpu_only_sets_autoload_0(capture_popen, monkeypatch):
     assert call["cmd"] == [sys.executable, "-m", "pkg.setup", "--flag"]
     assert call["env"][accelerator.DEVICE_ENV] == "cpu"
     assert call["env"]["TORCH_DEVICE_BACKEND_AUTOLOAD"] == "0"
-    assert accelerator._PROBED_ACCELERATOR_ENV not in call["env"]
     assert "TORCH_TPU_TOPOLOGY" not in call["env"]
     assert "TPU_WORKER_HOSTNAMES" not in call["env"]
 
@@ -809,11 +781,12 @@ def test_run_subprocess_cpu_only_sets_autoload_0(capture_popen, monkeypatch):
     assert override_env["CUSTOM"] == "yes"
 
 
-def test_run_torchrun_cpu_only_never_probes_hardware(capture_popen, monkeypatch):
+def test_run_torchrun_cpu_only_never_reads_device_count(capture_popen, monkeypatch):
+    monkeypatch.setenv(accelerator.DEVICE_ENV, "tpu")
     monkeypatch.setattr(
         accelerator,
-        "_probe_accelerator",
-        lambda: pytest.fail("cpu_only run_torchrun must not probe accelerators"),
+        "local_device_count",
+        lambda: pytest.fail("cpu_only run_torchrun must not size by device count"),
     )
     # Without DEVICES_PER_NODE_ENV, cpu_only falls back to CPU_MAX_RANKS without probing.
     monkeypatch.delenv(placement.DEVICES_PER_NODE_ENV, raising=False)

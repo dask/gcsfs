@@ -24,15 +24,13 @@ A group is a `<subsystem>/<implementation>` directory with its own
 | `checkpointing/pytorch_lightning` | PyTorch Lightning | Checkpoint write and read of Llama-3.1-8B with AdamW state |
 | `checkpointing/ray_pytorch` | Ray actors with PyTorch `torch.save` / DCP | Checkpoint write and read of Llama-3.1-8B with AdamW state |
 
-`--device` defaults to `auto`, which trusts `torch.accelerator.is_available()`
-to select `cuda`, `tpu`, or `cpu`; passing an explicit `--device=cuda` or
-`--device=tpu` fails fast if that accelerator is unavailable.
-Data-loading groups follow `--device` (`accelerator.device_kind()`): when
-resolved to `cuda` on a GPU host, each round includes copying batches to the GPU
+`--device` defaults to `cpu`; accelerator launchers (the GKE chart) pass
+`--device=cuda` or `--device=tpu` explicitly. Nothing probes the host.
+Data-loading groups follow `--device` (`accelerator.device_kind()`): with
+`--device=cuda`, each round includes copying batches to the GPU
 (except WebDataset with `decode: false` and Ray Data cases with feature columns,
 where there is nothing to copy), and passing `--device=cpu` keeps them on CPU.
-`checkpointing/pytorch_{save,load,reshard}` run on the device that `--device`
-resolves (`gloo` on CPU, `cpu:gloo,cuda:nccl` on GPU; TPU DCP support is pending);
+`checkpointing/pytorch_{save,load,reshard}` run on the `--device` device (`gloo` on CPU, `cpu:gloo,cuda:nccl` on GPU; TPU DCP support is pending);
 `checkpointing/pytorch_lightning` and `checkpointing/ray_pytorch` run on CPU (`gloo`).
 
 - **Skip rules:** without `--nodes`, a case that needs more devices than the host
@@ -40,8 +38,7 @@ resolves (`gloo` on CPU, `cpu:gloo,cuda:nccl` on GPU; TPU DCP support is pending
   Ranks own one device each, except data loading on GPU, where ranks share GPUs
   and any host with a GPU runs every case. With `--nodes`, multi-node cases must
   divide evenly across `devices_per_node`, multi-node TPU runs require a full
-  slice (`active_nodes == nodes`, and `--devices-per-node` must match the probed
-  TensorCore count), and node filtering runs before known limitations so an
+  slice (`active_nodes == nodes`), and node filtering runs before known limitations so an
   unmatched `--nodes` exits 2. Known framework limitations on a specific
   accelerator are declared explicitly in `_common/limitations.py` and documented
   with repros in [`limitations.md`](limitations.md) (for example,
@@ -225,9 +222,9 @@ For checkpointing groups:
 | `--filter` | none | pytest `-k` expression. |
 | `--cases` | none | Whitespace-separated exact case IDs to run; an unknown ID is an error. |
 | `--model-id` | from config | Checkpointing model override. |
-| `--device` | `auto` | `auto`, `cpu`, `cuda`, or `tpu`; `auto` trusts `torch.accelerator.is_available()` (falling back to `cpu`), while explicit `--device=cuda` or `--device=tpu` fails fast if unavailable. |
+| `--device` | `cpu` | `cpu`, `cuda`, or `tpu`. |
 | `--nodes` | inherited / unset | Node count (`>= 1`) in a multi-node job; overrides inherited `GCSFS_SUBSYSTEM_NODES` when passed and selects only cases whose evenly-divisible multi-node placement uses this many nodes (see the skip rules above). |
-| `--devices-per-node` | inherited / probed | Accelerators per node (`>= 1`) used for case sizing and off-cluster listing; overrides inherited `GCSFS_SUBSYSTEM_DEVICES_PER_NODE` when passed, and must match probed TensorCores on multi-node TPU runs. |
+| `--devices-per-node` | inherited / device default | Accelerators per node (`>= 1`) used for case sizing and listing; overrides inherited `GCSFS_SUBSYSTEM_DEVICES_PER_NODE` when passed. Defaults to 16 on CPU and `torch.cuda.device_count()` on CUDA; required on TPU (TensorCores per host). |
 | `--list-node-counts` | off | Print the sorted JSON list of distinct node counts needed by enabled, non-skipped cases and exit 0. |
 | `--list-cases` | off | Print the JSON list of enabled, non-skipped cases as `{"id", "nodes"}` and exit 0. |
 | `--preflight` | off | Before running cases, create and delete a bucket of `--bucket-type`, and list and read one file (or object metadata for 0-byte objects) of every selected case's `gs://` `model_id`. |
@@ -243,11 +240,11 @@ When running a multi-node job (`--nodes` > 1 or inherited `GCSFS_SUBSYSTEM_NODES
 | Variable | Meaning |
 | :-- | :-- |
 | `GCSFS_SUBSYSTEM_NODES` | Total node count (`>= 1`); overridden by `--nodes` when passed on the CLI, otherwise preserved from the environment. |
-| `GCSFS_SUBSYSTEM_DEVICES_PER_NODE` | Accelerators per node (`>= 1`); overridden by `--devices-per-node` when passed on the CLI, otherwise preserved from the environment (or probed). |
+| `GCSFS_SUBSYSTEM_DEVICES_PER_NODE` | Accelerators per node (`>= 1`); overridden by `--devices-per-node` when passed on the CLI, otherwise preserved from the environment (or the `--device` default). |
 | `GCSFS_SUBSYSTEM_NODE_RANK` | 0-based rank of this node (`0` is the leader; required when `GCSFS_SUBSYSTEM_NODES > 1`). |
 | `GCSFS_SUBSYSTEM_LEADER_ADDR` | Hostname or IP address of rank 0 for c10d rendezvous (required when `GCSFS_SUBSYSTEM_NODES > 1`). |
 | `GCSFS_SUBSYSTEM_RDZV_PORT` | Base TCP port for c10d rendezvous (defaults to `29400`; incremented per multi-node launch). |
-| `GCSFS_SUBSYSTEM_ACCELERATOR_MODEL` | Optional accelerator model label override for reporting metadata (for example TPU chip model). |
+| `GCSFS_SUBSYSTEM_ACCELERATOR_MODEL` | Accelerator model label for reporting metadata (for example `NVIDIA H200` or `tpu7x`); defaults to the device kind, and CPU runs report `none`. |
 | `GCSFS_SUBSYSTEM_TPU_SLICE_TOPOLOGY` | TPU slice topology for multi-node TPU `torchrun` launches (forwarded to `TORCH_TPU_TOPOLOGY`). |
 | `GCSFS_SUBSYSTEM_TPU_SLICE_ADDRESSES` | Comma-separated TPU slicebuilder addresses for multi-node TPU `torchrun` launches (forwarded to `TORCH_TPU_SLICEBUILDER_ADDRESSES`). |
 | `GLOO_SOCKET_IFNAME`, `NCCL_SOCKET_IFNAME`, `NCCL_SOCKET_FAMILY` | Network interface/family passed through to multi-node children; required on dual-stack hosts (e.g. `eth0` and `AF_INET`, set by the GKE chart) so gloo/NCCL do not bind an unroutable pod IPv6 address. |

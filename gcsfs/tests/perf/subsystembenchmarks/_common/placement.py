@@ -13,7 +13,7 @@ from gcsfs.tests.perf.subsystembenchmarks._common.nodes import (
     int_env,
 )
 
-DEVICES_PER_NODE_ENV = "GCSFS_SUBSYSTEM_DEVICES_PER_NODE"
+DEVICES_PER_NODE_ENV = accelerator.DEVICES_PER_NODE_ENV
 COLLECTED_CASES_FILE_ENV = "GCSFS_SUBSYSTEM_COLLECTED_CASES_FILE"
 OUTCOME_FILE_ENV = "GCSFS_SUBSYSTEM_OUTCOME_FILE"
 GROUP_ENV = "GCSFS_SUBSYSTEM_GROUP"
@@ -52,10 +52,7 @@ def is_host_only(params) -> bool:
 
 
 def devices_per_node() -> int:
-    """Return configured devices per node, or probe local capacity if unset."""
-    env_val = int_env(DEVICES_PER_NODE_ENV)
-    if env_val is not None:
-        return env_val
+    """Return devices per node (``GCSFS_SUBSYSTEM_DEVICES_PER_NODE`` or the device default)."""
     return accelerator.local_device_count()
 
 
@@ -73,22 +70,6 @@ def nodes_needed(world_size: int, per_node: int) -> int:
     return math.ceil(world_size / per_node)
 
 
-def target_accelerator(*, probe_devices: bool | None = None) -> str:
-    """Return accelerator type for placement/limitation lookup.
-
-    When ``probe_devices`` is ``False`` (or when listing collected cases and
-    ``probe_devices`` is ``None``), an explicit ``GCSFS_SUBSYSTEM_DEVICE``
-    value is normalized without probing local hardware.
-    """
-    if probe_devices is None:
-        probe_devices = not bool(os.environ.get(COLLECTED_CASES_FILE_ENV))
-    if not probe_devices:
-        requested = os.environ.get(accelerator.DEVICE_ENV, "auto").strip() or "auto"
-        if requested in ("cpu", "cuda", "gpu", "tpu"):
-            return _normalize_accel(requested)
-    return accelerator.accelerator_type()
-
-
 def devices_needed(params, accel: str) -> int:
     """Return how many accelerator devices one node must provide for ``params``.
 
@@ -102,22 +83,6 @@ def devices_needed(params, accel: str) -> int:
     return params.max_world_size()
 
 
-def _check_tpu_device_count(
-    accel: str,
-    per_node: int,
-    nodes: int | None,
-    *,
-    probe_devices: bool,
-) -> None:
-    if accel == "tpu" and probe_devices and nodes is not None and nodes > 1:
-        probed = accelerator.local_device_count()
-        if probed != per_node:
-            raise accelerator.AcceleratorSetupError(
-                f"--devices-per-node={per_node} but this TPU host exposes "
-                f"{probed} devices (TensorCores); pass {probed}"
-            )
-
-
 def _size_placement(
     *,
     world_size: int,
@@ -128,7 +93,6 @@ def _size_placement(
     node_rank: int,
     multi_node_ok: bool,
     host_only: bool,
-    probe_devices: bool,
 ) -> Placement | Skip:
     if world_size <= 0:
         raise ValueError(f"world_size must be positive, got {world_size}")
@@ -145,8 +109,6 @@ def _size_placement(
     if host_only:
         local_nprocs = world_size if node_rank == 0 else 0
         return Placement(active_nodes=1, local_nprocs=local_nprocs, devices_needed=0)
-
-    _check_tpu_device_count(accel, per_node, nodes, probe_devices=probe_devices)
 
     if need <= per_node:
         local_nprocs = world_size if node_rank == 0 else 0
@@ -184,7 +146,6 @@ def plan(
     node_rank: int = 0,
     *,
     group: str | None = None,
-    probe_devices: bool = True,
 ) -> Placement | Skip:
     """Plan node and rank placement for ``params``, or return a ``Skip`` decision."""
     norm_accel = _normalize_accel(accel)
@@ -201,7 +162,6 @@ def plan(
         node_rank=node_rank,
         multi_node_ok=bool(getattr(params, "MULTI_NODE", False)),
         host_only=host_only,
-        probe_devices=probe_devices,
     )
     if isinstance(result, Skip):
         return result
@@ -225,7 +185,6 @@ def plan_world_size(
     node_group: NodeGroup | None,
     *,
     multi_node_ok: bool = True,
-    probe_devices: bool = True,
 ) -> Placement:
     """Plan launch placement for an explicit ``world_size``; raises on invalid placement."""
     norm_accel = _normalize_accel(accel)
@@ -235,19 +194,10 @@ def plan_world_size(
         raise ValueError(f"devices_per_node must be positive, got {devices_per_node}")
 
     if node_group is None:
-        if norm_accel == "tpu":
-            capacity = (
-                accelerator.local_device_count() if probe_devices else devices_per_node
-            )
-            limit = min(devices_per_node, capacity)
-            if world_size > limit:
-                raise accelerator.AcceleratorSetupError(
-                    f"local_nprocs={world_size} exceeds local tpu device count {limit}"
-                )
-            return Placement(
-                active_nodes=1,
-                local_nprocs=world_size,
-                devices_needed=world_size,
+        if norm_accel == "tpu" and world_size > devices_per_node:
+            raise accelerator.AcceleratorSetupError(
+                f"local_nprocs={world_size} exceeds local tpu device count "
+                f"{devices_per_node}"
             )
         return Placement(
             active_nodes=1,
@@ -264,7 +214,6 @@ def plan_world_size(
         node_rank=node_group.node_rank,
         multi_node_ok=multi_node_ok,
         host_only=False,
-        probe_devices=probe_devices,
     )
     if isinstance(result, Skip):
         raise ValueError(result.reason)
@@ -273,13 +222,6 @@ def plan_world_size(
             f"world_size={world_size} requires {result.active_nodes} nodes at "
             f"{devices_per_node} devices/node, but job has {node_group.num_nodes}"
         )
-    if norm_accel == "tpu" and probe_devices and node_group.num_nodes == 1:
-        capacity = accelerator.local_device_count()
-        if result.local_nprocs > capacity:
-            raise accelerator.AcceleratorSetupError(
-                f"local_nprocs={result.local_nprocs} exceeds local tpu device count "
-                f"{capacity}"
-            )
     return result
 
 
@@ -294,7 +236,7 @@ def select(cases, group: str) -> list:
 
     listing = bool(os.environ.get(COLLECTED_CASES_FILE_ENV))
     nodes = job_nodes()
-    accel = target_accelerator()
+    accel = accelerator.accelerator_type()
     resolved: list[int] = []
 
     def per_node() -> int:
@@ -318,7 +260,6 @@ def select(cases, group: str) -> list:
             dpn,
             nodes,
             group=group,
-            probe_devices=not listing,
         )
         if nodes is not None:
             if isinstance(result, Skip):

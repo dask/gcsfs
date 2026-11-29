@@ -1,154 +1,42 @@
-"""Thin torch.accelerator probe and worker device helpers for subsystem benchmarks.
+"""Execution device selection and worker device helpers for subsystem benchmarks.
 
-Detection runs ``torch.accelerator`` once in a short-lived child process so the
-benchmark parent never initializes CUDA or claims libtpu. Launchers forward the
-result to their children (``child_probe_env``) so ranks do not probe again.
+The device is explicit: ``run.py --device`` (default ``cpu``) exports
+``GCSFS_SUBSYSTEM_DEVICE``. Accelerator launchers (the GKE chart) also set
+``GCSFS_SUBSYSTEM_DEVICES_PER_NODE`` and ``GCSFS_SUBSYSTEM_ACCELERATOR_MODEL``.
+Nothing here initializes CUDA or claims libtpu in the benchmark parent.
 """
 
 from __future__ import annotations
 
 import contextlib
-import functools
-import json
 import os
-import subprocess
-import sys
 from collections.abc import Iterator
 from typing import TYPE_CHECKING
+
+from gcsfs.tests.perf.subsystembenchmarks._common.nodes import int_env
 
 if TYPE_CHECKING:
     import torch
 
 DEVICE_ENV = "GCSFS_SUBSYSTEM_DEVICE"
-DEVICES = ("auto", "cpu", "cuda", "tpu")
+DEVICES = ("cpu", "cuda", "tpu")
+DEVICES_PER_NODE_ENV = "GCSFS_SUBSYSTEM_DEVICES_PER_NODE"
 ACCELERATOR_MODEL_ENV = "GCSFS_SUBSYSTEM_ACCELERATOR_MODEL"
 CHILD_MARKER_ENV = "_GCSFS_SUBSYSTEM_CHILD"
-_PROBED_ACCELERATOR_ENV = "_GCSFS_SUBSYSTEM_PROBED_ACCELERATOR"
 _TORCH_AUTOLOAD_ENV = "TORCH_DEVICE_BACKEND_AUTOLOAD"
-_TPU_ENV_PREFIX = "TORCH_TPU_"
-_PROBE_KINDS = ("cpu", "cuda", "tpu")
-_PROBE_TIMEOUT_S = 60
 CPU_MAX_RANKS = 16
-RAY_RESOURCE_SCALE = 10_000
 
 
 class AcceleratorSetupError(RuntimeError):
     """Raised when explicit accelerator selection cannot be satisfied."""
 
 
-# Requires torch>=2.6 (torch.accelerator); an older accelerator image fails the
-# probe loudly instead of silently benchmarking on CPU.
-_PROBE_SNIPPET = """
-import json
-import torch
-
-acc = torch.accelerator.current_accelerator() if torch.accelerator.is_available() else None
-kind = acc.type if acc is not None and acc.type in ("cuda", "tpu") else "cpu"
-count = torch.accelerator.device_count() if kind != "cpu" else 0
-name = torch.cuda.get_device_name(0) if kind == "cuda" and count else ""
-print(json.dumps({"kind": kind, "count": count, "name": name}))
-""".strip()
-
-
-def _probe_env() -> dict[str, str]:
-    """Return ``os.environ`` without vars that could skew the accelerator probe.
-
-    ``TORCH_DEVICE_BACKEND_AUTOLOAD=0`` would hide TorchTPU, inherited
-    ``TORCH_TPU_*`` launch/slice settings would make TorchTPU wait for peers,
-    and ``_GCSFS_SUBSYSTEM_PROBED_ACCELERATOR`` must not leak into a fresh probe.
-    """
-    return {
-        key: value
-        for key, value in os.environ.items()
-        if key not in (_TORCH_AUTOLOAD_ENV, _PROBED_ACCELERATOR_ENV)
-        and not key.startswith(_TPU_ENV_PREFIX)
-    }
-
-
-def _parse_probe(raw: str) -> tuple[str, int, str]:
-    try:
-        data = json.loads(raw)
-        kind, count, name = str(data["kind"]), int(data["count"]), str(data["name"])
-    except (ValueError, KeyError, TypeError) as exc:
-        raise AcceleratorSetupError(
-            f"invalid accelerator probe result: {raw!r}"
-        ) from exc
-    if kind not in _PROBE_KINDS or count < 0:
-        raise AcceleratorSetupError(f"invalid accelerator probe result: {raw!r}")
-    return kind, count, name
-
-
-def _probe_accelerator() -> tuple[str, int, str]:
-    """Return ``(kind, count, name)`` from the forwarded probe or a child process."""
-    forwarded = os.environ.get(_PROBED_ACCELERATOR_ENV, "").strip()
-    if forwarded:
-        return _parse_probe(forwarded)
-    env = _probe_env()
-    try:
-        proc = subprocess.run(
-            [sys.executable, "-c", _PROBE_SNIPPET],
-            capture_output=True,
-            text=True,
-            timeout=_PROBE_TIMEOUT_S,
-            check=True,
-            env=env,
-        )
-    except (subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
-        stderr = exc.stderr or ""
-        if isinstance(stderr, bytes):
-            stderr = stderr.decode(errors="replace")
-        tail = "\n".join(stderr.strip().splitlines()[-20:])
-        raise AcceleratorSetupError(
-            f"torch.accelerator probe failed ({exc}); stderr tail:\n{tail}"
-        ) from exc
-    lines = [line for line in proc.stdout.splitlines() if line.strip()]
-    if not lines:
-        raise AcceleratorSetupError("torch.accelerator probe printed no result")
-    return _parse_probe(lines[-1])
-
-
-@functools.lru_cache(maxsize=1)
-def _cached_probe() -> tuple[str, int, str]:
-    return _probe_accelerator()
-
-
-@functools.lru_cache(maxsize=8)
-def _resolve_device_kind(requested: str) -> str:
-    if requested == "cpu":
-        return "cpu"
-    kind, count, _ = _cached_probe()
-    if requested == "auto":
-        return kind if count > 0 else "cpu"
-    if kind != requested or count <= 0:
-        raise AcceleratorSetupError(
-            f"{DEVICE_ENV}={requested} but torch.accelerator reported "
-            f"{kind!r} (count={count})"
-        )
-    return requested
-
-
-def reset_cache() -> None:
-    """Forget the cached probe and device resolution, e.g. after changing env."""
-    _cached_probe.cache_clear()
-    _resolve_device_kind.cache_clear()
-
-
 def device_kind() -> str:
-    """Return active device kind ('cpu', 'cuda', or 'tpu'), cached per mode."""
-    requested = os.environ.get(DEVICE_ENV, "").strip() or "auto"
-    if requested not in DEVICES:
-        raise ValueError(f"Unsupported device {requested!r}; expected one of {DEVICES}")
-    return _resolve_device_kind(requested)
-
-
-def child_probe_env(kind: str) -> dict[str, str]:
-    """Return env vars forwarding this process's probe to children running on ``kind``."""
-    if kind == "cpu":
-        # Children pinned to CPU never consult the probe.
-        return {}
-    probed_kind, count, name = _cached_probe()
-    payload = {"kind": probed_kind, "count": count, "name": name}
-    return {_PROBED_ACCELERATOR_ENV: json.dumps(payload)}
+    """Return the execution device kind from ``GCSFS_SUBSYSTEM_DEVICE`` (default cpu)."""
+    kind = os.environ.get(DEVICE_ENV, "").strip() or "cpu"
+    if kind not in DEVICES:
+        raise ValueError(f"Unsupported device {kind!r}; expected one of {DEVICES}")
+    return kind
 
 
 def accelerator_type() -> str:
@@ -158,29 +46,36 @@ def accelerator_type() -> str:
 
 
 def local_device_count() -> int:
-    """Return usable rank capacity on this host."""
+    """Return rank capacity per node.
+
+    ``GCSFS_SUBSYSTEM_DEVICES_PER_NODE`` wins; otherwise CPU uses
+    ``CPU_MAX_RANKS`` and CUDA uses ``torch.cuda.device_count()`` (NVML-based,
+    no CUDA context). TPU requires the explicit setting.
+    """
+    configured = int_env(DEVICES_PER_NODE_ENV)
+    if configured is not None:
+        return configured
     kind = device_kind()
     if kind == "cpu":
         return CPU_MAX_RANKS
-    _, count, _ = _cached_probe()
-    if count <= 0:
-        raise AcceleratorSetupError(f"{kind} accelerator reported 0 devices")
-    return count
+    if kind == "cuda":
+        import torch
+
+        count = torch.cuda.device_count()
+        if count <= 0:
+            raise AcceleratorSetupError("cuda accelerator reported 0 devices")
+        return count
+    raise AcceleratorSetupError(
+        f"--device=tpu needs --devices-per-node (or {DEVICES_PER_NODE_ENV})"
+    )
 
 
 def model_name() -> str:
-    """Return the accelerator model label: GPU name, TPU type, or 'none' on CPU."""
+    """Return the accelerator model label: 'none' on CPU, else the configured model."""
     kind = device_kind()
     if kind == "cpu":
         return "none"
-    override = os.environ.get(ACCELERATOR_MODEL_ENV, "").strip()
-    if override:
-        return override
-    if kind == "tpu":
-        tpu_type = os.environ.get("TPU_ACCELERATOR_TYPE", "").strip()
-        if tpu_type:
-            return tpu_type
-    return _cached_probe()[2] or kind
+    return os.environ.get(ACCELERATOR_MODEL_ENV, "").strip() or kind
 
 
 def backend_name(world_size: int | None = None) -> str:
@@ -264,18 +159,18 @@ def loader_worker_env() -> Iterator[None]:
 
 
 def ray_resources(world_size: int) -> dict:
-    """Return Ray resource kwargs for ``world_size`` tasks/actors on this host."""
+    """Return Ray resource kwargs for one of ``world_size`` tasks/actors on this host.
+
+    Each accelerator task owns one device (Ray counts one TPU per TensorCore).
+    """
     if world_size <= 0:
         raise ValueError(f"world_size must be positive, got {world_size}")
     kind = device_kind()
     if kind == "cpu":
         return {}
     count = local_device_count()
+    if world_size > count:
+        raise ValueError(f"world_size {world_size} exceeds {count} {kind} devices")
     if kind == "tpu":
-        if world_size > count:
-            raise ValueError(f"world_size {world_size} exceeds {count} tpu devices")
-        return {"resources": {"TPU": 1.0}}
-    # Ray tracks fractional GPUs in 1e-4 fixed-point units; integer floor guarantees
-    # world_size * share <= count without floating-point oversubscription.
-    share = min(1.0, ((count * RAY_RESOURCE_SCALE) // world_size) / RAY_RESOURCE_SCALE)
-    return {"num_gpus": share}
+        return {"resources": {"TPU": 1}}
+    return {"num_gpus": 1}
