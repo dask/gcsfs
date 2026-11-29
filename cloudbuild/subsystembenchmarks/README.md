@@ -343,3 +343,125 @@ artifact URI pattern. On every ingestion run, the pipeline:
 `source_uri`, so rerunning ingestion does not append the same artifact twice.
 The complete evolving metric-column inventory lives in
 [`subsystembenchmarks_schema.json`](subsystembenchmarks_schema.json).
+
+## Running on GKE GPU and TPU clusters
+
+Every benchmark group can also run directly on GKE GPU (8×H200 per node) and
+TPU (4 TPU7x chips × 2 TensorCores = 8 devices per node) clusters using the Helm
+chart in [`helm_chart/`](helm_chart/) and the launcher script
+[`scripts/run-gke.sh`](scripts/run-gke.sh). All cluster-specific values
+(context, project, region, zone, placement policy) are passed as flags rather
+than hard-coded in the repository.
+
+### Prerequisites
+
+1. **Tools:** `gcloud`, `kubectl`, `helm` (v3+), and a local Python environment
+   that can collect case node counts (`python3 -m gcsfs.tests.perf.subsystembenchmarks.run --list-node-counts`).
+2. **Cluster credentials:**
+
+   ```bash
+   gcloud container clusters get-credentials <gpu-cluster> \
+     --region <gpu-region> --project <gpu-cluster-project>
+
+   gcloud container clusters get-credentials <tpu-cluster> \
+     --region <tpu-region> --project <tpu-cluster-project>
+   ```
+
+3. **IAM & bucket access:**
+   - **GPU pods:** run with `hostNetwork: false` so GKE Workload Identity binds
+     the namespace's `default` Kubernetes service account. That identity needs
+     bucket create/delete access in `<bucket-project>`, write access to
+     `--results-uri`, `roles/monitoring.viewer` in `<bucket-project>` (for
+     `--require-amplification`), and `roles/storage.objectViewer` on the model
+     weight buckets.
+   - **TPU pods:** run under the cluster's GCE node service account and need
+     bucket create/delete access in `<bucket-project>`, write access to
+     `--results-uri`, `roles/monitoring.viewer` in `<bucket-project>`, and
+     `roles/storage.objectViewer` on the model weight buckets.
+   - Pods run `run.py --preflight` before executing any benchmark case, failing
+     fast with the exact resource if bucket create/delete or model read access
+     is missing.
+
+4. **Source revision:** push the branch or commit you want the pods to clone and
+   pass `--commit <SHA>` (defaults to local `HEAD`).
+
+### Launching with `run-gke.sh`
+
+`run-gke.sh` queries `--list-node-counts` (or `--list-cases` when
+`--max-cases-per-release` is set) for the target group and accelerator, then
+installs one Helm release (JobSet + headless Service) per planned batch (for
+example, 1-node for `world_size <= 8` cases and 2-node SPMD for the 16-rank
+DCP cases).
+
+- **TPU sizing & Kueue rules:** release names are `<= 20` characters
+  (`ssb-<abbr>-<n>n-<4hex>`), JobSet labels set `kueue.x-k8s.io/priority-class`
+  (`medium`, `low`, or `very-low`), and pods set `declared-duration-minutes`
+  (default `180`). At render time the chart enforces
+  `devicesPerNode == tpu.chipsPerNode * tpu.coresPerChip` (default `4 * 2 = 8`
+  for `tpu7x`) and requires `--tpu-placement-policy` for multi-node TPU
+  releases.
+- **Multi-node pod networking:** when `nodes > 1`, the chart exports
+  `GLOO_SOCKET_IFNAME`, `NCCL_SOCKET_IFNAME`, and `NCCL_SOCKET_FAMILY`
+  (defaults `eth0`, `eth0`, `AF_INET`, overridable or clearable via
+  `values.network.*`) along with `GCSFS_SUBSYSTEM_RDZV_PORT` (default `29400`)
+  so dual-stack GKE pods negotiate rendezvous and collectives cleanly over IPv4.
+- **Bucket prefixes:** when `--bucket-prefix` is omitted, each release defaults
+  to `ssb-<gpu|tpu>-<8hex>`.
+
+```bash
+# Dry-run: print rendered helm install commands without scheduling pods
+cloudbuild/subsystembenchmarks/scripts/run-gke.sh \
+  --accelerator gpu \
+  --kube-context <gpu-kube-context> \
+  --project <bucket-project> \
+  --location <gpu-region> \
+  --zone <gpu-zone> \
+  --group checkpointing/pytorch_save \
+  --results-uri gs://<your-results-bucket>/subsystembenchmarks \
+  --dry-run
+
+# Run a group on a GPU cluster (regional buckets)
+cloudbuild/subsystembenchmarks/scripts/run-gke.sh \
+  --accelerator gpu \
+  --kube-context <gpu-kube-context> \
+  --project <bucket-project> \
+  --location <gpu-region> \
+  --zone <gpu-zone> \
+  --group checkpointing/pytorch_save \
+  --bucket-type regional \
+  --results-uri gs://<your-results-bucket>/subsystembenchmarks
+
+# Run a batched TPU checkpoint group with a multi-node placement policy
+cloudbuild/subsystembenchmarks/scripts/run-gke.sh \
+  --accelerator tpu \
+  --kube-context <tpu-kube-context> \
+  --project <bucket-project> \
+  --location <tpu-region> \
+  --zone <tpu-zone> \
+  --tpu-placement-policy <tpu-placement-policy> \
+  --max-cases-per-release 4 \
+  --group checkpointing/pytorch_reshard \
+  --bucket-type regional \
+  --results-uri gs://<your-results-bucket>/subsystembenchmarks
+```
+
+Node 0 uploads `/results` (`results.json` and `results.csv`) whenever
+`results.csv` exists, using the BigQuery ingestion layout:
+
+```text
+<results-uri>/branch=<branch>/<YYYYMMDD>/<run-id>/<release>/<YYYYMMDD-HHMMSS>/
+```
+
+### Cleanup
+
+`run-gke.sh` uninstalls each Helm release (and its JobSet) once it completes,
+fails, or exceeds `--deadline-seconds` (default `16200` s = 270 min), and
+registers an exit/signal trap for interrupted runs. After a hard interrupt or
+pod crash, verify no releases, JobSets, or temporary `ssb-<gpu|tpu>-*` buckets
+remain:
+
+```bash
+helm list --kube-context <context> -n <namespace>
+kubectl --context <context> -n <namespace> get jobsets
+gcloud storage buckets list --project <bucket-project> --filter='name:ssb-*'
+```
