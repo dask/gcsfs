@@ -1118,3 +1118,54 @@ def test_run_managed_works_from_non_main_thread(tmp_path):
             data = json.loads(pid_file.read_text())
             tracked.extend([int(data["leader"]), int(data["grandchild"])])
         _force_kill_pids(tracked)
+
+
+def test_run_json_worker_round_trips_spec_and_result():
+    calls = []
+
+    def _launch(module, argv):
+        calls.append((module, list(argv)))
+        spec_file = argv[argv.index("--spec-file") + 1]
+        result_file = argv[argv.index("--result-file") + 1]
+        assert oct(os.stat(os.path.dirname(spec_file)).st_mode & 0o777) == "0o700"
+        with open(spec_file) as f:
+            spec = json.load(f)
+        with open(result_file, "w") as f:
+            json.dump({"echo": spec, "argv0": argv[0]}, f)
+
+    result = launcher.run_json_worker(
+        _launch, "pkg.worker", ["--op", "save"], {"a": 1}, expect_result=True
+    )
+
+    assert result == {"echo": {"a": 1}, "argv0": "--op"}
+    ((module, argv),) = calls
+    assert module == "pkg.worker"
+    assert argv[:3] == ["--op", "save", "--spec-file"]
+    assert argv[4] == "--result-file"
+    assert not os.path.exists(argv[3])  # temporary files are removed
+
+
+def test_run_json_worker_without_result_or_ranks_returns_none():
+    seen = []
+    assert (
+        launcher.run_json_worker(
+            lambda module, argv: seen.append(argv), "m", ["--op", "x"], {}
+        )
+        is None
+    )
+    assert "--result-file" not in seen[0]
+    # A node with no ranks (run_torchrun returned False) wrote no result.
+    assert (
+        launcher.run_json_worker(
+            lambda module, argv: False, "m", [], {}, expect_result=True
+        )
+        is None
+    )
+
+
+def test_run_json_worker_propagates_launch_failure():
+    def _fail(module, argv):
+        raise RuntimeError("Subprocess exited with status 1")
+
+    with pytest.raises(RuntimeError, match="status 1"):
+        launcher.run_json_worker(_fail, "m", [], {}, expect_result=True)

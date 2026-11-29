@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import contextlib
 import ipaddress
+import json
 import os
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 
 from gcsfs.tests.perf.subsystembenchmarks._common import (
     accelerator,
@@ -281,3 +283,33 @@ def run_subprocess(
         active_nodes=1,
     )
     _run_managed([sys.executable, "-m", module, *args], _launch_env(spec, env))
+
+
+def run_json_worker(
+    launch: Callable[[str, list[str]], bool | None],
+    module: str,
+    args: Sequence[str],
+    spec: Mapping[str, object],
+    *,
+    expect_result: bool = False,
+) -> dict | None:
+    """Run a worker ``module`` that takes its inputs and outputs as JSON files.
+
+    ``spec`` is written to a private temporary ``--spec-file``; ``launch(module,
+    argv)`` (e.g. ``run_subprocess`` or a ``functools.partial`` of ``run_torchrun``)
+    runs the worker with ``argv = [*args, "--spec-file", ...]`` plus
+    ``--result-file`` when ``expect_result``. Returns the parsed result file, or None
+    when no result is expected or ``launch`` returned False (no ranks on this node).
+    """
+    with tempfile.TemporaryDirectory(prefix="ssb-worker-") as tmp_dir:
+        spec_file = os.path.join(tmp_dir, "spec.json")
+        result_file = os.path.join(tmp_dir, "result.json")
+        with open(spec_file, "w", encoding="utf-8") as f:
+            json.dump(spec, f)
+        argv = [*args, "--spec-file", spec_file]
+        if expect_result:
+            argv += ["--result-file", result_file]
+        if launch(module, argv) is False or not expect_result:
+            return None
+        with open(result_file, encoding="utf-8") as f:
+            return json.load(f)
