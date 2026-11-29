@@ -1,10 +1,16 @@
 import json
+import multiprocessing
 import os
+import pathlib
 import signal
 import subprocess
 import sys
+import threading
+import time
 import types
+from collections.abc import Sequence
 
+import psutil
 import pytest
 
 from gcsfs.tests.perf.subsystembenchmarks._common import (
@@ -83,6 +89,7 @@ def capture_popen(monkeypatch):
             return 0
 
     monkeypatch.setattr(subprocess, "Popen", FakePopen)
+    monkeypatch.setattr(os, "killpg", lambda pid, sig: None)
     return calls
 
 
@@ -486,6 +493,8 @@ def test_child_env_skips_probe_subprocess_in_worker(
 
 
 def test_run_managed_raises_runtime_error_with_exit_code(monkeypatch):
+    signals_sent: list[tuple[int, int]] = []
+
     class FailingPopen:
         def __init__(self, cmd, *, env=None, start_new_session=False):
             self.pid = 77777
@@ -494,9 +503,12 @@ def test_run_managed_raises_runtime_error_with_exit_code(monkeypatch):
             return 2
 
     monkeypatch.setattr(subprocess, "Popen", FailingPopen)
+    monkeypatch.setattr(os, "killpg", lambda pid, sig: signals_sent.append((pid, sig)))
 
     with pytest.raises(RuntimeError, match="status 2"):
         launcher._run_managed([sys.executable, "-m", "pkg.worker"], {})
+
+    assert signals_sent == [(77777, signal.SIGTERM), (77777, signal.SIGKILL)]
 
 
 def test_run_torchrun_raises_when_local_nprocs_exceeds_device_count(
@@ -841,3 +853,257 @@ def test_run_torchrun_cpu_only_never_probes_hardware(capture_popen, monkeypatch)
 def test_deleted_legacy_helpers_are_removed():
     assert not hasattr(launcher, "local_nprocs_for_world_size")
     assert not hasattr(accelerator, "single_host_env")
+
+
+_PG_HELPER_SCRIPT = """\
+import json
+import os
+import pathlib
+import signal
+import subprocess
+import sys
+import time
+
+pid_file = pathlib.Path(sys.argv[1])
+mode = sys.argv[2]
+gc_ready = pid_file.with_suffix(".gc_ready")
+
+gc_ignore_term = mode in ("gc_ignores_term", "both_ignore_term")
+leader_ignore_term = mode == "both_ignore_term"
+
+if leader_ignore_term:
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+
+gc_code = (
+    "import pathlib, signal, sys, time\\n"
+    + ("signal.signal(signal.SIGTERM, signal.SIG_IGN)\\n" if gc_ignore_term else "")
+    + "pathlib.Path(sys.argv[1]).write_text('ready')\\n"
+    + "time.sleep(60)\\n"
+)
+gc = subprocess.Popen(
+    [sys.executable, "-c", gc_code, str(gc_ready)],
+    stdin=subprocess.DEVNULL,
+    stdout=subprocess.DEVNULL,
+    stderr=subprocess.DEVNULL,
+)
+
+deadline = time.monotonic() + 10.0
+while not gc_ready.exists():
+    if time.monotonic() > deadline:
+        raise RuntimeError("grandchild did not become ready")
+    time.sleep(0.02)
+
+payload = {"leader": os.getpid(), "grandchild": gc.pid}
+print(f"{payload['leader']} {payload['grandchild']}", flush=True)
+tmp = pid_file.with_suffix(".tmp")
+tmp.write_text(json.dumps(payload))
+tmp.replace(pid_file)
+
+if mode == "exit_nonzero":
+    sys.exit(1)
+if mode == "exit_zero":
+    sys.exit(0)
+time.sleep(60)
+"""
+
+
+def _mp_run_managed(cmd: list[str], env: dict[str, str], result_file: str) -> None:
+    prev_sigterm = signal.getsignal(signal.SIGTERM)
+    outcome = "ok"
+    try:
+        launcher._run_managed(cmd, env)
+    except BaseException as exc:
+        outcome = type(exc).__name__
+    restored = signal.getsignal(signal.SIGTERM) == prev_sigterm
+    pathlib.Path(result_file).write_text(
+        json.dumps({"outcome": outcome, "sigterm_restored": restored})
+    )
+
+
+def _write_pg_helper(tmp_path: pathlib.Path) -> pathlib.Path:
+    helper = tmp_path / "pg_helper.py"
+    helper.write_text(_PG_HELPER_SCRIPT)
+    return helper
+
+
+def _wait_pid_file(pid_file: pathlib.Path, timeout: float = 10.0) -> tuple[int, int]:
+    deadline = time.monotonic() + timeout
+    while not pid_file.exists():
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"Timed out waiting for {pid_file}")
+        time.sleep(0.02)
+    data = json.loads(pid_file.read_text())
+    return int(data["leader"]), int(data["grandchild"])
+
+
+def _wait_pids_gone(pids: Sequence[int], timeout: float) -> list[int]:
+    deadline = time.monotonic() + timeout
+    while True:
+        alive = [pid for pid in pids if psutil.pid_exists(pid)]
+        if not alive or time.monotonic() >= deadline:
+            return alive
+        time.sleep(0.05)
+
+
+def _force_kill_pids(pids: Sequence[int]) -> None:
+    for pid in pids:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+
+def _spawn_managed_parent(
+    tmp_path: pathlib.Path, mode: str
+) -> tuple[multiprocessing.Process, pathlib.Path, pathlib.Path]:
+    helper = _write_pg_helper(tmp_path)
+    pid_file = tmp_path / "pids.json"
+    result_file = tmp_path / "result.json"
+    cmd = [sys.executable, str(helper), str(pid_file), mode]
+    ctx = multiprocessing.get_context("spawn")
+    parent = ctx.Process(
+        target=_mp_run_managed,
+        args=(cmd, dict(os.environ), str(result_file)),
+    )
+    parent.start()
+    return parent, pid_file, result_file
+
+
+@pytest.mark.timeout(60)
+def test_sigterm_to_parent_kills_process_group(tmp_path):
+    parent, pid_file, result_file = _spawn_managed_parent(tmp_path, "normal")
+    tracked: list[int] = []
+    try:
+        leader_pid, gc_pid = _wait_pid_file(pid_file)
+        tracked.extend([leader_pid, gc_pid])
+        assert psutil.pid_exists(leader_pid)
+        assert psutil.pid_exists(gc_pid)
+
+        assert parent.pid is not None
+        os.kill(parent.pid, signal.SIGTERM)
+        deadline = time.monotonic() + 15.0
+        parent.join(timeout=max(0.0, deadline - time.monotonic()))
+        assert not parent.is_alive()
+
+        survivors = _wait_pids_gone(
+            [leader_pid, gc_pid], timeout=max(0.0, deadline - time.monotonic())
+        )
+        assert survivors == []
+        assert result_file.exists()
+        result = json.loads(result_file.read_text())
+        assert result["outcome"] == "KeyboardInterrupt"
+        assert result["sigterm_restored"] is True
+    finally:
+        if parent.is_alive():
+            parent.kill()
+        parent.join(timeout=5)
+        _force_kill_pids(tracked)
+
+
+@pytest.mark.timeout(60)
+def test_grandchild_ignoring_sigterm_is_killed(tmp_path):
+    parent, pid_file, result_file = _spawn_managed_parent(tmp_path, "gc_ignores_term")
+    tracked: list[int] = []
+    try:
+        leader_pid, gc_pid = _wait_pid_file(pid_file)
+        tracked.extend([leader_pid, gc_pid])
+        assert psutil.pid_exists(leader_pid)
+        assert psutil.pid_exists(gc_pid)
+
+        assert parent.pid is not None
+        os.kill(parent.pid, signal.SIGINT)
+        parent.join(timeout=15)
+        assert not parent.is_alive()
+
+        survivors = _wait_pids_gone([leader_pid, gc_pid], timeout=2.0)
+        assert survivors == []
+        result = json.loads(result_file.read_text())
+        assert result["outcome"] == "KeyboardInterrupt"
+        assert result["sigterm_restored"] is True
+    finally:
+        if parent.is_alive():
+            parent.kill()
+        parent.join(timeout=5)
+        _force_kill_pids(tracked)
+
+
+@pytest.mark.timeout(60)
+def test_second_interrupt_during_grace_still_kills(tmp_path):
+    parent, pid_file, result_file = _spawn_managed_parent(tmp_path, "both_ignore_term")
+    tracked: list[int] = []
+    try:
+        leader_pid, gc_pid = _wait_pid_file(pid_file)
+        tracked.extend([leader_pid, gc_pid])
+        assert psutil.pid_exists(leader_pid)
+        assert psutil.pid_exists(gc_pid)
+
+        assert parent.pid is not None
+        os.kill(parent.pid, signal.SIGINT)
+        time.sleep(1.0)
+        os.kill(parent.pid, signal.SIGINT)
+
+        parent.join(timeout=25)
+        assert not parent.is_alive()
+
+        survivors = _wait_pids_gone([leader_pid, gc_pid], timeout=2.0)
+        assert survivors == []
+        result = json.loads(result_file.read_text())
+        assert result["outcome"] == "KeyboardInterrupt"
+        assert result["sigterm_restored"] is True
+    finally:
+        if parent.is_alive():
+            parent.kill()
+        parent.join(timeout=5)
+        _force_kill_pids(tracked)
+
+
+@pytest.mark.timeout(60)
+def test_nonzero_exit_kills_leftover_group(tmp_path):
+    helper = _write_pg_helper(tmp_path)
+    pid_file = tmp_path / "pids.json"
+    cmd = [sys.executable, str(helper), str(pid_file), "exit_nonzero"]
+    tracked: list[int] = []
+    try:
+        with pytest.raises(RuntimeError, match="status 1"):
+            launcher._run_managed(cmd, dict(os.environ))
+        leader_pid, gc_pid = _wait_pid_file(pid_file, timeout=2.0)
+        tracked.extend([leader_pid, gc_pid])
+        survivors = _wait_pids_gone([leader_pid, gc_pid], timeout=2.0)
+        assert survivors == []
+    finally:
+        if not tracked and pid_file.exists():
+            data = json.loads(pid_file.read_text())
+            tracked.extend([int(data["leader"]), int(data["grandchild"])])
+        _force_kill_pids(tracked)
+
+
+@pytest.mark.timeout(60)
+def test_run_managed_works_from_non_main_thread(tmp_path):
+    helper = _write_pg_helper(tmp_path)
+    pid_file = tmp_path / "pids.json"
+    cmd = [sys.executable, str(helper), str(pid_file), "exit_zero"]
+    errors: list[BaseException] = []
+    tracked: list[int] = []
+
+    def _worker() -> None:
+        try:
+            launcher._run_managed(cmd, dict(os.environ))
+        except BaseException as exc:
+            errors.append(exc)
+
+    thread = threading.Thread(target=_worker)
+    try:
+        thread.start()
+        thread.join(timeout=15)
+        assert not thread.is_alive()
+        assert errors == []
+        assert pid_file.exists()
+        leader_pid, gc_pid = _wait_pid_file(pid_file, timeout=2.0)
+        tracked.extend([leader_pid, gc_pid])
+        survivors = _wait_pids_gone([leader_pid, gc_pid], timeout=2.0)
+        assert survivors == []
+    finally:
+        if not tracked and pid_file.exists():
+            data = json.loads(pid_file.read_text())
+            tracked.extend([int(data["leader"]), int(data["grandchild"])])
+        _force_kill_pids(tracked)

@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import contextlib
 import ipaddress
 import os
 import signal
 import subprocess
 import sys
-from collections.abc import Mapping, Sequence
+import threading
+from collections.abc import Iterator, Mapping, Sequence
 
 from gcsfs.tests.perf.subsystembenchmarks._common import (
     accelerator,
@@ -27,6 +29,7 @@ RDZV_READ_TIMEOUT_S = 7200
 RDZV_JOIN_TIMEOUT_S = 7200
 
 _TPU_TORCHRUN_MODULE = "gcsfs.tests.perf.subsystembenchmarks._common._tpu_torchrun"
+_SHUTDOWN_GRACE_S = 10
 
 _rdzv_step = 0
 
@@ -91,25 +94,70 @@ def _launch_env(
     return resolved
 
 
-def _run_managed(cmd: Sequence[str], env: Mapping[str, str]) -> None:
-    proc = subprocess.Popen(cmd, env=dict(env), start_new_session=True)
+def _killpg_quiet(pgid: int, sig: signal.Signals) -> None:
     try:
-        rc = proc.wait()
-    except BaseException:
+        os.killpg(pgid, sig)
+    except ProcessLookupError:
+        pass
+
+
+def _terminate_process_group(proc: subprocess.Popen[bytes], pgid: int) -> None:
+    _killpg_quiet(pgid, signal.SIGTERM)
+    try:
+        proc.wait(timeout=_SHUTDOWN_GRACE_S)
+    except subprocess.TimeoutExpired:
+        pass
+    finally:
+        _killpg_quiet(pgid, signal.SIGKILL)
+        proc.wait()
+
+
+@contextlib.contextmanager
+def _owned_process_group(
+    cmd: Sequence[str], env: Mapping[str, str]
+) -> Iterator[subprocess.Popen[bytes]]:
+    """Spawn ``cmd`` in a new session and tear down its process group on exit.
+
+    On the main thread, temporarily translates ``SIGTERM`` into
+    ``KeyboardInterrupt`` so parent termination cleans up the child session
+    instead of orphaning it; off the main thread, skips signal installation
+    (forbidden by Python) while still guaranteeing process-group teardown.
+    """
+    is_main = threading.current_thread() is threading.main_thread()
+    prev_sigterm = None
+    proc: subprocess.Popen[bytes] | None = None
+    pgid: int | None = None
+    try:
+        if is_main:
+
+            def _handle_sigterm(signum: int, frame: object) -> None:
+                raise KeyboardInterrupt
+
+            prev_sigterm = signal.signal(signal.SIGTERM, _handle_sigterm)
+
+        proc = subprocess.Popen(cmd, env=dict(env), start_new_session=True)
+        pgid = proc.pid
+        yield proc
+    finally:
+        old_mask = signal.pthread_sigmask(
+            signal.SIG_BLOCK, {signal.SIGINT, signal.SIGTERM}
+        )
         try:
-            os.killpg(proc.pid, signal.SIGTERM)
-        except ProcessLookupError:
-            pass
-        else:
             try:
-                proc.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                try:
-                    os.killpg(proc.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
-                proc.wait()
-        raise
+                if proc is not None:
+                    _terminate_process_group(
+                        proc, pgid if pgid is not None else proc.pid
+                    )
+            finally:
+                if is_main and prev_sigterm is not None:
+                    signal.signal(signal.SIGTERM, prev_sigterm)
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
+
+
+def _run_managed(cmd: Sequence[str], env: Mapping[str, str]) -> None:
+    with _owned_process_group(cmd, env) as proc:
+        rc = proc.wait()
     if rc != 0:
         raise RuntimeError(f"Subprocess exited with status {rc}: {' '.join(cmd)}")
 
