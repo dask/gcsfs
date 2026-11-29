@@ -1,5 +1,7 @@
 import contextlib
 import json
+import pathlib
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -18,6 +20,7 @@ from gcsfs.tests.perf.subsystembenchmarks.checkpointing.pytorch.layout import ( 
 )
 from gcsfs.tests.perf.subsystembenchmarks.checkpointing.pytorch.tests.tiny import (  # noqa: E402
     make_params,
+    run_test_ranks,
 )
 
 
@@ -152,3 +155,31 @@ def test_rank_session_skips_set_num_threads_on_accelerator(monkeypatch):
         assert device == torch.device("cuda", 0)
     assert calls.destroyed == 1
     assert calls.threads == []
+
+
+def _fail_rank_in_reverse_order(rank, world_size, port, prefix, params, q):
+    del port, params, q
+    marker_dir = pathlib.Path(prefix)
+    if rank < world_size - 1:
+        next_marker = marker_dir / f"rank-{rank + 1}"
+        deadline = time.monotonic() + 10.0
+        while not next_marker.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        time.sleep(0.05)
+    (marker_dir / f"rank-{rank}").write_text("done")
+    raise ValueError(f"boom-rank-{rank}")
+
+
+def test_run_test_ranks_drains_all_errors_sorted_by_rank(tmp_path):
+    with pytest.raises(RuntimeError) as exc_info:
+        run_test_ranks(
+            str(tmp_path), make_params(world_size=3), _fail_rank_in_reverse_order, 3
+        )
+
+    msg = str(exc_info.value)
+    positions = []
+    for rank in range(3):
+        header = f"rank {rank} raised ValueError: boom-rank-{rank}"
+        assert header in msg
+        positions.append(msg.index(header))
+    assert positions == sorted(positions)

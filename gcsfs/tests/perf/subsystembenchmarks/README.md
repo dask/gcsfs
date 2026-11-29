@@ -99,7 +99,9 @@ ends.
   - `pytorch_load` (same layout) and `pytorch_reshard` (`source` → target
     layout) write a real-weight fp32 + random AdamW checkpoint in `setup()`,
     then time `torch.distributed.checkpoint.load()` via `FsspecReader`.
-  - `pytorch_lightning` times `trainer.strategy.load_checkpoint()`.
+  - `pytorch_lightning` times `trainer.strategy.load_checkpoint()` plus
+    restoring model weights and optimizer state (`load_model_state_dict()` /
+    `load_optimizer_state_dict()`).
   - `ray_pytorch` times the download plus loading the state into the model.
 
 **Read amplification**
@@ -113,9 +115,11 @@ served (`ReadObject`/`BidiReadObject`) from each case bucket.
   `model_parallel_full`, every rank reads the whole checkpoint. The ratio does
   not account for this.
 
-The monitoring window covers the driver run: all rounds plus dataset build or
-model setup. It excludes the corpus upload and the untimed setup checkpoint.
-It is widened to Cloud Monitoring's 60-second grid.
+The monitoring window covers the driver run (all rounds plus dataset build or
+model setup, except `checkpointing/pytorch_{save,load,reshard}`, whose rank-0
+worker windows tightly around the timed rounds after model setup and warm-up).
+It excludes the corpus upload, model staging, and the untimed setup checkpoint,
+and is widened to Cloud Monitoring's 60-second grid.
 
 ## Configuration
 
@@ -197,18 +201,25 @@ For checkpointing groups:
   `checkpointing/pytorch_{save,load,reshard}`).
 - All checkpointing groups stage a `gs://` model during `setup()` (via
   `checkpointing/model_staging.py`): it is downloaded once per host into
-  `$GCSFS_SUBSYSTEM_MODEL_CACHE_DIR` (default: the system temp dir, such as
-  `/tmp`) as `<name>-<hash of bucket/path>`, unless its `*.safetensors`
-  weights are already there. Concurrent cases share it through a lock file.
-
+  `$GCSFS_SUBSYSTEM_MODEL_CACHE_DIR` (default:
+  `~/.cache/gcsfs-subsystembenchmarks`, created `0o700` and owner-checked,
+  rejecting symlinks and non-directories) as `<name>-<hash of bucket/path>`,
+  unless its `*.safetensors` weights are already there. Concurrent cases on the
+  same host share an exclusive `0o600` lock file covering both staging and DCP
+  `.canonical.safetensors` generation.
 - For `checkpointing/pytorch_{save,load,reshard}`, `--model-id` accepts a
   `gs://` URI or a local directory containing `*.safetensors`;
   `checkpointing/pytorch_lightning` and `checkpointing/ray_pytorch` also accept
-  a Hugging Face repo ID. Variants that pin their own `model_id` (the OLMoE
+  a Hugging Face repo ID (`gs://` models are loaded with
+  `local_files_only=True`). Variants that pin their own `model_id` (the OLMoE
   rows in `checkpointing/pytorch_{save,load,reshard}`) are skipped while
   `--model-id` is set, so the override runs exactly the model you asked for.
-- On a CUDA host, `checkpointing/pytorch_{save,load,reshard}` rank capacity
-  equals `torch.cuda.device_count()`, so `ws16` rows skip on an 8-GPU host.
+- On GPU and TPU hosts, single-node rank capacity for all checkpointing groups
+  equals the host's device count (so `ws16` rows skip on an 8-device single host
+  unless `checkpointing/pytorch_{save,load,reshard}` is launched across nodes
+  with `--nodes`). On CUDA hosts, `checkpointing/pytorch_lightning` runs
+  `single` strategy cases in an isolated subprocess (while CPU `single` stays
+  in-process) so the pytest parent never retains a CUDA context.
 - These groups need a very large-memory host. A code comment in
   `checkpointing/checkpoint_case.py` targets a 732 GB VM.
 

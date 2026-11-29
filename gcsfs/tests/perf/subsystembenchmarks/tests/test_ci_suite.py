@@ -217,7 +217,14 @@ def test_run_ci_gives_each_case_its_own_port_block():
 
 
 def test_run_ci_is_valid_bash():
-    subprocess.run(["bash", "-n", _RUN_CI], check=True)
+    subprocess.run(["bash", "-n", _RUN_CI], check=True, timeout=30)
+
+
+def test_setup_sh_is_valid_bash():
+    setup_path = os.path.join(
+        _REPO_ROOT, "cloudbuild", "subsystembenchmarks", "scripts", "setup.sh"
+    )
+    subprocess.run(["bash", "-n", setup_path], check=True, timeout=30)
 
 
 _CLOUDBUILD = os.path.join(

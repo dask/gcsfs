@@ -79,6 +79,7 @@ def _rank_entry(target_fn, rank, world_size, port, prefix, params, q, err_q):
 def run_test_ranks(prefix, params, target_fn, world_size: int) -> None:
     """Run ``target_fn`` across ``world_size`` spawned CPU test processes."""
     import multiprocessing as mp
+    import queue
 
     from gcsfs.tests.perf.subsystembenchmarks.checkpointing._dist import (
         find_free_port,
@@ -108,9 +109,19 @@ def run_test_ranks(prefix, params, target_fn, world_size: int) -> None:
             p.join(timeout=5)
         raise
 
-    if not err_q.empty():
-        rank, exc_type, exc_msg, tb = err_q.get()
-        raise RuntimeError(f"rank {rank} raised {exc_type}: {exc_msg}\n{tb}")
+    errors = []
+    while True:
+        try:
+            errors.append(err_q.get_nowait())
+        except queue.Empty:
+            break
+    if errors:
+        errors.sort(key=lambda item: item[0])
+        details = "\n\n".join(
+            f"rank {rank} raised {exc_type}: {exc_msg}\n{tb}"
+            for rank, exc_type, exc_msg, tb in errors
+        )
+        raise RuntimeError(details)
     failed = [p for p in procs if p.exitcode != 0]
     if failed:
         raise RuntimeError(
