@@ -17,6 +17,7 @@ import pyarrow.parquet as pq  # noqa: E402
 
 from gcsfs.tests.perf.subsystembenchmarks._common import (  # noqa: E402
     accelerator,
+    child_env,
     launcher,
 )
 from gcsfs.tests.perf.subsystembenchmarks.dataloading.driver import (  # noqa: E402
@@ -247,11 +248,14 @@ def test_feature_columns_skip_the_accelerator(
 
 
 class _FakeActor:
-    def __init__(self, log, rank, world_size, source, opts, fail_consume=False):
+    def __init__(
+        self, log, rank, world_size, source, opts, rank_env, fail_consume=False
+    ):
         self.log = log
         self.rank = rank
         self.fail_consume = fail_consume
         log["inits"].append((rank, world_size, source, opts))
+        log["rank_envs"].append(dict(rank_env))
 
     class _Method:
         def __init__(self, fn):
@@ -280,6 +284,7 @@ def fake_tpu_actors(monkeypatch):
     """Simulated TPU host whose _ShardConsumer actors run in-process."""
     log = {
         "inits": [],
+        "rank_envs": [],
         "ready": [],
         "consume": [],
         "killed": [],
@@ -289,13 +294,14 @@ def fake_tpu_actors(monkeypatch):
     class _ConsumerCls:
         def options(self, **opts):
             class _Bound:
-                def remote(self, rank, world_size, params, source):
+                def remote(self, rank, world_size, params, source, rank_env):
                     return _FakeActor(
                         log,
                         rank,
                         world_size,
                         source,
                         opts,
+                        rank_env,
                         fail_consume=log["fail_consume"],
                     )
 
@@ -330,7 +336,12 @@ class _CountingDataset:
         return self._dataset.streaming_split(n, equal=equal)
 
 
-def test_tpu_multi_rank_gives_each_actor_its_split_once(fake_tpu_actors):
+def test_tpu_multi_rank_gives_each_actor_its_split_once(fake_tpu_actors, monkeypatch):
+    monkeypatch.setenv(child_env.CHILD_MARKER_ENV, "1")
+    monkeypatch.setenv("MASTER_ADDR", "localhost")
+    monkeypatch.setenv("MASTER_PORT", "21000")
+    monkeypatch.setenv("TORCH_TPU_TOPOLOGY", "2x2")
+    monkeypatch.setenv("TORCH_TPU_SLICEBUILDER_ADDRESSES", "localhost:30001")
     dataset = _CountingDataset()
     params = _params(split_by_node=True, world_size=4, rounds=2)
 
@@ -339,6 +350,19 @@ def test_tpu_multi_rank_gives_each_actor_its_split_once(fake_tpu_actors):
     assert dataset.split_calls == 1
     assert fake_tpu_actors["inits"] == [
         (r, 4, f"split-{r}", {"resources": {"TPU": 1.0}}) for r in range(4)
+    ]
+    assert fake_tpu_actors["rank_envs"] == [
+        {
+            child_env.CHILD_MARKER_ENV: "1",
+            "MASTER_ADDR": "localhost",
+            "MASTER_PORT": "21000",
+            "TORCH_TPU_TOPOLOGY": "2x2",
+            "TORCH_TPU_SLICEBUILDER_ADDRESSES": "localhost:30001",
+            "RANK": str(r),
+            "LOCAL_RANK": str(r),
+            "WORLD_SIZE": "4",
+        }
+        for r in range(4)
     ]
     assert fake_tpu_actors["ready"] == [0, 1, 2, 3]
     assert len(fake_tpu_actors["consume"]) == 8
@@ -361,36 +385,82 @@ def test_tpu_multi_rank_kills_actors_on_consume_failure(fake_tpu_actors):
 def test_tpu_single_rank_gives_the_actor_its_dataset_once(fake_tpu_actors, monkeypatch):
     parent_binds = []
     monkeypatch.setattr(driver.device_lib, "rank_device", parent_binds.append)
+    monkeypatch.setenv(child_env.CHILD_MARKER_ENV, "1")
     params = _params(split_by_node=False, world_size=1, rounds=2)
 
     durations, rows, _ = driver.run_single_rank("fake-ds", params)
 
     assert parent_binds == []
     assert fake_tpu_actors["inits"] == [(0, 1, "fake-ds", {"resources": {"TPU": 1.0}})]
+    assert fake_tpu_actors["rank_envs"] == [{child_env.CHILD_MARKER_ENV: "1"}]
+    assert "WORLD_SIZE" not in fake_tpu_actors["rank_envs"][0]
     assert fake_tpu_actors["consume"] == [(0, None), (0, None)]
     assert rows == [5, 5]
     assert len(durations) == 2 and all(d > 0 for d in durations)
     assert fake_tpu_actors["killed"] == [(0, True)]
 
 
-def test_shard_consumer_binds_tpu_rank_with_world_size(monkeypatch):
-    monkeypatch.setattr(accelerator, "device_kind", lambda: "tpu")
-    bound = []
-    monkeypatch.setattr(
-        accelerator,
-        "bind_rank",
-        lambda local_rank, *, global_rank=None, world_size=None: bound.append(
-            (local_rank, global_rank, world_size)
-        )
-        or FAKE_GPU,
-    )
-    consumer_cls = driver._ShardConsumer.__ray_metadata__.modified_class
-    params = _params(split_by_node=True, world_size=4)
+def test_shard_consumer_assigns_rank_env_over_inherited(monkeypatch):
+    monkeypatch.setenv("RANK", "0")
+    monkeypatch.setenv("LOCAL_RANK", "0")
+    monkeypatch.setenv("WORLD_SIZE", "1")
+    observed = []
 
-    consumer = consumer_cls(2, 4, params, "split-2")
+    def fake_rank_device(rank):
+        observed.append(
+            (
+                rank,
+                os.environ.get("RANK"),
+                os.environ.get("LOCAL_RANK"),
+                os.environ.get("WORLD_SIZE"),
+                os.environ.get("MASTER_ADDR"),
+                os.environ.get("MASTER_PORT"),
+                os.environ.get("TORCH_TPU_TOPOLOGY"),
+            )
+        )
+        return FAKE_GPU
+
+    monkeypatch.setattr(driver.device_lib, "rank_device", fake_rank_device)
+    consumer_cls = driver._ShardConsumer.__ray_metadata__.modified_class
+    params = _params(split_by_node=True, world_size=2)
+
+    consumer = consumer_cls(
+        1,
+        2,
+        params,
+        "split-1",
+        rank_env={
+            "RANK": "1",
+            "LOCAL_RANK": "1",
+            "WORLD_SIZE": "2",
+            "MASTER_ADDR": "localhost",
+            "MASTER_PORT": "21000",
+            "TORCH_TPU_TOPOLOGY": "2x1",
+        },
+    )
 
     assert consumer._device == FAKE_GPU
-    assert bound == [(2, 2, 4)]
+    assert observed == [(1, "1", "1", "2", "localhost", "21000", "2x1")]
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [driver.ray.exceptions.RayError("actor 0 died"), RuntimeError("rpc error")],
+    ids=["ray-error", "runtime-error"],
+)
+def test_kill_actors_continues_after_error(monkeypatch, exc):
+    killed = []
+
+    def fake_kill(actor, *, no_restart=True):
+        killed.append((actor, no_restart))
+        if actor == "actor-0":
+            raise exc
+
+    monkeypatch.setattr(driver.ray, "kill", fake_kill)
+
+    driver._kill_actors(["actor-0", "actor-1"])
+
+    assert killed == [("actor-0", True), ("actor-1", True)]
 
 
 def _write_labeled_shards(root, count):
@@ -500,26 +570,34 @@ def test_shuffled_rounds_read_files_in_a_new_order(
 
 
 @pytest.mark.parametrize(
-    "overrides",
+    "overrides, expected_cpu_only",
     [
-        dict(split_by_node=True, world_size=4),
-        dict(split_by_node=False, world_size=1),
+        (dict(split_by_node=True, world_size=4), False),
+        (dict(split_by_node=False, world_size=1), False),
+        (dict(split_by_node=True, world_size=4, **_FEATURES), True),
     ],
-    ids=["tpu-multi", "tpu-single"],
+    ids=["tpu-multi", "tpu-single", "tpu-features"],
 )
-def test_run_read_on_tpu_delegates_to_isolated_subprocess(monkeypatch, overrides):
+def test_run_read_on_tpu_delegates_to_isolated_subprocess(
+    monkeypatch, overrides, expected_cpu_only
+):
     monkeypatch.setattr(accelerator, "device_kind", lambda: "tpu")
     ensured = []
     launched = []
 
     monkeypatch.setattr(driver, "ensure_ray_initialized", lambda: ensured.append(True))
+    monkeypatch.setattr(
+        driver,
+        "_run_read_in_process",
+        lambda *a, **kw: pytest.fail("isolated run must not execute in-process"),
+    )
 
-    def fake_run_subprocess(module, args, *, env=None):
+    def fake_run_subprocess(module, args, *, env=None, cpu_only=False):
         spec_file = args[args.index("--spec-file") + 1]
         result_file = args[args.index("--result-file") + 1]
         with open(spec_file, encoding="utf-8") as f:
             spec = json.load(f)
-        launched.append((module, spec, env))
+        launched.append((module, spec, env, cpu_only))
         with open(result_file, "w", encoding="utf-8") as f:
             json.dump(
                 {
@@ -533,13 +611,13 @@ def test_run_read_on_tpu_delegates_to_isolated_subprocess(monkeypatch, overrides
 
     monkeypatch.setattr(launcher, "run_subprocess", fake_run_subprocess)
 
-    result = driver.RayDataReadDriver().run_read(
-        "gs://b/p/", _params(**overrides), manifest=None
-    )
+    params = _params(**overrides)
+    result = driver.RayDataReadDriver().run_read("gs://b/p/", params, manifest=None)
 
+    assert params.host_only() is expected_cpu_only
     assert ensured == []
     assert len(launched) == 1
-    module, spec, env = launched[0]
+    module, spec, env, cpu_only = launched[0]
     assert (
         module
         == "gcsfs.tests.perf.subsystembenchmarks.dataloading.ray_data.read._worker"
@@ -547,58 +625,88 @@ def test_run_read_on_tpu_delegates_to_isolated_subprocess(monkeypatch, overrides
     assert spec["prefix"] == "gs://b/p/"
     assert spec["params"]["world_size"] == overrides["world_size"]
     assert env is None
+    assert cpu_only is expected_cpu_only
     assert result == ReadResult([1.5, 1.25], [20, 20], 0.2, 0.4)
 
 
-def test_run_read_on_tpu_with_features_stays_in_process(monkeypatch):
-    monkeypatch.setattr(accelerator, "device_kind", lambda: "tpu")
-    ensured, launched = [], []
+@pytest.mark.parametrize("kind", ["cpu", "cuda", "tpu"])
+@pytest.mark.parametrize("has_features", [False, True], ids=["tensors", "features"])
+def test_run_read_isolates_every_non_cpu_run(monkeypatch, kind, has_features):
+    monkeypatch.setattr(accelerator, "device_kind", lambda: kind)
+    ensured, isolated, in_process = [], [], []
     monkeypatch.setattr(driver, "ensure_ray_initialized", lambda: ensured.append(True))
     monkeypatch.setattr(
-        launcher, "run_subprocess", lambda *a, **kw: launched.append((a, kw))
+        driver,
+        "_run_read_isolated",
+        lambda prefix, params: isolated.append((prefix, params))
+        or ReadResult([1.0], [20], 0.1, 0.2),
     )
     monkeypatch.setattr(
         driver,
         "_run_read_in_process",
-        lambda prefix, params: ReadResult([1.0], [20], 0.1, 0.2),
+        lambda prefix, params: in_process.append((prefix, params))
+        or ReadResult([1.0], [20], 0.1, 0.2),
     )
 
-    result = driver.RayDataReadDriver().run_read(
-        "gs://b/p/", _params(split_by_node=True, world_size=4, **_FEATURES), None
-    )
+    overrides = dict(split_by_node=True, world_size=4)
+    if has_features:
+        overrides.update(_FEATURES)
+    params = _params(**overrides)
 
-    assert ensured == [True]
-    assert launched == []
+    result = driver.RayDataReadDriver().run_read("gs://b/p/", params, manifest=None)
+
+    assert params.host_only() is has_features
     assert result.rows_per_epoch == [20]
+    if kind == "cpu":
+        assert ensured == [True]
+        assert in_process == [("gs://b/p/", params)]
+        assert isolated == []
+    else:
+        assert ensured == []
+        assert in_process == []
+        assert isolated == [("gs://b/p/", params)]
 
 
-def test_worker_multi_rank_tpu_sets_launch_env_before_ray_init_and_shuts_down(
+def _install_fake_tpu_distributed(monkeypatch, fn):
+    fake_tpu_dist = types.ModuleType("torch.tpu.distributed")
+    fake_tpu_dist.set_tpu_launch_env = fn
+    fake_tpu = types.ModuleType("torch.tpu")
+    fake_tpu.distributed = fake_tpu_dist
+    monkeypatch.setitem(sys.modules, "torch.tpu", fake_tpu)
+    monkeypatch.setitem(sys.modules, "torch.tpu.distributed", fake_tpu_dist)
+    monkeypatch.setattr(torch, "tpu", fake_tpu, raising=False)
+
+
+def test_worker_multi_rank_tpu_sets_launch_env_after_ray_init_and_shuts_down(
     tmp_path, monkeypatch
 ):
     from gcsfs.tests.perf.subsystembenchmarks.dataloading.ray_data.read import _worker
 
     monkeypatch.setattr(accelerator, "device_kind", lambda: "tpu")
     monkeypatch.setattr(accelerator, "local_device_count", lambda: 8)
+    monkeypatch.setenv(
+        accelerator._PROBED_ACCELERATOR_ENV,
+        json.dumps({"kind": "tpu", "count": 8, "name": ""}),
+    )
     monkeypatch.delenv("RAY_EXPERIMENTAL_NOSET_TPU_VISIBLE_CHIPS", raising=False)
 
     events = []
 
-    def fake_set_tpu_launch_env(*, nproc_per_node):
+    def fake_set_tpu_launch_env(*, nnodes, nproc_per_node):
+        os.environ["TORCH_TPU_TOPOLOGY"] = "2x2"
+        os.environ["TORCH_TPU_SLICEBUILDER_ADDRESSES"] = "localhost:30001"
         events.append(
             (
                 "set_tpu_launch_env",
+                nnodes,
                 nproc_per_node,
                 os.environ.get("RAY_EXPERIMENTAL_NOSET_TPU_VISIBLE_CHIPS"),
+                os.environ.get("MASTER_ADDR"),
+                bool(os.environ.get("MASTER_PORT")),
             )
         )
 
-    fake_tpu_dist = types.ModuleType("torch.tpu.distributed")
-    fake_tpu_dist.set_tpu_launch_env = fake_set_tpu_launch_env
-    fake_tpu = types.ModuleType("torch.tpu")
-    fake_tpu.distributed = fake_tpu_dist
-    monkeypatch.setitem(sys.modules, "torch.tpu", fake_tpu)
-    monkeypatch.setitem(sys.modules, "torch.tpu.distributed", fake_tpu_dist)
-    monkeypatch.setattr(torch, "tpu", fake_tpu, raising=False)
+    _install_fake_tpu_distributed(monkeypatch, fake_set_tpu_launch_env)
 
     initialized = {"state": False}
 
@@ -609,6 +717,7 @@ def test_worker_multi_rank_tpu_sets_launch_env_before_ray_init_and_shuts_down(
                 "ray_init",
                 kwargs,
                 os.environ.get("RAY_EXPERIMENTAL_NOSET_TPU_VISIBLE_CHIPS"),
+                "TORCH_TPU_TOPOLOGY" in os.environ,
             )
         )
 
@@ -630,7 +739,15 @@ def test_worker_multi_rank_tpu_sets_launch_env_before_ray_init_and_shuts_down(
     def fake_run_in_process(prefix, params):
         assert isinstance(params, RayDataReadParameters)
         assert params.has_features is False
-        events.append(("run", prefix, params.world_size))
+        events.append(
+            (
+                "run",
+                prefix,
+                params.world_size,
+                os.environ.get("TORCH_TPU_TOPOLOGY"),
+                os.environ.get("MASTER_ADDR"),
+            )
+        )
         return ReadResult([1.1, 1.2], [20, 20], 0.05, 0.3)
 
     monkeypatch.setattr(driver, "_run_read_in_process", fake_run_in_process)
@@ -644,7 +761,6 @@ def test_worker_multi_rank_tpu_sets_launch_env_before_ray_init_and_shuts_down(
     _worker.main(["--spec-file", str(spec_file), "--result-file", str(result_file)])
 
     assert events == [
-        ("set_tpu_launch_env", 4, "1"),
         (
             "ray_init",
             {
@@ -654,8 +770,10 @@ def test_worker_multi_rank_tpu_sets_launch_env_before_ray_init_and_shuts_down(
                 "logging_level": logging.WARNING,
             },
             "1",
+            False,
         ),
-        ("run", "gs://b/p/", 4),
+        ("set_tpu_launch_env", 1, 4, "1", "localhost", True),
+        ("run", "gs://b/p/", 4, "2x2", "localhost"),
         ("ray_shutdown",),
     ]
     assert json.loads(result_file.read_text()) == {
@@ -664,6 +782,115 @@ def test_worker_multi_rank_tpu_sets_launch_env_before_ray_init_and_shuts_down(
         "ttfb": 0.05,
         "build_seconds": 0.3,
     }
+
+
+@pytest.mark.parametrize(
+    "split_by_node, world_size",
+    [(True, 4), (False, 1)],
+    ids=["tpu-multi", "tpu-single"],
+)
+def test_isolated_worker_sets_master_for_multi_rank_tpu(
+    tmp_path, monkeypatch, split_by_node, world_size
+):
+    from gcsfs.tests.perf.subsystembenchmarks.dataloading.ray_data.read import _worker
+
+    monkeypatch.setattr(accelerator, "device_kind", lambda: "tpu")
+    monkeypatch.setattr(accelerator, "local_device_count", lambda: 8)
+    monkeypatch.setenv(
+        accelerator._PROBED_ACCELERATOR_ENV,
+        json.dumps({"kind": "tpu", "count": 8, "name": ""}),
+    )
+    # Seed dirty inherited rank/TPU vars to prove child_env scrubs them.
+    monkeypatch.setenv("RANK", "0")
+    monkeypatch.setenv("LOCAL_RANK", "0")
+    monkeypatch.setenv("WORLD_SIZE", "1")
+    monkeypatch.setenv("TORCH_TPU_TOPOLOGY", "stale")
+    monkeypatch.delenv("MASTER_ADDR", raising=False)
+    monkeypatch.delenv("MASTER_PORT", raising=False)
+    monkeypatch.delenv("GCSFS_SUBSYSTEM_PORT_BASE", raising=False)
+
+    tpu_calls = []
+
+    def fake_set_tpu_launch_env(**kwargs):
+        tpu_calls.append(kwargs)
+        os.environ["TORCH_TPU_TOPOLOGY"] = "2x2"
+
+    _install_fake_tpu_distributed(monkeypatch, fake_set_tpu_launch_env)
+    monkeypatch.setattr(driver, "ensure_ray_initialized", lambda: None)
+    monkeypatch.setattr(driver, "shutdown_ray", lambda: None)
+
+    env_at_run = {}
+
+    def fake_run(prefix, params):
+        env_at_run.update(os.environ)
+        return ReadResult([0.5], [20], 0.1, 0.2)
+
+    monkeypatch.setattr(driver, "_run_read_in_process", fake_run)
+
+    spec_file = tmp_path / "spec.json"
+    result_file = tmp_path / "result.json"
+    write_worker_spec(
+        str(spec_file),
+        "gs://b/p/",
+        _params(split_by_node=split_by_node, world_size=world_size),
+        None,
+    )
+
+    _worker.main(["--spec-file", str(spec_file), "--result-file", str(result_file)])
+
+    assert "WORLD_SIZE" not in env_at_run
+    assert "RANK" not in env_at_run
+    assert "LOCAL_RANK" not in env_at_run
+    assert env_at_run.get(child_env.CHILD_MARKER_ENV) == "1"
+    if world_size > 1:
+        assert env_at_run.get("MASTER_ADDR") == "localhost"
+        port = int(env_at_run["MASTER_PORT"])
+        assert 1 <= port <= 65535
+        assert env_at_run.get("TORCH_TPU_TOPOLOGY") == "2x2"
+        assert env_at_run.get("RAY_EXPERIMENTAL_NOSET_TPU_VISIBLE_CHIPS") == "1"
+        assert tpu_calls == [{"nnodes": 1, "nproc_per_node": world_size}]
+    else:
+        assert "MASTER_ADDR" not in env_at_run
+        assert "MASTER_PORT" not in env_at_run
+        assert "TORCH_TPU_TOPOLOGY" not in env_at_run
+        assert "RAY_EXPERIMENTAL_NOSET_TPU_VISIBLE_CHIPS" not in env_at_run
+        assert tpu_calls == []
+
+
+def test_ray_tpu_master_port_comes_from_port_block(tmp_path, monkeypatch):
+    from gcsfs.tests.perf.subsystembenchmarks.dataloading.ray_data.read import _worker
+
+    monkeypatch.setattr(accelerator, "device_kind", lambda: "tpu")
+    monkeypatch.setattr(accelerator, "local_device_count", lambda: 8)
+    monkeypatch.setenv(
+        accelerator._PROBED_ACCELERATOR_ENV,
+        json.dumps({"kind": "tpu", "count": 8, "name": ""}),
+    )
+    monkeypatch.setenv("GCSFS_SUBSYSTEM_PORT_BASE", "21000")
+    monkeypatch.delenv("MASTER_PORT", raising=False)
+
+    _install_fake_tpu_distributed(monkeypatch, lambda **kwargs: None)
+    monkeypatch.setattr(driver, "ensure_ray_initialized", lambda: None)
+    monkeypatch.setattr(driver, "shutdown_ray", lambda: None)
+
+    env_at_run = {}
+
+    def fake_run(prefix, params):
+        env_at_run.update(os.environ)
+        return ReadResult([0.5], [20], 0.1, 0.2)
+
+    monkeypatch.setattr(driver, "_run_read_in_process", fake_run)
+
+    spec_file = tmp_path / "spec.json"
+    result_file = tmp_path / "result.json"
+    write_worker_spec(
+        str(spec_file), "gs://b/p/", _params(split_by_node=True, world_size=4), None
+    )
+
+    _worker.main(["--spec-file", str(spec_file), "--result-file", str(result_file)])
+
+    assert env_at_run.get("MASTER_ADDR") == "localhost"
+    assert 21000 <= int(env_at_run["MASTER_PORT"]) < 21016
 
 
 def test_worker_single_rank_tpu_skips_set_tpu_launch_env(tmp_path, monkeypatch):

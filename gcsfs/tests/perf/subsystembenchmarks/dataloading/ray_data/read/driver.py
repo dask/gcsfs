@@ -3,15 +3,19 @@
 from __future__ import annotations
 
 import logging
+import os
 import time
 
 import fsspec
 import pyarrow.fs
 import ray
-import torch
 
 import gcsfs
-from gcsfs.tests.perf.subsystembenchmarks._common import accelerator, launcher
+from gcsfs.tests.perf.subsystembenchmarks._common import (
+    accelerator,
+    child_env,
+    launcher,
+)
 from gcsfs.tests.perf.subsystembenchmarks.dataloading import device as device_lib
 from gcsfs.tests.perf.subsystembenchmarks.dataloading import driver as dl_driver
 from gcsfs.tests.perf.subsystembenchmarks.dataloading.driver import (
@@ -57,9 +61,34 @@ def _kill_actors(actors) -> None:
     for actor in actors:
         try:
             ray.kill(actor, no_restart=True)
-        except (ray.exceptions.RayError, ValueError) as exc:
+        except Exception as exc:
             # Best effort: the actor may already be gone; shutdown reaps the rest.
             logger.debug("ray.kill(%r) failed: %s", actor, exc)
+
+
+def _actor_rank_env(kind: str, world_size: int, rank: int) -> dict[str, str]:
+    """Build the explicit environment dict applied inside a Ray consumer actor.
+
+    Carries post-``ray.init`` launch keys (``MASTER_*``, ``TORCH_TPU_*``,
+    ``CHILD_MARKER_ENV``) from the driver's ``os.environ`` because Ray actors
+    otherwise inherit the Raylet's pre-``ray.init`` environment, plus each
+    rank's explicit identity from ``child_env.rank_env``.
+    """
+    spec = child_env.LaunchSpec(
+        kind=kind,
+        world_size=world_size,
+        local_nprocs=world_size,
+        active_nodes=1,
+    )
+    env: dict[str, str] = {}
+    if child_env.CHILD_MARKER_ENV in os.environ:
+        env[child_env.CHILD_MARKER_ENV] = os.environ[child_env.CHILD_MARKER_ENV]
+    if kind == "tpu" and world_size > 1:
+        for key, value in os.environ.items():
+            if key in ("MASTER_ADDR", "MASTER_PORT") or key.startswith("TORCH_TPU_"):
+                env[key] = value
+    env.update(child_env.rank_env(spec, rank, rank))
+    return env
 
 
 def ensure_ray_initialized():
@@ -136,6 +165,8 @@ class _TextParquetCollateFn(ray.data.collate_fn.NumpyBatchCollateFn):
     """Collator for text_parquet that preserves string text as a list without tensor error."""
 
     def __call__(self, batch):
+        import torch
+
         return {
             "text": list(batch["text"]),
             "label": torch.as_tensor(batch["label"]),
@@ -155,6 +186,8 @@ def _rows_in_batch(batch):
 
 def _torch_batch_kwargs(params, shuffle_seed, collate_fn, device):
     """iter_torch_batches arguments; on GPU, Ray copies (and pins) natively."""
+    import torch
+
     shuffled = params.access == "shuffled" and params.shuffle_buffer_size > 0
     return dict(
         batch_size=params.batch_size,
@@ -220,10 +253,19 @@ class _ShardConsumer:
     every round instead of repeating round 1's order.
     """
 
-    def __init__(self, rank: int, world_size: int, params, source):
+    def __init__(
+        self,
+        rank: int,
+        world_size: int,
+        params,
+        source,
+        rank_env: dict[str, str],
+    ):
+        del world_size
+        os.environ.update(rank_env)
         self._params = params
         self._source = source
-        self._device = device_lib.rank_device(rank, world_size=world_size)
+        self._device = device_lib.rank_device(rank)
 
     def ready(self) -> bool:
         return True
@@ -241,9 +283,12 @@ def run_single_rank(dataset, params):
     ttfb = None
     if _uses_tpu_actors(params):
         resources = accelerator.ray_resources(1)
+        actor_env = _actor_rank_env(accelerator.device_kind(), 1, 0)
         actor = None
         try:
-            actor = _ShardConsumer.options(**resources).remote(0, 1, params, dataset)
+            actor = _ShardConsumer.options(**resources).remote(
+                0, 1, params, dataset, actor_env
+            )
             ray.get(actor.ready.remote())
             for epoch in range(params.rounds):
                 shuffle_seed = _epoch_shuffle_seed(params, epoch)
@@ -296,10 +341,12 @@ def run_multi_rank(dataset, params):
         # execution count, which a fresh split every round would reset to zero.
         splits = dataset.streaming_split(n=world_size, equal=False)
         if _uses_tpu_actors(params):
+            kind = accelerator.device_kind()
             for rank in range(world_size):
+                actor_env = _actor_rank_env(kind, world_size, rank)
                 actors.append(
                     _ShardConsumer.options(**resources).remote(
-                        rank, world_size, params, splits[rank]
+                        rank, world_size, params, splits[rank], actor_env
                     )
                 )
             ray.get([actor.ready.remote() for actor in actors])
@@ -367,11 +414,12 @@ def _run_read_in_process(prefix, params) -> ReadResult:
 
 
 def _run_read_isolated(prefix, params) -> ReadResult:
-    """Run TPU Ray Data read inside an isolated subprocess so parent never touches libtpu."""
+    """Run non-CPU Ray Data read in an isolated subprocess so parent never touches Ray/devices."""
     with dl_driver.worker_files(prefix, params) as (spec_file, result_file):
         launcher.run_subprocess(
             _WORKER_MODULE,
             ["--spec-file", spec_file, "--result-file", result_file],
+            cpu_only=params.host_only(),
         )
         return ReadResult(*dl_driver.read_worker_result(result_file))
 
@@ -383,7 +431,7 @@ class RayDataReadDriver:
 
     def run_read(self, prefix, params, manifest):
         del manifest
-        if _uses_tpu_actors(params):
+        if accelerator.device_kind() != "cpu":
             return _run_read_isolated(prefix, params)
         ensure_ray_initialized()
         return _run_read_in_process(prefix, params)
