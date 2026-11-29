@@ -262,7 +262,10 @@ def test_ray_tmpdir_is_per_run_and_removed(monkeypatch, tmp_path, use_ram_root):
             tmpdir_alive_at_kill.append(os.path.isdir(seen_tmpdirs[-1]))
 
     monkeypatch.setattr(common, "kill_actors", fake_kill)
-    monkeypatch.setattr(common.ray, "get", lambda refs: refs)
+    timeouts = []
+    monkeypatch.setattr(
+        common.ray, "get", lambda refs, *, timeout: timeouts.append(timeout) or refs
+    )
 
     recorded_options: list[dict] = []
     recorded_args: list[tuple] = []
@@ -295,6 +298,7 @@ def test_ray_tmpdir_is_per_run_and_removed(monkeypatch, tmp_path, use_ram_root):
         _FakeWorkerCls(), 2, "gs://b/ckpt", object(), run_method="go"
     )
     assert results == ["go", "go"]
+    assert timeouts == [common.RAY_GET_TIMEOUT_S]
     assert killed == created
     assert tmpdir_alive_at_kill == [True]
     assert len(seen_tmpdirs) == 1
@@ -336,12 +340,16 @@ def test_ray_tmpdir_is_per_run_and_removed(monkeypatch, tmp_path, use_ram_root):
     created.clear()
     tmpdir_alive_at_kill.clear()
     monkeypatch.delenv("TMPDIR", raising=False)
+    import ray.exceptions
+
     monkeypatch.setattr(
         common.ray,
         "get",
-        lambda refs: (_ for _ in ()).throw(RuntimeError("actor boom")),
+        lambda refs, *, timeout: (_ for _ in ()).throw(
+            ray.exceptions.GetTimeoutError("actor hung")
+        ),
     )
-    with pytest.raises(RuntimeError, match="actor boom"):
+    with pytest.raises(ray.exceptions.GetTimeoutError, match="actor hung"):
         common.run_ray_workers(
             _FakeWorkerCls(), 2, "gs://b/ckpt", object(), run_method="go"
         )
@@ -432,7 +440,7 @@ def test_tpu_bootstrap_calls_ray_init_before_set_tpu_launch_env_and_forwards_ran
 
     actor_envs: list[dict[str, str]] = []
     monkeypatch.setattr(common, "kill_actors", lambda workers: None)
-    monkeypatch.setattr(common.ray, "get", lambda refs: refs)
+    monkeypatch.setattr(common.ray, "get", lambda refs, *, timeout: refs)
 
     class _Handle:
         def __getattr__(self, name):
@@ -485,7 +493,7 @@ def test_tpu_single_rank_skips_set_tpu_launch_env_and_leaves_world_size_unset(
     monkeypatch.setattr(common, "_ram_staging_root", lambda: str(tmp_path))
     monkeypatch.setattr(common, "find_free_port", lambda: 29556)
     monkeypatch.setattr(common, "kill_actors", lambda workers: None)
-    monkeypatch.setattr(common.ray, "get", lambda refs: refs)
+    monkeypatch.setattr(common.ray, "get", lambda refs, *, timeout: refs)
 
     ray_started = False
     monkeypatch.setattr(common.ray, "is_initialized", lambda: ray_started)
@@ -542,6 +550,10 @@ def test_isolated_ray_rejects_world_size_above_tpu_count(monkeypatch):
     )
     with pytest.raises(ValueError, match="exceeds 4 tpu devices"):
         common._init_isolated_ray(8)
+    # TorchTPU builds no slice for 3, 5, 6 or 7 ranks per host: fail before ray.init.
+    monkeypatch.setattr(accelerator, "local_device_count", lambda: 8)
+    with pytest.raises(accelerator.AcceleratorSetupError, match="got 3"):
+        common._init_isolated_ray(3)
 
 
 @pytest.mark.parametrize(

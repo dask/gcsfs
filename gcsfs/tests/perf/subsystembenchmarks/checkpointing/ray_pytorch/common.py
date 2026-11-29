@@ -35,6 +35,9 @@ from gcsfs.tests.perf.subsystembenchmarks.checkpointing.model_staging import (
 from gcsfs.tests.perf.subsystembenchmarks.dataloading.driver import assert_fsspec_gcsfs
 
 _RAY_NOSET_TPU_ENV = "RAY_EXPERIMENTAL_NOSET_TPU_VISIBLE_CHIPS"
+# Bounds every blocking ray.get on the accelerator path: a rank that fails TPU init
+# (e.g. a SliceBuilder port race) otherwise leaves its peers waiting forever.
+RAY_GET_TIMEOUT_S = 1800
 _WORKER_MODULE = (
     "gcsfs.tests.perf.subsystembenchmarks.checkpointing.ray_pytorch._worker"
 )
@@ -140,6 +143,7 @@ def _init_isolated_ray(world_size: int) -> None:
         return
     kind = accelerator.device_kind()
     if kind == "tpu":
+        accelerator.check_tpu_local_world_size(world_size)
         count = accelerator.local_device_count()
         if world_size > count:
             raise ValueError(
@@ -196,7 +200,8 @@ def run_ray_workers(
     On ``cpu_main_path()`` this is main's in-process flow: plain ``ray.init`` in the
     case process and default actor options. Otherwise (inside the isolated
     subprocess) actors get accelerator resources, explicit rank env and a private
-    RAM ``TMPDIR``, and the actors are killed on the way out.
+    RAM ``TMPDIR``; every ``ray.get`` is bounded by ``RAY_GET_TIMEOUT_S`` and the
+    actors are killed on the way out.
     """
     if cpu_main_path():
         ensure_ray_initialized()
@@ -241,8 +246,14 @@ def run_ray_workers(
                 for rank in range(world_size)
             ]
             if setup_method is not None:
-                ray.get([getattr(w, setup_method).remote() for w in workers])
-            return ray.get([getattr(w, run_method).remote() for w in workers])
+                ray.get(
+                    [getattr(w, setup_method).remote() for w in workers],
+                    timeout=RAY_GET_TIMEOUT_S,
+                )
+            return ray.get(
+                [getattr(w, run_method).remote() for w in workers],
+                timeout=RAY_GET_TIMEOUT_S,
+            )
         finally:
             kill_actors(workers)
 
