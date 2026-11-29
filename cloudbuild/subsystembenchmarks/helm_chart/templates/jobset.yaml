@@ -132,17 +132,19 @@ spec:
               - name: GCSFS_SUBSYSTEM_RDZV_PORT
                 value: {{ .Values.rdzvPort | toString | quote }}
               {{- if gt $nodes 1 }}
-              {{- if .Values.network.glooSocketIfname }}
+              {{- with .Values.network }}
+              {{- if .glooSocketIfname }}
               - name: GLOO_SOCKET_IFNAME
-                value: {{ .Values.network.glooSocketIfname | quote }}
+                value: {{ .glooSocketIfname | quote }}
               {{- end }}
-              {{- if .Values.network.ncclSocketIfname }}
+              {{- if .ncclSocketIfname }}
               - name: NCCL_SOCKET_IFNAME
-                value: {{ .Values.network.ncclSocketIfname | quote }}
+                value: {{ .ncclSocketIfname | quote }}
               {{- end }}
-              {{- if .Values.network.ncclSocketFamily }}
+              {{- if .ncclSocketFamily }}
               - name: NCCL_SOCKET_FAMILY
-                value: {{ .Values.network.ncclSocketFamily | quote }}
+                value: {{ .ncclSocketFamily | quote }}
+              {{- end }}
               {{- end }}
               {{- end }}
               - name: SSB_GROUP

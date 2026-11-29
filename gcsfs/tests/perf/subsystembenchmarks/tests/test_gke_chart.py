@@ -411,6 +411,7 @@ exec "{sys.executable}" "$@"
         PATH=f"{bin_dir}:{os.environ['PATH']}",
         GCSFS_SUBSYSTEM_ACCELERATOR="tpu",
         GCSFS_SUBSYSTEM_NODES="2",
+        TORCH_DEVICE_BACKEND_AUTOLOAD="0",
     )
     proc = subprocess.run(
         [
@@ -1628,3 +1629,192 @@ def test_run_gke_dry_run_accepts_future_group_with_bounded_release_name(tmp_path
     release = match.group(1)
     assert len(release) <= 20, release
     assert release.startswith("ssb-megatro-16n-"), release
+
+
+@pytest.mark.skipif(not _HAS_HELM, reason="helm CLI not installed")
+@pytest.mark.parametrize("accelerator", ("gpu", "tpu"))
+def test_multi_node_pods_set_ipv4_socket_env(accelerator):
+    extra = (
+        ("--set", "tpu.multiNodePlacementPolicy=my-placement-policy")
+        if accelerator == "tpu"
+        else ()
+    )
+    two_node = _render_chart(
+        "ssb-save-2n-abcd",
+        "--set",
+        f"accelerator={accelerator}",
+        "--set",
+        "nodes=2",
+        "--set",
+        "devicesPerNode=8",
+        *extra,
+    )
+    assert two_node.returncode == 0, two_node.stdout + two_node.stderr
+    c2 = _docs_by_kind(two_node.stdout)["JobSet"][0]["spec"]["replicatedJobs"][0][
+        "template"
+    ]["spec"]["template"]["spec"]["containers"][0]
+    env2 = {e["name"]: e["value"] for e in c2["env"] if "value" in e}
+    assert env2["GLOO_SOCKET_IFNAME"] == "eth0"
+    assert env2["NCCL_SOCKET_IFNAME"] == "eth0"
+    assert env2["NCCL_SOCKET_FAMILY"] == "AF_INET"
+
+    overridden = _render_chart(
+        "ssb-save-2n-abcd",
+        "--set",
+        f"accelerator={accelerator}",
+        "--set",
+        "nodes=2",
+        "--set",
+        "devicesPerNode=8",
+        *extra,
+        "--set-string",
+        "network.glooSocketIfname=ens4",
+        "--set-string",
+        "network.ncclSocketIfname=ens4",
+        "--set-string",
+        "network.ncclSocketFamily=AF_INET6",
+    )
+    assert overridden.returncode == 0, overridden.stdout + overridden.stderr
+    c_ov = _docs_by_kind(overridden.stdout)["JobSet"][0]["spec"]["replicatedJobs"][0][
+        "template"
+    ]["spec"]["template"]["spec"]["containers"][0]
+    env_ov = {e["name"]: e["value"] for e in c_ov["env"] if "value" in e}
+    assert env_ov["GLOO_SOCKET_IFNAME"] == "ens4"
+    assert env_ov["NCCL_SOCKET_IFNAME"] == "ens4"
+    assert env_ov["NCCL_SOCKET_FAMILY"] == "AF_INET6"
+
+    cleared = _render_chart(
+        "ssb-save-2n-abcd",
+        "--set",
+        f"accelerator={accelerator}",
+        "--set",
+        "nodes=2",
+        "--set",
+        "devicesPerNode=8",
+        *extra,
+        "--set",
+        "network=null",
+    )
+    assert cleared.returncode == 0, cleared.stdout + cleared.stderr
+    c_clr = _docs_by_kind(cleared.stdout)["JobSet"][0]["spec"]["replicatedJobs"][0][
+        "template"
+    ]["spec"]["template"]["spec"]["containers"][0]
+    env_clr = {e["name"]: e["value"] for e in c_clr["env"] if "value" in e}
+    assert "GLOO_SOCKET_IFNAME" not in env_clr
+    assert "NCCL_SOCKET_IFNAME" not in env_clr
+    assert "NCCL_SOCKET_FAMILY" not in env_clr
+
+    one_node = _render_chart(
+        "ssb-save-1n-abcd",
+        "--set",
+        f"accelerator={accelerator}",
+        "--set",
+        "nodes=1",
+        "--set",
+        "devicesPerNode=8",
+    )
+    assert one_node.returncode == 0, one_node.stdout + one_node.stderr
+    c1 = _docs_by_kind(one_node.stdout)["JobSet"][0]["spec"]["replicatedJobs"][0][
+        "template"
+    ]["spec"]["template"]["spec"]["containers"][0]
+    env1 = {e["name"]: e["value"] for e in c1["env"] if "value" in e}
+    assert "GLOO_SOCKET_IFNAME" not in env1
+    assert "NCCL_SOCKET_IFNAME" not in env1
+    assert "NCCL_SOCKET_FAMILY" not in env1
+
+
+@pytest.mark.skipif(not _HAS_HELM, reason="helm CLI not installed")
+def test_tpu_devices_per_node_must_match_cores():
+    mismatch = _render_chart(
+        "ssb-save-1n-abcd",
+        "--set",
+        "accelerator=tpu",
+        "--set",
+        "nodes=1",
+        "--set",
+        "devicesPerNode=4",
+        "--set",
+        "tpu.chipsPerNode=4",
+    )
+    assert mismatch.returncode != 0
+    msg = mismatch.stdout + mismatch.stderr
+    assert "devicesPerNode (4)" in msg, msg
+    assert "tpu.chipsPerNode (4)" in msg, msg
+    assert "tpu.coresPerChip (2)" in msg, msg
+    assert "= 8" in msg, msg
+
+    dual_core = _render_chart(
+        "ssb-save-1n-abcd",
+        "--set",
+        "accelerator=tpu",
+        "--set",
+        "nodes=1",
+        "--set",
+        "devicesPerNode=8",
+        "--set",
+        "tpu.chipsPerNode=4",
+    )
+    assert dual_core.returncode == 0, dual_core.stdout + dual_core.stderr
+    c8 = _docs_by_kind(dual_core.stdout)["JobSet"][0]["spec"]["replicatedJobs"][0][
+        "template"
+    ]["spec"]["template"]["spec"]["containers"][0]
+    assert c8["resources"]["limits"]["google.com/tpu"] == 4
+    env8 = {e["name"]: e["value"] for e in c8["env"] if "value" in e}
+    assert env8["GCSFS_SUBSYSTEM_DEVICES_PER_NODE"] == "8"
+
+    single_core = _render_chart(
+        "ssb-save-1n-abcd",
+        "--set",
+        "accelerator=tpu",
+        "--set",
+        "nodes=1",
+        "--set",
+        "devicesPerNode=4",
+        "--set",
+        "tpu.chipsPerNode=4",
+        "--set",
+        "tpu.coresPerChip=1",
+    )
+    assert single_core.returncode == 0, single_core.stdout + single_core.stderr
+    c4 = _docs_by_kind(single_core.stdout)["JobSet"][0]["spec"]["replicatedJobs"][0][
+        "template"
+    ]["spec"]["template"]["spec"]["containers"][0]
+    assert c4["resources"]["limits"]["google.com/tpu"] == 4
+    env4 = {e["name"]: e["value"] for e in c4["env"] if "value" in e}
+    assert env4["GCSFS_SUBSYSTEM_DEVICES_PER_NODE"] == "4"
+
+
+@pytest.mark.parametrize(
+    ("accelerator", "base_args"),
+    [
+        ("gpu", _BASE_GPU_ARGS),
+        ("tpu", _BASE_TPU_ARGS),
+    ],
+)
+def test_run_gke_default_prefix_has_8_hex(tmp_path, accelerator, base_args):
+    stub_py = tmp_path / "stub_python.sh"
+    stub_py.write_text("#!/usr/bin/env bash\necho '[1]'\n")
+    stub_py.chmod(0o755)
+    proc = subprocess.run(
+        [
+            "bash",
+            _RUN_GKE,
+            *base_args,
+            "--group",
+            "checkpointing/pytorch_save",
+            "--results-uri",
+            "gs://test-results/ssb",
+            "--commit",
+            "deadbeef",
+            "--dry-run",
+        ],
+        env=dict(os.environ, SSB_PYTHON=str(stub_py)),
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    pref_match = re.search(r"bucketPrefix=(\S+)", proc.stdout)
+    assert pref_match is not None, proc.stdout
+    prefix = pref_match.group(1)
+    assert re.fullmatch(r"ssb-(gpu|tpu)-[0-9a-f]{8}", prefix), prefix
+    assert prefix.startswith(f"ssb-{accelerator}-"), prefix

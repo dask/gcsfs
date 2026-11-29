@@ -21,12 +21,13 @@ if dims:
 PY
 )
   fi
-  local raw_tpu_env="" parsed="" slice_topo="" slice_addrs="" tpu_node_rank="" attempt
+  local raw_tpu_env="" parsed="" slice_topo="" slice_addrs="" tpu_node_rank="" attempt err_file
+  err_file=$(mktemp)
   for attempt in $(seq 1 60); do
     if [[ -n "$slice_topo_hint" ]]; then
-      raw_tpu_env=$(TORCH_TPU_TOPOLOGY="$slice_topo_hint" NODE_RANK="${GCSFS_SUBSYSTEM_NODE_RANK:-0}" python3 -m torch.tpu.distributed 2>/tmp/tpu_dist.err) || { sleep 2; continue; }
+      raw_tpu_env=$(env -u TORCH_DEVICE_BACKEND_AUTOLOAD TORCH_TPU_TOPOLOGY="$slice_topo_hint" NODE_RANK="${GCSFS_SUBSYSTEM_NODE_RANK:-0}" python3 -m torch.tpu.distributed 2>"$err_file") || { sleep 2; continue; }
     else
-      raw_tpu_env=$(python3 -m torch.tpu.distributed 2>/tmp/tpu_dist.err) || { sleep 2; continue; }
+      raw_tpu_env=$(env -u TORCH_DEVICE_BACKEND_AUTOLOAD python3 -m torch.tpu.distributed 2>"$err_file") || { sleep 2; continue; }
     fi
     parsed=$(RAW_TPU_ENV="$raw_tpu_env" python3 - <<'PY'
 import os, re, shlex
@@ -58,9 +59,11 @@ PY
   if [[ -z "$slice_topo" ]] || [[ -z "$slice_addrs" ]]; then
     echo "ERROR: python3 -m torch.tpu.distributed failed to emit slice topology/addresses:" >&2
     printf '%s\n' "${raw_tpu_env:-}" >&2
-    cat /tmp/tpu_dist.err >&2 || true
+    cat "$err_file" >&2 || true
+    rm -f "$err_file"
     exit 1
   fi
+  rm -f "$err_file"
   export GCSFS_SUBSYSTEM_TPU_SLICE_TOPOLOGY="$slice_topo"
   export GCSFS_SUBSYSTEM_TPU_SLICE_ADDRESSES="$slice_addrs"
   unset TORCH_TPU_TOPOLOGY TORCH_TPU_SLICEBUILDER_ADDRESSES
