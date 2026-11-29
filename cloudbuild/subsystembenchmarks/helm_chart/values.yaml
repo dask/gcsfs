@@ -1,5 +1,6 @@
 accelerator: gpu
 nodes: 1
+# 8 H200 GPUs per a3-ultragpu-8g node; 4 tpu7x chips x 2 TensorCores per node.
 devicesPerNode: 8
 group: "dataloading/huggingface_datasets"
 filter: ""
@@ -11,7 +12,6 @@ project: ""
 location: ""
 bucketType: "regional"
 zone: ""
-pinZone: false
 modelId: ""
 resultsUri: ""
 resultsBranch: ""
@@ -21,30 +21,31 @@ buildId: ""
 infraPrefix: ""
 gcsfsRepo: "https://github.com/fsspec/gcsfs.git"
 gcsfsCommit: "main"
+# Optional Kueue LocalQueue (kueue.x-k8s.io/queue-name).
 kueueQueue: ""
-rdzvPort: 29400
-
-network:
-  glooSocketIfname: "eth0"
-  ncclSocketIfname: "eth0"
-  ncclSocketFamily: "AF_INET"
+# Job activeDeadlineSeconds; run-gke.sh passes the remaining build deadline.
+activeDeadlineSeconds: 14400
 
 image:
-  gpu: "nvcr.io/nvidia/pytorch:26.08-py3"
-  tpu: "us-docker.pkg.dev/ml-oss-artifacts-published/torch-tpu-public-release-container/torch-tpu:latest"
+  gpu: "nvcr.io/nvidia/pytorch:26.08-py3@sha256:3becd068f49bd2ad38f90db5f9a4803019a76933a24e63d821376c44e7a9200a"
+  tpu: "us-docker.pkg.dev/ml-oss-artifacts-published/torch-tpu-public-release-container/torch-tpu:0.3.0-rc1@sha256:e38ffa89c52abe12757301a755a2e881bba74793f84a7cd670a0d96e25607ecc"
 
 gpu:
-  shmSize: "512Gi"
+  acceleratorModel: "NVIDIA H200"
   machineType: "a3-ultragpu-8g"
+  shmSize: "250Gi"
+  gibImage: "us-docker.pkg.dev/gce-ai-infra/gpudirect-gib/nccl-plugin-gib:v1.1.1@sha256:cbfa66be797501a877e7e5a0222a8a778b5a297ef85ebda3ab3be15f1fbc06df"
 
 tpu:
+  # Kubernetes service account for TPU pods (Workload Identity); required.
+  serviceAccount: ""
   accelerator: "tpu7x"
+  machineType: "tpu7x-standard-4t"
   chipsPerNode: 4
-  coresPerChip: 2
   shmSize: "250Gi"
   priority: "low"
   durationMinutes: 180
-  machineType: "tpu7x-standard-4t"
+  # Optional for multi-node releases; the cluster can inject it.
   multiNodePlacementPolicy: ""
   topology:
     "1": "2x2x1"

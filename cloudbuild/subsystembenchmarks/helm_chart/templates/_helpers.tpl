@@ -7,43 +7,26 @@
 {{- if lt $nodes 1 -}}
   {{- fail (printf "nodes must be >= 1, got %d" $nodes) -}}
 {{- end -}}
-{{- $devices := int .Values.devicesPerNode -}}
-{{- if lt $devices 1 -}}
-  {{- fail (printf "devicesPerNode must be >= 1, got %d" $devices) -}}
-{{- end -}}
-{{- $rdzvPort := int .Values.rdzvPort -}}
-{{- if or (lt $rdzvPort 1) (gt $rdzvPort 65535) -}}
-  {{- fail (printf "rdzvPort must be in [1, 65535], got %d" $rdzvPort) -}}
+{{- if lt (int .Values.activeDeadlineSeconds) 1 -}}
+  {{- fail (printf "activeDeadlineSeconds must be >= 1, got %v" .Values.activeDeadlineSeconds) -}}
 {{- end -}}
 {{- if eq $acc "tpu" -}}
   {{- if gt (len .Release.Name) 20 -}}
     {{- fail (printf "TPU JobSet release name must be <= 20 characters (got %d: %q)" (len .Release.Name) .Release.Name) -}}
   {{- end -}}
-  {{- if not .Values.tpu.accelerator -}}
-    {{- fail "tpu.accelerator must be non-empty when accelerator=tpu" -}}
-  {{- end -}}
-  {{- $chips := int .Values.tpu.chipsPerNode -}}
-  {{- if lt $chips 1 -}}
-    {{- fail (printf "tpu.chipsPerNode must be >= 1, got %d" $chips) -}}
-  {{- end -}}
-  {{- $cores := int .Values.tpu.coresPerChip -}}
-  {{- if lt $cores 1 -}}
-    {{- fail (printf "tpu.coresPerChip must be >= 1, got %d" $cores) -}}
-  {{- end -}}
-  {{- $expectedDevices := mul $chips $cores -}}
-  {{- if ne $devices $expectedDevices -}}
-    {{- fail (printf "devicesPerNode (%d) must equal tpu.chipsPerNode (%d) * tpu.coresPerChip (%d) = %d when accelerator=tpu" $devices $chips $cores $expectedDevices) -}}
+  {{- if not .Values.tpu.serviceAccount -}}
+    {{- fail "tpu.serviceAccount must be set when accelerator=tpu" -}}
   {{- end -}}
   {{- $prio := toString .Values.tpu.priority -}}
   {{- if not (has $prio (list "medium" "low" "very-low")) -}}
     {{- fail (printf "tpu.priority must be one of medium, low, very-low (got %q)" $prio) -}}
   {{- end -}}
-  {{- $topo := index .Values.tpu.topology (toString $nodes) -}}
-  {{- if not $topo -}}
-    {{- fail (printf "no tpu.topology entry configured for nodes=%d" $nodes) -}}
+  {{- $duration := int .Values.tpu.durationMinutes -}}
+  {{- if or (lt $duration 1) (gt $duration 180) -}}
+    {{- fail (printf "tpu.durationMinutes must be in [1, 180] (the TPU queue limit), got %v" .Values.tpu.durationMinutes) -}}
   {{- end -}}
-  {{- if and (gt $nodes 1) (not .Values.tpu.multiNodePlacementPolicy) -}}
-    {{- fail "tpu.multiNodePlacementPolicy must be set when accelerator=tpu and nodes > 1" -}}
+  {{- if not (index .Values.tpu.topology (toString $nodes)) -}}
+    {{- fail (printf "no tpu.topology entry configured for nodes=%d" $nodes) -}}
   {{- end -}}
 {{- end -}}
 {{- end -}}
@@ -53,14 +36,6 @@
   {{- .Values.image.tpu -}}
 {{- else -}}
   {{- .Values.image.gpu -}}
-{{- end -}}
-{{- end -}}
-
-{{- define "ssb.machineTypeDefault" -}}
-{{- if eq (toString .Values.accelerator) "tpu" -}}
-  {{- .Values.tpu.machineType -}}
-{{- else -}}
-  {{- .Values.gpu.machineType -}}
 {{- end -}}
 {{- end -}}
 
@@ -74,7 +49,7 @@
 
 {{- define "ssb.shouldPinZone" -}}
 {{- $bt := toString .Values.bucketType -}}
-{{- if or .Values.pinZone (eq $bt "zonal") (hasPrefix "rapid_cache_" $bt) (contains "_rcu_" $bt) -}}
+{{- if or (eq $bt "zonal") (hasPrefix "rapid_cache_" $bt) (contains "_rcu_" $bt) -}}
 true
 {{- end -}}
 {{- end -}}

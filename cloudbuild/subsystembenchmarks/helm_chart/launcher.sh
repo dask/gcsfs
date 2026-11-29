@@ -3,32 +3,12 @@ set -euo pipefail
 
 collect_tpu_slice_env() {
   echo "Collecting multi-host TorchTPU slice configuration..."
-  local slice_topo_hint=""
-  if [[ -n "${SSB_TPU_TOPOLOGY:-}" ]]; then
-    slice_topo_hint=$(python3 - <<'PY'
-import math, os, re
-
-raw = os.environ["SSB_TPU_TOPOLOGY"].strip()
-dims = [int(p) for p in re.split(r"[,xX]", raw) if p]
-nodes = int(os.environ.get("GCSFS_SUBSYSTEM_NODES", "1"))
-per_node = int(os.environ.get("GCSFS_SUBSYSTEM_DEVICES_PER_NODE", "8"))
-if dims:
-    chips = math.prod(dims)
-    total_devices = nodes * per_node
-    if chips > 0 and total_devices > chips and total_devices % chips == 0:
-        dims.append(total_devices // chips)
-    print(",".join(str(d) for d in dims))
-PY
-)
-  fi
-  local raw_tpu_env="" parsed="" slice_topo="" slice_addrs="" tpu_node_rank="" attempt err_file
+  # Chip topology plus the TensorCores-per-chip dimension: 2x2x2 -> 2,2,2,2.
+  local slice_topo_hint="${SSB_TPU_TOPOLOGY//x/,},2"
+  local raw_tpu_env="" parsed="" slice_topo="" slice_addrs="" tpu_node_rank="" err_file
   err_file=$(mktemp)
-  for attempt in $(seq 1 60); do
-    if [[ -n "$slice_topo_hint" ]]; then
-      raw_tpu_env=$(env -u TORCH_DEVICE_BACKEND_AUTOLOAD TORCH_TPU_TOPOLOGY="$slice_topo_hint" NODE_RANK="${GCSFS_SUBSYSTEM_NODE_RANK:-0}" python3 -m torch.tpu.distributed 2>"$err_file") || { sleep 2; continue; }
-    else
-      raw_tpu_env=$(env -u TORCH_DEVICE_BACKEND_AUTOLOAD python3 -m torch.tpu.distributed 2>"$err_file") || { sleep 2; continue; }
-    fi
+  for _ in $(seq 1 60); do
+    raw_tpu_env=$(env -u TORCH_DEVICE_BACKEND_AUTOLOAD TORCH_TPU_TOPOLOGY="$slice_topo_hint" NODE_RANK="${GCSFS_SUBSYSTEM_NODE_RANK:-0}" python3 -m torch.tpu.distributed 2>"$err_file") || { sleep 2; continue; }
     parsed=$(RAW_TPU_ENV="$raw_tpu_env" python3 - <<'PY'
 import os, re, shlex
 
@@ -78,13 +58,8 @@ checkout_gcsfs_repo() {
   mkdir -p "$(dirname "$dest")"
   git init "$dest" >/dev/null
   git -C "$dest" remote add origin "$repo"
-  if git -C "$dest" fetch --depth 1 origin "$commit" >/dev/null 2>&1; then
-    git -C "$dest" checkout --detach FETCH_HEAD
-  else
-    git -C "$dest" fetch origin >/dev/null
-    git -C "$dest" checkout --detach "$commit" 2>/dev/null \
-      || git -C "$dest" checkout --detach "origin/${commit}"
-  fi
+  git -C "$dest" fetch --depth 1 origin "$commit"
+  git -C "$dest" checkout --detach FETCH_HEAD
   echo "Checked out gcsfs commit $(git -C "$dest" rev-parse HEAD)"
 }
 
@@ -96,24 +71,6 @@ results_dest_uri() {
   local date_dir="$5"
   local ts="$6"
   printf '%s/branch=%s/%s/%s/%s/%s\n' "${root%/}" "$branch" "$date_dir" "$run_id" "$release" "$ts"
-}
-
-resolve_machine_type() {
-  local detected=""
-  detected=$(python3 - <<'PY' 2>/dev/null || true
-import urllib.request
-
-req = urllib.request.Request(
-    "http://metadata.google.internal/computeMetadata/v1/instance/machine-type",
-    headers={"Metadata-Flavor": "Google"},
-)
-with urllib.request.urlopen(req, timeout=3) as resp:
-    raw = resp.read().decode("utf-8").strip()
-if raw:
-    print(raw.rsplit("/", 1)[-1])
-PY
-)
-  export MACHINE_TYPE="${detected:-${SSB_MACHINE_TYPE_DEFAULT:-}}"
 }
 
 write_accelerator_constraints() {
@@ -169,13 +126,32 @@ echo "  accelerator=${GCSFS_SUBSYSTEM_ACCELERATOR:-}"
 echo "  group=${SSB_GROUP:-}"
 echo "  nodes=${GCSFS_SUBSYSTEM_NODES:-1} node_rank=${GCSFS_SUBSYSTEM_NODE_RANK} devices_per_node=${GCSFS_SUBSYSTEM_DEVICES_PER_NODE:-8}"
 echo "  leader=${GCSFS_SUBSYSTEM_LEADER_ADDR:-}"
+echo "  image=${SSB_IMAGE:-}"
+
+case "${GCSFS_SUBSYSTEM_ACCELERATOR:-}" in
+  gpu) DEVICE_FLAG="cuda" ;;
+  tpu) DEVICE_FLAG="tpu" ;;
+  *)
+    echo "ERROR: GCSFS_SUBSYSTEM_ACCELERATOR must be gpu or tpu, got '${GCSFS_SUBSYSTEM_ACCELERATOR:-}'" >&2
+    exit 1
+    ;;
+esac
+
+if [[ "$DEVICE_FLAG" == "cuda" ]]; then
+  # A3 Ultra gIB setup, as in the public gpu-recipes a3ultra launcher. Must run
+  # before any process loads NCCL: set_nccl_env.sh selects NCCL_NET=gIB, which
+  # needs the plugin's libnccl ahead of the image's on LD_LIBRARY_PATH.
+  # shellcheck source=/dev/null
+  source "${NCCL_INIT_SCRIPT}"
+  if [[ -f /usr/local/gib/configs/guest_config.txtpb ]]; then
+    export NCCL_SHIMNET_GUEST_CONFIG_CHECKER_CONFIG_FILE=/usr/local/gib/configs/guest_config.txtpb
+  fi
+  export LD_LIBRARY_PATH="/usr/local/nvidia/lib:/usr/local/nvidia/lib64:${NCCL_PLUGIN_PATH}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
+fi
 
 if [[ -n "${SSB_RESULTS_URI:-}" ]] && [[ -z "${SSB_RESULTS_BRANCH:-}" || -z "${SSB_RUN_ID:-}" ]]; then
   echo "ERROR: SSB_RESULTS_BRANCH and SSB_RUN_ID must be set when SSB_RESULTS_URI is set" >&2
   exit 1
-fi
-if [[ "${GCSFS_SUBSYSTEM_NODE_RANK}" == "0" ]]; then
-  resolve_machine_type
 fi
 
 if ! command -v git >/dev/null 2>&1; then
@@ -199,22 +175,19 @@ fi
 export PIP_CONFIG_FILE=/dev/null
 unset PIP_EXTRA_INDEX_URL PIP_CONSTRAINT
 
-# Isolate pip installs in a system-site-packages venv when available so prebuilt
-# container torch/torch_tpu/libtpu are inherited while Debian packages without
-# RECORD files (e.g. PyYAML in NGC images) can be cleanly shadowed.
+# Isolate pip installs in a system-site-packages venv so prebuilt container
+# torch/torch_tpu/libtpu are inherited while Debian packages without RECORD
+# files (e.g. PyYAML in NGC images) can be cleanly shadowed. The image's pip is
+# used through the venv interpreter, so images without ensurepip work too.
 rm -rf /tmp/ssb-venv
-if python3 -m venv --system-site-packages /tmp/ssb-venv 2>/dev/null; then
-  export VIRTUAL_ENV=/tmp/ssb-venv
-  export PATH="/tmp/ssb-venv/bin:${PATH}"
-elif python3 -m venv --system-site-packages --without-pip /tmp/ssb-venv 2>/dev/null && /tmp/ssb-venv/bin/python -m pip --version >/dev/null 2>&1; then
-  cat > /tmp/ssb-venv/bin/pip <<'EOF'
+python3 -m venv --system-site-packages --without-pip /tmp/ssb-venv
+cat > /tmp/ssb-venv/bin/pip <<'EOF'
 #!/usr/bin/env bash
 exec /tmp/ssb-venv/bin/python -m pip "$@"
 EOF
-  chmod +x /tmp/ssb-venv/bin/pip
-  export VIRTUAL_ENV=/tmp/ssb-venv
-  export PATH="/tmp/ssb-venv/bin:${PATH}"
-fi
+chmod +x /tmp/ssb-venv/bin/pip
+export VIRTUAL_ENV=/tmp/ssb-venv
+export PATH="/tmp/ssb-venv/bin:${PATH}"
 
 checkout_gcsfs_repo "${GCSFS_REPO}" "${GCSFS_COMMIT}" /workspace/gcsfs
 cd /workspace/gcsfs
@@ -234,20 +207,16 @@ else
 fi
 install_requirements_override "${SSB_REQUIREMENTS:-}" "$TORCH_CONSTRAINT"
 
-export COMMIT_SHA="$(git -C /workspace/gcsfs rev-parse HEAD)"
+COMMIT_SHA=$(git -C /workspace/gcsfs rev-parse HEAD)
+export COMMIT_SHA
 if [[ "${GCSFS_SUBSYSTEM_NODE_RANK}" == "0" ]]; then
-  export GCSFS_SUBSYSTEM_REQUIREMENTS_RESOLVED="$(pip list --format=json)"
+  GCSFS_SUBSYSTEM_REQUIREMENTS_RESOLVED=$(pip list --format=json)
+  export GCSFS_SUBSYSTEM_REQUIREMENTS_RESOLVED
 fi
 
-if [[ "${GCSFS_SUBSYSTEM_ACCELERATOR:-}" == "tpu" ]] && [[ "${GCSFS_SUBSYSTEM_NODES:-1}" -gt 1 ]]; then
+if [[ "$DEVICE_FLAG" == "tpu" ]] && [[ "${GCSFS_SUBSYSTEM_NODES:-1}" -gt 1 ]]; then
   collect_tpu_slice_env
 fi
-
-DEVICE_FLAG="auto"
-case "${GCSFS_SUBSYSTEM_ACCELERATOR:-}" in
-  gpu) DEVICE_FLAG="cuda" ;;
-  tpu) DEVICE_FLAG="tpu" ;;
-esac
 
 RUN_ARGS=(
   --preflight
