@@ -144,9 +144,23 @@ and the normalized override are published with every result row.
 | `_MACHINE_TYPE` | `c4-standard-192` | Compute Engine machine type used for the benchmark VM. |
 | `_REQUIREMENTS` | empty | Whitespace-separated pip requirement specs installed last. Use this to select the `gcsfs` build under test. |
 | `_SWEEP_AXES` | empty | Whitespace-separated configuration-axis names. Empty runs all configured cases; any selection still includes the implicit baseline case. |
-| `_MODE` | `nightly` | `nightly` runs `_GROUP` as configured. `ci` runs the fixed per-PR suite in `scripts/run-ci.sh` and ignores `_GROUP`, `_BUCKET_TYPE`, `_FILTER`, `_SWEEP_AXES`, `_MODEL_ID`, and `_REQUIREMENTS`. |
+| `_MODE` | `nightly` | `nightly` runs `_GROUP` as configured. `ci` runs the fixed per-PR suite in `scripts/run-ci.sh` (CPU only) and ignores `_GROUP`, `_BUCKET_TYPE`, `_FILTER`, `_SWEEP_AXES`, `_MODEL_ID`, and `_REQUIREMENTS`. |
 | `_CI_MODEL_ID` | empty | `_MODE=ci` only: `gs://` copy of `gpt2` that `_VM_SERVICE_ACCOUNT` can read. Empty uses `gs://huggingface-model-weights/gpt2`. |
 | `_RUN_SOURCE` | `manual` | `manual` or `scheduled` (`_MODE=nightly` only; `_MODE=ci` always uploads under `subsystembenchmarks-ci/`). Only `scheduled` runs upload under `subsystembenchmarks/` for BigQuery ingestion; manual runs upload under `subsystembenchmarks-manual/` so ad-hoc runs on `main` stay off the dashboard. |
+| `_ACCELERATOR` | `cpu` | Execution target: `cpu` (ephemeral VM, unchanged), `gpu`, or `tpu` (shared GKE cluster via Helm JobSets). |
+| `_GKE_CLUSTER` | empty | Target GKE cluster name (required when `_ACCELERATOR` is `gpu` or `tpu`). |
+| `_GKE_CLUSTER_PROJECT` | empty | Project owning `_GKE_CLUSTER` (required for `gpu`/`tpu`). |
+| `_GKE_CLUSTER_LOCATION` | empty | Region or zone of `_GKE_CLUSTER` for `get-credentials` (required for `gpu`/`tpu`; `_ZONE` must be in its region). |
+| `_GKE_NAMESPACE` | `default` | Target Kubernetes namespace for Helm releases and pods. |
+| `_GKE_ENDPOINT` | `default` | Cluster control-plane connection mode: `default` (public), `internal-ip`, or `dns` (`--dns-endpoint`). |
+| `_GKE_QUEUE` | empty | Optional Kueue LocalQueue label (`kueue.x-k8s.io/queue-name`). |
+| `_TPU_PRIORITY` | `low` | TPU Kueue priority class (`medium`, `low`, or `very-low`). |
+| `_TPU_DURATION` | `180` | TPU `declared-duration-minutes` pod label. |
+| `_TPU_PLACEMENT_POLICY` | empty | `cloud.google.com/placement-policy-name` value; required when a multi-node TPU release is launched. |
+| `_MAX_CASES_PER_RELEASE` | empty | Split each node count's selected cases into batches of at most N exact case IDs (useful for TPU groups under the Kueue duration limit). |
+| `_MAX_CONCURRENT_RELEASES` | `1` | Maximum concurrent GKE Helm releases per build. |
+| `_GKE_DEADLINE_SECONDS` | `16200` | Overall queueing + run deadline in seconds (default 270 min, below the 5 h build timeout). |
+| `_GCSFS_REPO` | `https://github.com/fsspec/gcsfs.git` | Git repository cloned by GKE pods at `COMMIT_SHA`. |
 
 `PROJECT_ID`, `LOCATION`, `BUILD_ID`, `BRANCH_NAME`, and `COMMIT_SHA` are Cloud
 Build built-ins rather than custom substitutions.
@@ -492,6 +506,47 @@ belong under the `subsystembenchmarks/` prefix that ingestion reads:
 
 ```text
 <results-uri>/branch=<branch>/<YYYYMMDD>/<run-id>/<release>/<YYYYMMDD-HHMMSS>/
+```
+
+### Scheduled GPU and TPU runs via Cloud Build
+
+The same `subsystembenchmarks-cloudbuild.yaml` pipeline runs GPU and TPU groups
+when triggered with `_ACCELERATOR=gpu` or `_ACCELERATOR=tpu` (for example from
+Terraform triggers and Cloud Scheduler jobs):
+
+- CPU-only VM steps no-op; GKE steps (`init-gke-variables`,
+  `cleanup-leaked-gke`, `run-subsystembenchmarks-gke`, `cleanup-gke`) validate
+  inputs, install pinned `gcloud`/`kubectl`/`helm`, fetch cluster credentials,
+  run `scripts/run-gke.sh`, and clean up releases by build ID.
+- Case buckets are created in the build's `PROJECT_ID` with the same
+  `BUCKET_PREFIX` so the existing `delete-buckets` and `cleanup-leaked-resources`
+  steps cover GPU/TPU runs unchanged.
+- Artifacts upload to `gs://<_INFRA_PREFIX>-run-results/subsystembenchmarks/branch=<branch>/<YYYYMMDD>/<BUILD_ID>/<release>/<YYYYMMDD-HHMMSS>/`,
+  which the unchanged `subsystembenchmarks-ingestion-cloudbuild.yaml` pipeline
+  loads into `history_subsystem` (rows carry `compute_accelerator_type` and
+  `machine_type`).
+- `_HF_TOKEN` must be empty and `_MODE` must be `nightly`; `COMMIT_SHA` must be
+  set so pods clone the exact revision under test.
+- **Additional one-time access for Cloud Build GKE triggers:**
+  - Trigger service account: `roles/container.developer` on
+    `<gpu-cluster-project>` and `<tpu-cluster-project>`, plus network
+    reachability from `cloud-build-worker-pool` to the cluster control planes
+    (adjust `_GKE_ENDPOINT` to `internal-ip` or `dns` if needed).
+  - GPU/TPU pod identities: `roles/storage.admin` conditioned on
+    `<_INFRA_PREFIX>-*` buckets in `<build-project>`, object write on
+    `gs://<_INFRA_PREFIX>-run-results`, `roles/monitoring.viewer` in
+    `<build-project>`, and `roles/storage.objectViewer` on the model weight
+    buckets.
+
+```bash
+gcloud builds triggers create manual \
+  --name=gcsfs-subsystembench-tpu-save \
+  --region=<LOCATION> \
+  --repo=<YOUR_REPO> \
+  --repo-type=<GITHUB|CLOUD_SOURCE_REPOSITORIES> \
+  --branch=main \
+  --build-config=cloudbuild/subsystembenchmarks/subsystembenchmarks-cloudbuild.yaml \
+  --substitutions=_ACCELERATOR=tpu,_INFRA_PREFIX=gcsfs-subsystembench,_ZONE=<tpu-zone>,_GROUP=checkpointing/pytorch_save,_GKE_CLUSTER=<tpu-cluster>,_GKE_CLUSTER_PROJECT=<tpu-cluster-project>,_GKE_CLUSTER_LOCATION=<tpu-region>,_TPU_PLACEMENT_POLICY=<tpu-placement-policy>,_MAX_CASES_PER_RELEASE=4
 ```
 
 ### Cleanup
