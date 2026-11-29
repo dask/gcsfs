@@ -11,6 +11,7 @@ import json
 import os
 import re
 import shlex
+import signal
 import subprocess
 import sys
 import textwrap
@@ -330,15 +331,19 @@ def _run_case_with_timeout(tmp_path, timeout_s, *cmd):
         'rc=0; run_case_with_timeout "$@" || rc=$?; echo "rc=$rc"\n'
     )
     marker = tmp_path / "timed_out"
+    log = tmp_path / "run.log"
     env = dict(os.environ, PYTHONFAULTHANDLER="1")
-    proc = subprocess.run(
-        ["bash", "-c", script, "bash", str(timeout_s), str(marker), *cmd],
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=120,
-    )
-    out = proc.stdout + proc.stderr
+    # Redirect to a regular file (like run-ci.sh's `>"$out/run.log" 2>&1`) so any leaked
+    # orphan process cannot hold a capture pipe open until the subprocess timeout.
+    with open(log, "w") as out_f:
+        subprocess.run(
+            ["bash", "-c", script, "bash", str(timeout_s), str(marker), *cmd],
+            env=env,
+            stdout=out_f,
+            stderr=subprocess.STDOUT,
+            timeout=120,
+        )
+    out = log.read_text()
     rc = int(re.findall(r"^rc=(\d+)$", out, re.M)[-1])
     return rc, out, marker
 
@@ -373,6 +378,141 @@ def test_run_case_with_timeout_dumps_each_process_alone_then_kills_all(tmp_path)
     pids = [int(p) for p in pid_file.read_text().split()]
     assert len(pids) == 5
     assert _wait_until_gone(pids) == []
+
+
+# Mirrors launcher._owned_process_group spawning torchrun (start_new_session=True) with
+# rank workers in the detached session, plus a nested detached child, a same-session
+# sibling, and a reparented member of root's process group.
+_HUNG_NEW_SESSION_CASE = textwrap.dedent("""
+    import os
+    import subprocess
+    import sys
+    import time
+
+
+    def record(pid_file, role):
+        with open(pid_file, "a") as f:
+            f.write(f"{role} {os.getpid()} {os.getpgrp()}\\n")
+            f.flush()
+
+
+    if __name__ == "__main__":
+        pid_file = sys.argv[1]
+        role = sys.argv[2] if len(sys.argv) > 2 else "root"
+        if role == "reparent_parent":
+            subprocess.Popen([sys.executable, __file__, pid_file, "reparented"])
+            sys.exit(0)
+        record(pid_file, role)
+        if role == "root":
+            subprocess.run(
+                [sys.executable, __file__, pid_file, "reparent_parent"], check=True
+            )
+            detached = subprocess.Popen(
+                [sys.executable, __file__, pid_file, "detached"],
+                start_new_session=True,
+            )
+            sibling = subprocess.Popen(
+                [sys.executable, __file__, pid_file, "sibling"],
+            )
+            detached.wait()
+            sibling.wait()
+        elif role == "detached":
+            grandchild = subprocess.Popen(
+                [sys.executable, __file__, pid_file, "grandchild"],
+            )
+            nested = subprocess.Popen(
+                [sys.executable, __file__, pid_file, "nested_detached"],
+                start_new_session=True,
+            )
+            grandchild.wait()
+            nested.wait()
+        else:
+            time.sleep(600)
+    """)
+
+
+def test_run_case_with_timeout_dumps_and_kills_new_session_children(tmp_path):
+    case = tmp_path / "hung_new_session.py"
+    case.write_text(_HUNG_NEW_SESSION_CASE)
+    pid_file = tmp_path / "pids"
+
+    try:
+        rc, out, marker = _run_case_with_timeout(
+            tmp_path, 3, sys.executable, str(case), str(pid_file)
+        )
+        pids_by_role = {}
+        pgids_by_role = {}
+        for line in pid_file.read_text().splitlines():
+            role, pid_s, pgid_s = line.split()
+            pids_by_role[role] = int(pid_s)
+            pgids_by_role[role] = int(pgid_s)
+
+        assert set(pids_by_role) == {
+            "root",
+            "sibling",
+            "reparented",
+            "detached",
+            "grandchild",
+            "nested_detached",
+        }
+        assert pgids_by_role["sibling"] == pgids_by_role["root"]
+        assert pgids_by_role["reparented"] == pgids_by_role["root"]
+        assert pgids_by_role["detached"] != pgids_by_role["root"]
+        assert pgids_by_role["grandchild"] == pgids_by_role["detached"]
+        assert pgids_by_role["nested_detached"] not in {
+            pgids_by_role["root"],
+            pgids_by_role["detached"],
+        }
+
+        assert rc == 124
+        assert marker.exists()
+
+        dumped_pids = [int(p) for p in re.findall(r"^===== pid (\d+): ", out, re.M)]
+        dumps = re.findall(r"^Fatal Python error: Aborted$", out, re.M)
+        all_pids = list(pids_by_role.values())
+        assert set(all_pids) <= set(dumped_pids), (
+            f"Missing stack dumps for detached-session processes: "
+            f"expected {pids_by_role}, dumped {dumped_pids}"
+        )
+        assert len(dumps) == len(dumped_pids)
+        assert dumped_pids.index(pids_by_role["grandchild"]) < dumped_pids.index(
+            pids_by_role["detached"]
+        )
+        assert dumped_pids.index(pids_by_role["nested_detached"]) < dumped_pids.index(
+            pids_by_role["detached"]
+        )
+        assert dumped_pids.index(pids_by_role["detached"]) < dumped_pids.index(
+            pids_by_role["root"]
+        )
+        mashed = re.compile(
+            r"Fatal Python error.*Fatal Python error|Thread 0x.*Thread 0x"
+        )
+        assert not [line for line in out.splitlines() if mashed.search(line)]
+        assert _wait_until_gone(all_pids) == []
+    finally:
+        # Clean up any leaked detached-session processes if an assertion failed.
+        if pid_file.exists():
+            recorded = [
+                (int(parts[1]), int(parts[2]))
+                for line in pid_file.read_text().splitlines()
+                if len(parts := line.split()) >= 3
+            ]
+            alive = set(_wait_until_gone([p for p, _ in recorded], timeout_s=0))
+            if alive:
+                my_pgid = os.getpgrp()
+                for pid, pgid in recorded:
+                    if pid not in alive:
+                        continue
+                    if pgid > 1 and pgid != my_pgid:
+                        try:
+                            os.killpg(pgid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                    try:
+                        os.kill(pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                _wait_until_gone(list(alive), timeout_s=5)
 
 
 def _wait_until_gone(pids, timeout_s=10):
