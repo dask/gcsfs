@@ -520,6 +520,20 @@ def test_run_torchrun_raises_when_local_nprocs_exceeds_device_count(
     assert capture_popen == []
 
 
+def test_use_torchrun_only_off_cpu_or_multi_node(monkeypatch):
+    group = nodes.NodeGroup(
+        node_rank=0, num_nodes=2, leader_addr="leader", rdzv_port=29400
+    )
+    # CPU single-node keeps main's mp.spawn / in-process process model.
+    assert launcher.use_torchrun(None) is False
+    assert launcher.use_torchrun(group) is True
+    assert launcher.use_torchrun(group, cpu_only=True) is True
+    for kind in ("cuda", "tpu"):
+        monkeypatch.setenv(accelerator.DEVICE_ENV, kind)
+        assert launcher.use_torchrun(None) is True
+        assert launcher.use_torchrun(None, cpu_only=True) is False
+
+
 @pytest.mark.timeout(180)
 def test_run_torchrun_launches_real_cpu_ranks(tmp_path, monkeypatch):
     monkeypatch.setenv(accelerator.DEVICE_ENV, "cpu")

@@ -162,6 +162,20 @@ def _run_managed(cmd: Sequence[str], env: Mapping[str, str]) -> None:
         raise RuntimeError(f"Subprocess exited with status {rc}: {' '.join(cmd)}")
 
 
+def use_torchrun(node_group: NodeGroup | None, *, cpu_only: bool = False) -> bool:
+    """Return True when ranks must launch through ``run_torchrun``.
+
+    CPU single-node runs keep main's process model (``mp.spawn`` ranks and
+    in-process Ray): ranks stay in the case's process group, which the
+    ``run-ci.sh`` timeout watchdog kills, and keep default thread pools
+    (torchrun sets ``OMP_NUM_THREADS=1``). Accelerators and multi-node jobs
+    use torchrun.
+    """
+    if node_group is not None:
+        return True
+    return not cpu_only and accelerator.device_kind() != "cpu"
+
+
 def run_torchrun(
     module: str,
     args: Sequence[str],
@@ -174,6 +188,9 @@ def run_torchrun(
     cpu_only: bool = False,
 ) -> bool:
     """Launch ``module`` via torchrun; return False if this node has no ranks.
+
+    Only for runs where ``use_torchrun`` is True; CPU single-node callers keep
+    main's helpers.
 
     ``cpu_only`` runs the ranks on CPU regardless of the detected accelerator,
     for ranks that never touch a device. Multi-node launches allocate rendezvous
