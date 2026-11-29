@@ -488,6 +488,30 @@ def test_run_managed_raises_runtime_error_with_exit_code(monkeypatch):
     assert signals_sent == [(77777, signal.SIGTERM), (77777, signal.SIGKILL)]
 
 
+@pytest.mark.parametrize("world_size", [3, 6])
+def test_run_torchrun_rejects_tpu_rank_counts_without_a_slice(
+    capture_popen, monkeypatch, world_size
+):
+    fake_device(monkeypatch, "tpu", 8)
+    with pytest.raises(accelerator.AcceleratorSetupError, match="ranks per host"):
+        launcher.run_torchrun("pkg.worker", [], world_size=world_size, rdzv_id="bad")
+    assert capture_popen == []
+
+
+def test_run_torchrun_rejects_tpu_hosts_with_odd_devices_per_node(
+    capture_popen, monkeypatch
+):
+    fake_device(monkeypatch, "tpu", 6)
+    group = nodes.NodeGroup(
+        node_rank=1, num_nodes=2, leader_addr="leader", rdzv_port=29400
+    )
+    with pytest.raises(accelerator.AcceleratorSetupError, match="got 6"):
+        launcher.run_torchrun(
+            "pkg.worker", [], world_size=12, rdzv_id="bad", node_group=group
+        )
+    assert capture_popen == []
+
+
 def test_run_torchrun_raises_when_local_nprocs_exceeds_device_count(
     on_tpu_4, capture_popen
 ):

@@ -25,6 +25,9 @@ ACCELERATOR_MODEL_ENV = "GCSFS_SUBSYSTEM_ACCELERATOR_MODEL"
 CHILD_MARKER_ENV = "_GCSFS_SUBSYSTEM_CHILD"
 _TORCH_AUTOLOAD_ENV = "TORCH_DEVICE_BACKEND_AUTOLOAD"
 CPU_MAX_RANKS = 16
+# Per-host TorchTPU process counts (one TensorCore each) that torch_tpu can build
+# a slice for; other counts fail with "No TPU topology found".
+TPU_LOCAL_WORLD_SIZES = (1, 2, 4, 8)
 
 
 class AcceleratorSetupError(RuntimeError):
@@ -91,10 +94,21 @@ def backend_name(world_size: int | None = None) -> str:
 def process_group_backend(world_size: int | None = None) -> str:
     """Return the ``init_process_group`` backend string for the active device.
 
-    CUDA keeps gloo for CPU-tensor collectives (e.g. object gathers) next to NCCL.
+    Accelerator backends keep gloo for CPU-tensor and object collectives.
     """
     name = backend_name(world_size)
-    return "cpu:gloo,cuda:nccl" if name == "nccl" else name
+    return {"nccl": "cpu:gloo,cuda:nccl", "tpu_dist": "cpu:gloo,tpu:tpu_dist"}.get(
+        name, name
+    )
+
+
+def check_tpu_local_world_size(nproc_per_node: int) -> None:
+    """Reject per-host TPU rank counts that TorchTPU cannot build a slice for."""
+    if nproc_per_node not in TPU_LOCAL_WORLD_SIZES:
+        raise AcceleratorSetupError(
+            f"TPU runs need {', '.join(map(str, TPU_LOCAL_WORLD_SIZES))} ranks per "
+            f"host (one TensorCore each), got {nproc_per_node}"
+        )
 
 
 def bind_rank(local_rank: int) -> "torch.device":
@@ -105,7 +119,7 @@ def bind_rank(local_rank: int) -> "torch.device":
 
     CUDA ranks map to ``local_rank % device_count`` so several ranks may share
     a GPU; TorchTPU reads rank/world-size env set by ``torchrun`` or
-    ``child_env.rank_env`` and owns one chip per process.
+    ``child_env.rank_env`` and owns one TensorCore per process.
     """
     kind = device_kind()
     if kind != "cpu" and os.environ.get(CHILD_MARKER_ENV) != "1":

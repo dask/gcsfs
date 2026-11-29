@@ -182,6 +182,8 @@ def run_torchrun(
     kind = "cpu" if cpu_only else accelerator.device_kind()
     per_node = _resolve_devices_per_node(devices_per_node, cpu_only=cpu_only)
     plan = placement.plan_world_size(world_size, kind, per_node, node_group)
+    if kind == "tpu":
+        accelerator.check_tpu_local_world_size(plan.local_nprocs or per_node)
 
     if plan.active_nodes == 1:
         if plan.local_nprocs == 0:

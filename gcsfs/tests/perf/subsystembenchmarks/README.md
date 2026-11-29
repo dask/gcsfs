@@ -36,7 +36,8 @@ where there is nothing to copy), and passing `--device=cpu` keeps them on CPU.
 - **Skip rules:** a CPU run without `--nodes` keeps main's rules: only
   `checkpointing/pytorch_{save,load,reshard}` cases wider than 16 ranks skip.
   Otherwise, without `--nodes`, a case that needs more devices than the host has
-  skips (`needs W devices; host has D`); accelerator ranks own one device each. With `--nodes`, multi-node cases must
+  skips (`needs W devices; host has D`); accelerator ranks own one device each
+  (one TensorCore on TPU, where a host runs 1, 2, 4 or 8 ranks). With `--nodes`, multi-node cases must
   divide evenly across `devices_per_node`, multi-node TPU runs require a full
   slice (`active_nodes == nodes`), and an unmatched `--nodes` exits 2.
   Unsupported framework/accelerator combinations are documented with repros in

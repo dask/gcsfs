@@ -146,6 +146,34 @@ def test_labels_and_backend_names(monkeypatch, kind, label, b1, b8):
     assert accelerator.backend_name() == b8
 
 
+@pytest.mark.parametrize(
+    "kind, world_size, expected",
+    [
+        ("cpu", 8, "gloo"),
+        ("cuda", 1, "cpu:gloo,cuda:nccl"),
+        ("cuda", 8, "cpu:gloo,cuda:nccl"),
+        ("tpu", 1, "gloo"),
+        ("tpu", 8, "cpu:gloo,tpu:tpu_dist"),
+    ],
+)
+def test_process_group_backend_keeps_gloo_for_cpu_collectives(
+    monkeypatch, kind, world_size, expected
+):
+    monkeypatch.setenv(accelerator.DEVICE_ENV, kind)
+    assert accelerator.process_group_backend(world_size) == expected
+
+
+@pytest.mark.parametrize("nproc", [1, 2, 4, 8])
+def test_check_tpu_local_world_size_accepts_slice_shapes(nproc):
+    accelerator.check_tpu_local_world_size(nproc)
+
+
+@pytest.mark.parametrize("nproc", [0, 3, 5, 6, 7, 16])
+def test_check_tpu_local_world_size_rejects_other_counts(nproc):
+    with pytest.raises(accelerator.AcceleratorSetupError, match="1, 2, 4, 8"):
+        accelerator.check_tpu_local_world_size(nproc)
+
+
 def test_ray_resources_gives_each_accelerator_task_one_device(monkeypatch):
     monkeypatch.setenv(accelerator.DEVICES_PER_NODE_ENV, "8")
 
