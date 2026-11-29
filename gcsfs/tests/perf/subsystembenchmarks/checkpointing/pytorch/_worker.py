@@ -54,48 +54,111 @@ def _node_rank() -> int:
     return int(raw) if raw else 0
 
 
+class _NodeWindow:
+    """Rank 0's timed window, with a ResourceMonitor on every node's local rank 0.
+
+    The monitor is rooted at the torchrun agent (the ranks' parent), so it covers
+    every rank on its node.
+    """
+
+    def __init__(self) -> None:
+        local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+        self.monitor = ResourceMonitor(pid=os.getppid()) if local_rank == 0 else None
+        self.start = 0.0
+        self.end = 0.0
+
+    def __enter__(self) -> _NodeWindow:
+        if self.monitor is not None:
+            self.monitor.__enter__()
+        self.start = time.time()
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.end = time.time()
+        if self.monitor is not None:
+            self.monitor.__exit__(*exc)
+
+    def snapshot(self) -> dict | None:
+        m = self.monitor
+        if m is None:
+            return None
+        return {
+            "max_cpu": m.max_cpu,
+            "max_mem": m.max_mem,
+            "net_recv": m.net_recv,
+            "net_sent": m.net_sent,
+            "duration": m.duration,
+            "vcpus": m.vcpus,
+        }
+
+
+def _merge_snapshots(snapshots: list[dict]) -> dict:
+    """Peak CPU and memory of the busiest node; network bytes summed over nodes.
+
+    ``snapshots[0]`` is node 0's (global rank 0 is its local rank 0) and supplies
+    the window duration and per-node vCPU count.
+    """
+    leader = snapshots[0]
+    return {
+        "max_cpu": max(s["max_cpu"] for s in snapshots),
+        "max_mem": max(s["max_mem"] for s in snapshots),
+        "net_recv": sum(s["net_recv"] for s in snapshots),
+        "net_sent": sum(s["net_sent"] for s in snapshots),
+        "duration": leader["duration"],
+        "vcpus": leader["vcpus"],
+    }
+
+
 def _reduce_gathered(
-    gathered: list[tuple[int, list[tuple[float, float]], dict]],
+    gathered: list[tuple[int, list[tuple[float, float]], dict, dict | None]],
     world_size: int,
     rounds: int,
-) -> tuple[list[float], list[dict]]:
+) -> tuple[list[float], list[dict], dict]:
     by_node: dict[int, list[list[tuple[float, float]]]] = {}
     stats: list[dict] = []
-    for n_rank, rank_durations, rank_stats in gathered:
+    snapshots: list[dict] = []
+    for n_rank, rank_durations, rank_stats, snapshot in gathered:
         by_node.setdefault(n_rank, []).append(rank_durations)
         stats.append(rank_stats)
+        if snapshot is not None:
+            snapshots.append(snapshot)
 
     all_normalized = []
     for n_rank in sorted(by_node):
         all_normalized.extend(_normalize_local_results(by_node[n_rank], rounds))
-    return reduce_durations(all_normalized, world_size, rounds), stats
+    durations = reduce_durations(all_normalized, world_size, rounds)
+    return durations, stats, _merge_snapshots(snapshots)
 
 
-def _write_result(
-    result_file: str,
-    gathered: list[tuple[int, list[tuple[float, float]], dict]],
-    world_size: int,
+def _gather_and_write(
+    result_file: str | None,
+    window: _NodeWindow,
+    durations: list[tuple[float, float]],
+    stats: dict,
     rounds: int,
-    window_start: float,
-    window_end: float,
-    monitor: ResourceMonitor,
 ) -> None:
-    durations, stats = _reduce_gathered(gathered, world_size, rounds)
-    payload = {
-        "durations": durations,
-        "window": [window_start, window_end],
-        "resource_metrics": {
-            "max_cpu": monitor.max_cpu,
-            "max_mem": monitor.max_mem,
-            "net_recv": monitor.net_recv,
-            "net_sent": monitor.net_sent,
-            "duration": monitor.duration,
-            "vcpus": monitor.vcpus,
-        },
-        "stats": stats,
-    }
+    """Gather every rank's timings, stats and node snapshot; rank 0 writes them."""
+    rank = dist.get_rank()
+    world_size = dist.get_world_size()
+    payload = (_node_rank(), durations, stats, window.snapshot())
+    gathered = [None] * world_size if rank == 0 else None
+    dist.gather_object(payload, gathered, dst=0)
+    if rank != 0:
+        return
+    assert result_file is not None
+    reduced, all_stats, resource_metrics = _reduce_gathered(
+        gathered, world_size, rounds  # type: ignore[arg-type]
+    )
     with open(result_file, "w") as f:
-        json.dump(payload, f)
+        json.dump(
+            {
+                "durations": reduced,
+                "window": [window.start, window.end],
+                "resource_metrics": resource_metrics,
+                "stats": all_stats,
+            },
+            f,
+        )
 
 
 def _run_save(
@@ -107,7 +170,6 @@ def _run_save(
     result_file: str | None,
 ) -> None:
     rank = dist.get_rank()
-    world_size = dist.get_world_size()
     _, FsspecWriter = import_fsspec_filesystem()
 
     layout = params.target_layout()
@@ -115,26 +177,15 @@ def _run_save(
     warm_up(prefix, device)
     dist.barrier()
 
-    monitor = ResourceMonitor(pid=os.getppid()) if rank == 0 else None
-    window_start = 0.0
-    window_end = 0.0
     durations: list[tuple[float, float]] = []
     planner: RecordingSavePlanner | None = None
-
-    if monitor is not None:
-        monitor.__enter__()
-        window_start = time.time()
-    try:
+    with _NodeWindow() as window:
         for r in range(params.rounds):
             planner = RecordingSavePlanner()
             writer = FsspecWriter(step_prefix(prefix, r))
             durations.append(
                 timed(device, dcp.save, state, storage_writer=writer, planner=planner)
             )
-    finally:
-        if monitor is not None:
-            window_end = time.time()
-            monitor.__exit__(None, None, None)
 
     # Keep only the last step (verified and sized by the runner). Deleting after the
     # monitored window keeps the DELETE traffic out of the resource metrics.
@@ -144,21 +195,13 @@ def _run_save(
             fs.rm(root, recursive=True)
 
     assert planner is not None
-    payload = (_node_rank(), durations, {"bytes_written": planner.bytes_written})
-    gathered = [None] * world_size if rank == 0 else None
-    dist.gather_object(payload, gathered, dst=0)
-
-    if rank == 0:
-        assert result_file is not None and monitor is not None
-        _write_result(
-            result_file,
-            gathered,  # type: ignore[arg-type]
-            world_size,
-            params.rounds,
-            window_start,
-            window_end,
-            monitor,
-        )
+    _gather_and_write(
+        result_file,
+        window,
+        durations,
+        {"bytes_written": planner.bytes_written},
+        params.rounds,
+    )
     dist.barrier()
 
 
@@ -201,7 +244,6 @@ def _run_load(
     result_file: str | None,
 ) -> None:
     rank = dist.get_rank()
-    world_size = dist.get_world_size()
     FsspecReader, _ = import_fsspec_filesystem()
 
     layout = params.target_layout()
@@ -210,47 +252,24 @@ def _run_load(
     warm_up(prefix, device)
     dist.barrier()
 
-    monitor = ResourceMonitor(pid=os.getppid()) if rank == 0 else None
-    window_start = 0.0
-    window_end = 0.0
     durations: list[tuple[float, float]] = []
     planner: RecordingLoadPlanner | None = None
-
-    if monitor is not None:
-        monitor.__enter__()
-        window_start = time.time()
-    try:
+    with _NodeWindow() as window:
         for _ in range(params.rounds):
             planner = RecordingLoadPlanner()
             reader = FsspecReader(prefix)
             durations.append(
                 timed(device, dcp.load, state, storage_reader=reader, planner=planner)
             )
-    finally:
-        if monitor is not None:
-            window_end = time.time()
-            monitor.__exit__(None, None, None)
 
     assert planner is not None
-    payload = (
-        _node_rank(),
+    _gather_and_write(
+        result_file,
+        window,
         durations,
         {"read_items": planner.read_items, "bytes_fetched": planner.bytes_fetched},
+        params.rounds,
     )
-    gathered = [None] * world_size if rank == 0 else None
-    dist.gather_object(payload, gathered, dst=0)
-
-    if rank == 0:
-        assert result_file is not None and monitor is not None
-        _write_result(
-            result_file,
-            gathered,  # type: ignore[arg-type]
-            world_size,
-            params.rounds,
-            window_start,
-            window_end,
-            monitor,
-        )
 
     assert_loaded_state(
         rank,

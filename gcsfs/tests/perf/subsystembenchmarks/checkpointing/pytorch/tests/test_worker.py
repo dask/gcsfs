@@ -138,15 +138,31 @@ def test_worker_save_source_and_load_roundtrip(tmp_path, tiny_models):
     assert all(s["bytes_fetched"] > 0 and s["read_items"] > 0 for s in data["stats"])
 
 
-def test_reduce_gathered_normalizes_clocks_per_node():
+def _snapshot(max_cpu, max_mem, net_recv, net_sent, duration=3.0, vcpus=8):
+    return {
+        "max_cpu": max_cpu,
+        "max_mem": max_mem,
+        "net_recv": net_recv,
+        "net_sent": net_sent,
+        "duration": duration,
+        "vcpus": vcpus,
+    }
+
+
+def test_reduce_gathered_normalizes_clocks_and_merges_node_snapshots():
     # Node 0 has monotonic epoch around 1000s; Node 1 has epoch around 5000s.
+    # Each node's local rank 0 carries that node's ResourceMonitor snapshot.
+    node0 = _snapshot(40.0, 100.0, 10.0, 1.0, duration=3.0)
+    node1 = _snapshot(60.0, 80.0, 30.0, 2.0, duration=9.0, vcpus=4)
     gathered = [
-        (0, [(1000.0, 1002.0), (1010.0, 1011.5)], {"bytes_written": 10}),
-        (0, [(1000.2, 1002.5), (1010.1, 1011.0)], {"bytes_written": 20}),
-        (1, [(5000.0, 5003.0), (5010.0, 5012.0)], {"bytes_written": 30}),
-        (1, [(5000.5, 5002.8), (5010.2, 5011.8)], {"bytes_written": 40}),
+        (0, [(1000.0, 1002.0), (1010.0, 1011.5)], {"bytes_written": 10}, node0),
+        (0, [(1000.2, 1002.5), (1010.1, 1011.0)], {"bytes_written": 20}, None),
+        (1, [(5000.0, 5003.0), (5010.0, 5012.0)], {"bytes_written": 30}, node1),
+        (1, [(5000.5, 5002.8), (5010.2, 5011.8)], {"bytes_written": 40}, None),
     ]
-    durations, stats = _worker._reduce_gathered(gathered, world_size=4, rounds=2)
+    durations, stats, metrics = _worker._reduce_gathered(
+        gathered, world_size=4, rounds=2
+    )
     assert durations == pytest.approx([3.0, 2.0])
     assert stats == [
         {"bytes_written": 10},
@@ -154,6 +170,39 @@ def test_reduce_gathered_normalizes_clocks_per_node():
         {"bytes_written": 30},
         {"bytes_written": 40},
     ]
+    # Busiest node's CPU and memory; network summed; window and vCPUs of node 0.
+    assert metrics == _snapshot(60.0, 100.0, 40.0, 3.0, duration=3.0, vcpus=8)
+
+
+@pytest.mark.parametrize("local_rank, monitored", [("0", True), ("1", False)])
+def test_node_window_monitors_on_local_rank_zero_only(
+    monkeypatch, local_rank, monitored
+):
+    started = []
+
+    class _FakeMonitor:
+        max_cpu, max_mem, net_recv, net_sent, duration, vcpus = 5.0, 6.0, 7, 8, 1.5, 2
+
+        def __init__(self, pid):
+            started.append(pid)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            pass
+
+    monkeypatch.setattr(_worker, "ResourceMonitor", _FakeMonitor)
+    monkeypatch.setattr(_worker.os, "getppid", lambda: 4242)
+    monkeypatch.setenv("LOCAL_RANK", local_rank)
+    with _worker._NodeWindow() as window:
+        pass
+    assert window.start <= window.end
+    if monitored:
+        assert started == [4242]  # rooted at this node's torchrun agent
+        assert window.snapshot() == _snapshot(5.0, 6.0, 7, 8, 1.5, 2)
+    else:
+        assert started == [] and window.snapshot() is None
 
 
 @pytest.mark.parametrize(

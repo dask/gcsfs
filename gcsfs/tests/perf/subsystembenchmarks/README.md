@@ -125,8 +125,9 @@ served (`ReadObject`/`BidiReadObject`) from each case bucket.
 
 The monitoring window covers the driver run: all rounds plus dataset build or
 model setup. Off CPU (or with `--nodes`), `checkpointing/pytorch_{save,load,reshard}`
-instead window rank 0's timed rounds after model setup and warm-up, with the
-ResourceMonitor rooted at rank 0's `torchrun` agent. The window excludes the corpus upload, model staging,
+instead window rank 0's timed rounds after model setup and warm-up, with a
+ResourceMonitor on every node (peak CPU and memory of the busiest node, network
+bytes summed over nodes). The window excludes the corpus upload, model staging,
 and the untimed setup checkpoint, and is widened to Cloud Monitoring's 60-second
 grid.
 
