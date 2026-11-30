@@ -40,6 +40,7 @@ def _recording_factory(default_parallel_upload=False):
         return mock.MagicMock(
             parallel_upload=kwargs.get("parallel_upload", default_parallel_upload),
             finalize_on_close=kwargs.get("finalize_on_close"),
+            parallel_upload_threshold=0,
         )
 
     return factory, created
@@ -173,31 +174,37 @@ def test_bigquery_schema_declares_every_published_column():
 
 
 @pytest.mark.parametrize(
-    "bucket_type, parallel_upload, configured, expected_option, expected_used",
+    "bucket_type, parallel_upload, conf, expected_option, expected_used",
     [
-        ("regional", True, False, True, True),
-        ("zonal", True, False, True, True),
+        ("regional", True, {}, True, True),
+        ("zonal", True, {}, True, True),
+        ("standard_rcu_z", True, {}, True, True),
         # An off case stays off on a filesystem that is on by configuration.
-        ("regional", False, True, False, False),
-        ("zonal", False, True, False, False),
+        ("regional", False, {"parallel_upload": True}, False, False),
+        ("zonal", False, {"parallel_upload": True}, False, False),
         # A case that does not set the option follows the configuration, but
         # unfinalized Zonal writes do not route to parallel upload.
-        ("regional", None, True, True, True),
-        ("zonal", None, True, True, False),
+        ("regional", None, {"parallel_upload": True}, True, True),
+        ("zonal", None, {"parallel_upload": True}, True, False),
+        # Writes below the threshold and unfinalized RCU writes stay sequential.
+        ("regional", True, {"parallel_upload_threshold": 1}, True, False),
+        ("standard_rcu_z", True, {"finalize_on_close": False}, True, False),
     ],
 )
 def test_put_fixture_sets_the_option_on_a_real_filesystem(
     extended_gcs_factory,
     bucket_type,
     parallel_upload,
-    configured,
+    conf,
     expected_option,
     expected_used,
 ):
     """The real filesystem takes a case's kwargs and reports whether parallel upload runs."""
     params = _upload_params(bucket_type, parallel_upload)
+    # The 0-byte source reaches a 0 threshold unless a case sets its own.
+    gcs_conf = {"parallel_upload": False, "parallel_upload_threshold": 0, **conf}
 
-    with mock.patch.dict(fsspec.config.conf, {"gcs": {"parallel_upload": configured}}):
+    with mock.patch.dict(fsspec.config.conf, {"gcs": gcs_conf}):
         gen = bench_conftest._benchmark_put_fixture_helper(
             extended_gcs_factory, params, "benchmark-put"
         )
