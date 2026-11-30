@@ -75,7 +75,9 @@ class ResourceMonitor:
                         current_mem += proc_obj.memory_info().rss
                         total_cpu += proc_obj.cpu_percent(interval=None)
                     except (psutil.NoSuchProcess, psutil.AccessDenied):
-                        if proc_obj is root:
+                        # An explicit pid's tree ends with its root; the
+                        # benchmark's own tree (pid=None) keeps main's skip.
+                        if proc_obj is root and self._pid is not None:
                             return
                         continue
 
@@ -87,7 +89,8 @@ class ResourceMonitor:
                 if current_mem > self.max_mem:
                     self.max_mem = current_mem
             except (psutil.NoSuchProcess, psutil.AccessDenied):
-                return
+                if self._pid is not None:
+                    return
 
             self._stop_event.wait(self.interval)
 

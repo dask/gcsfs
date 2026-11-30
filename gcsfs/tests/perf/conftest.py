@@ -6,8 +6,15 @@ import pytest
 
 
 @pytest.fixture(autouse=True)
-def _isolate_process_env():
-    """Snapshot and restore ``os.environ`` around each test."""
+def _isolate_process_env(request):
+    """Snapshot and restore ``os.environ`` around each infrastructure unit test.
+
+    Real benchmark sessions (``--run-benchmarks``) keep main's process env across
+    cases: state such as a module-scoped Ray cluster's env must persist.
+    """
+    if request.config.getoption("--run-benchmarks", default=False):
+        yield
+        return
     snapshot = dict(os.environ)
     try:
         yield

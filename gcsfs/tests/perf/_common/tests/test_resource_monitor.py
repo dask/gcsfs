@@ -144,3 +144,28 @@ def test_resource_monitor_stops_when_root_is_no_longer_running(monkeypatch):
     assert root_proc.is_running.call_count == 2
     assert monitor.max_mem == 1500
     assert monitor.max_cpu == 25.0
+
+
+def test_self_monitor_keeps_sampling_after_transient_access_denied(monkeypatch):
+    """pid=None (the benchmark's own process tree) keeps main's skip-and-continue."""
+    root_proc = mock.MagicMock()
+    root_proc.pid = 333
+    root_proc.create_time.return_value = 1.0
+    root_proc.is_running.return_value = True
+    root_proc.children.return_value = []
+    root_proc.memory_info.side_effect = [
+        psutil.AccessDenied(333),
+        SimpleNamespace(rss=700),
+        SimpleNamespace(rss=700),
+        SimpleNamespace(rss=700),
+    ] + [SimpleNamespace(rss=700)] * 1000
+    root_proc.cpu_percent.return_value = 5.0
+
+    monkeypatch.setattr(psutil, "Process", lambda pid=None: root_proc)
+
+    with ResourceMonitor(interval=0.01) as monitor:
+        deadline = time.monotonic() + 2.0
+        while monitor.max_mem == 0.0 and time.monotonic() < deadline:
+            time.sleep(0.01)
+
+    assert monitor.max_mem == 700
