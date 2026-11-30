@@ -115,7 +115,7 @@ def test_run_torchrun_single_node_standalone_command(on_cpu, capture_popen):
     assert call["env"][accelerator.DEVICE_ENV] == "cpu"
 
 
-def test_run_torchrun_multinode_c10d_increments_port_and_sets_timeouts(
+def test_run_torchrun_multinode_static_rdzv_increments_port_and_sets_timeout(
     on_cuda_8, capture_popen
 ):
     group = nodes.NodeGroup(
@@ -154,10 +154,10 @@ def test_run_torchrun_multinode_c10d_increments_port_and_sets_timeouts(
         "--nnodes=2",
         "--nproc_per_node=8",
         "--node_rank=0",
-        "--rdzv_backend=c10d",
+        "--rdzv_backend=static",
         "--rdzv_endpoint=leader:29400",
         "--rdzv_id=case-1",
-        "--rdzv_conf=read_timeout=7200,join_timeout=7200",
+        "--rdzv_conf=timeout=4500",
         "-m",
         "pkg.worker",
         "--step",
@@ -579,9 +579,12 @@ def test_multinode_tpu_keeps_inherited_torchtpu_settings(
     assert "TORCH_DEVICE_BACKEND_AUTOLOAD" not in env
 
 
-def test_rdzv_timeouts_equal(on_cuda_8, capture_popen):
-    assert launcher.RDZV_READ_TIMEOUT_S == 7200
-    assert launcher.RDZV_JOIN_TIMEOUT_S == 7200
+def test_rdzv_timeout_covers_leader_setup_but_not_the_tpu_time_limit(
+    on_cuda_8, capture_popen
+):
+    # Leader-only setup before its torchrun: <= 3600 s Rapid Cache wait plus
+    # save_source; must stay well below the 120-minute shared TPU queue limit.
+    assert 3600 < launcher.RDZV_TIMEOUT_S < 7200
     group = nodes.NodeGroup(
         node_rank=0, num_nodes=2, leader_addr="leader", rdzv_port=29400
     )
@@ -597,7 +600,7 @@ def test_rdzv_timeouts_equal(on_cuda_8, capture_popen):
         )
         is True
     )
-    assert "--rdzv_conf=read_timeout=7200,join_timeout=7200" in capture_popen[-1]["cmd"]
+    assert "--rdzv_conf=timeout=4500" in capture_popen[-1]["cmd"]
 
 
 def test_next_rdzv_port_rejects_overflow():
@@ -1169,3 +1172,46 @@ def test_run_json_worker_propagates_launch_failure():
 
     with pytest.raises(RuntimeError, match="status 1"):
         launcher.run_json_worker(_fail, "m", [], {}, expect_result=True)
+
+
+def _run_echo_node(node_rank, port, out_dir, delay_s):
+    time.sleep(delay_s)
+    os.environ[accelerator.DEVICE_ENV] = "cpu"
+    group = nodes.NodeGroup(
+        node_rank=node_rank, num_nodes=2, leader_addr="127.0.0.1", rdzv_port=port
+    )
+    launcher.run_torchrun(
+        "gcsfs.tests.perf.subsystembenchmarks.tests._torchrun_echo_worker",
+        [out_dir],
+        world_size=4,
+        rdzv_id="echo-2n",
+        node_group=group,
+        devices_per_node=2,
+    )
+
+
+@pytest.mark.timeout(240)
+def test_multinode_global_rank0_runs_on_node0_even_if_node1_starts_first(tmp_path):
+    """Global rank 0 (which writes results) must be on node 0, not the first joiner."""
+    from gcsfs.tests.perf.subsystembenchmarks._common import ports
+
+    port = ports.find_free_port()
+    ctx = multiprocessing.get_context("spawn")
+    dirs = {rank: tmp_path / f"node{rank}" for rank in (0, 1)}
+    for d in dirs.values():
+        d.mkdir()
+    procs = [
+        ctx.Process(target=_run_echo_node, args=(1, port, str(dirs[1]), 0.0)),
+        ctx.Process(target=_run_echo_node, args=(0, port, str(dirs[0]), 3.0)),
+    ]
+    for proc in procs:
+        proc.start()
+    for proc in procs:
+        proc.join(timeout=200)
+    assert [proc.exitcode for proc in procs] == [0, 0]
+
+    def ranks(node):
+        return sorted(int(p.stem.split("-")[1]) for p in dirs[node].glob("rank-*.json"))
+
+    assert ranks(0) == [0, 1]
+    assert ranks(1) == [2, 3]

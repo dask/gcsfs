@@ -25,10 +25,12 @@ from gcsfs.tests.perf.subsystembenchmarks._common.child_env import (  # noqa: F4
 )
 from gcsfs.tests.perf.subsystembenchmarks._common.nodes import NodeGroup
 
-# read_timeout bounds how long followers wait during leader setup (up to 3600s
-# Rapid Cache wait + save_source); GKE backoffLimit: 0 bounds dead-follower wait.
-RDZV_READ_TIMEOUT_S = 7200
-RDZV_JOIN_TIMEOUT_S = 7200
+# Static rendezvous timeout: how long a node waits for the others to join. It must
+# cover leader-only setup before the leader's torchrun (up to 3600 s Rapid Cache
+# wait plus save_source) yet stay well below the 120-minute shared TPU queue limit,
+# so a wedged peer fails the case instead of the whole release. GKE backoffLimit: 0
+# bounds the wait on a dead peer.
+RDZV_TIMEOUT_S = 4500
 
 _TPU_TORCHRUN_MODULE = "gcsfs.tests.perf.subsystembenchmarks._common._tpu_torchrun"
 _SHUTDOWN_GRACE_S = 10
@@ -37,7 +39,7 @@ _rdzv_step = 0
 
 
 def next_rdzv_port(node_group: NodeGroup) -> int:
-    """Allocate the next sequential c10d rendezvous port for multi-node launches.
+    """Allocate the next sequential rendezvous port for multi-node launches.
 
     Every node keeps its own counter, so all nodes must make the same sequence of
     multi-node ``run_torchrun`` calls (nodes outside a phase still advance it).
@@ -232,15 +234,17 @@ def run_torchrun(
         if plan.local_nprocs == 0:
             return False
         endpoint = _format_rdzv_endpoint(node_group.leader_addr, port)
+        # Static rendezvous: torchrun honours --node_rank (c10d ignores it and
+        # orders agents by hostname), so global rank 0 -- which writes results and
+        # leads the TPU slice -- always runs on node 0, which also hosts the store.
         torchrun_args = [
             f"--nnodes={plan.active_nodes}",
             f"--nproc_per_node={plan.local_nprocs}",
             f"--node_rank={node_group.node_rank}",
-            "--rdzv_backend=c10d",
+            "--rdzv_backend=static",
             f"--rdzv_endpoint={endpoint}",
             f"--rdzv_id={rdzv_id}",
-            f"--rdzv_conf=read_timeout={RDZV_READ_TIMEOUT_S},"
-            f"join_timeout={RDZV_JOIN_TIMEOUT_S}",
+            f"--rdzv_conf=timeout={RDZV_TIMEOUT_S}",
         ]
     torchrun_args += ["-m", module, *args]
 

@@ -240,8 +240,8 @@ When running a multi-node job (`--nodes` > 1 or inherited `GCSFS_SUBSYSTEM_NODES
 | `GCSFS_SUBSYSTEM_NODES` | Total node count (`>= 1`); overridden by `--nodes` when passed on the CLI, otherwise preserved from the environment. |
 | `GCSFS_SUBSYSTEM_DEVICES_PER_NODE` | Accelerators per node (`>= 1`); overridden by `--devices-per-node` when passed on the CLI, otherwise preserved from the environment (or the `--device` default). |
 | `GCSFS_SUBSYSTEM_NODE_RANK` | 0-based rank of this node (`0` is the leader; required when `GCSFS_SUBSYSTEM_NODES > 1`). |
-| `GCSFS_SUBSYSTEM_LEADER_ADDR` | Hostname or IP address of rank 0 for c10d rendezvous (required when `GCSFS_SUBSYSTEM_NODES > 1`). |
-| `GCSFS_SUBSYSTEM_RDZV_PORT` | Base TCP port for c10d rendezvous (defaults to `29400`; incremented per multi-node launch). |
+| `GCSFS_SUBSYSTEM_LEADER_ADDR` | Hostname or IP address of node 0, which hosts the static torchrun rendezvous store and global rank 0 (required when `GCSFS_SUBSYSTEM_NODES > 1`). |
+| `GCSFS_SUBSYSTEM_RDZV_PORT` | Base TCP port for the static torchrun rendezvous (defaults to `29400`; incremented per multi-node launch). |
 | `SSB_IMAGE` | Container image of the benchmark pod; recorded as `ssb_image` in the results JSON `machine_info` when set. |
 | `GCSFS_SUBSYSTEM_ACCELERATOR_MODEL` | Accelerator model label for reporting metadata (for example `NVIDIA H200` or `tpu7x`); defaults to the device kind, and CPU runs report `none`. |
 | `GCSFS_SUBSYSTEM_TPU_SLICE_TOPOLOGY` | TPU slice topology for multi-node TPU `torchrun` launches (forwarded to `TORCH_TPU_TOPOLOGY`). |
