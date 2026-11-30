@@ -406,3 +406,49 @@ def test_devices_per_node_comes_from_accelerator(monkeypatch):
     assert placement.devices_per_node() == accelerator.CPU_MAX_RANKS
     fake_device(monkeypatch, "tpu", 4)
     assert placement.devices_per_node() == 4
+
+
+@pytest.mark.parametrize("ws", [3, 5, 6, 7])
+def test_plan_tpu_skips_local_ranks_torchtpu_cannot_slice(ws):
+    result = placement.plan(_case(ws=ws), "tpu", 8, None)
+    assert isinstance(result, placement.Skip)
+    assert "1, 2, 4, 8" in result.reason
+
+
+@pytest.mark.parametrize("ws", [1, 2, 4, 8])
+def test_plan_tpu_keeps_supported_local_ranks(ws):
+    assert placement.plan(_case(ws=ws), "tpu", 8, None) == placement.Placement(
+        active_nodes=1, local_nprocs=ws, devices_needed=ws
+    )
+
+
+def test_plan_tpu_multi_node_checks_ranks_per_host():
+    result = placement.plan(_case(ws=12, multi_node=True), "tpu", 6, 2)
+    assert isinstance(result, placement.Skip)
+    assert "1, 2, 4, 8" in result.reason
+
+
+def test_plan_tpu_host_only_ignores_tensorcore_rule():
+    result = placement.plan(_case(ws=3, host_only=True), "tpu", 8, None)
+    assert isinstance(result, placement.Placement)
+
+
+def test_plan_skips_devices_a_framework_does_not_support():
+    case = _case(ws=8)
+    case.UNSUPPORTED_DEVICES = ("tpu",)
+    result = placement.plan(case, "tpu", 8, None)
+    assert isinstance(result, placement.Skip)
+    assert "tpu" in result.reason
+    assert isinstance(placement.plan(case, "cuda", 8, None), placement.Placement)
+
+
+def test_list_cases_lightning_on_tpu_is_empty(monkeypatch):
+    pytest.importorskip("lightning")
+    monkeypatch.setenv(accelerator.DEVICE_ENV, "tpu")
+    monkeypatch.setenv(placement.DEVICES_PER_NODE_ENV, "8")
+    suite_dir = os.path.join(
+        os.path.dirname(os.path.dirname(__file__)),
+        "checkpointing",
+        "pytorch_lightning",
+    )
+    assert cli.collect_cases(suite_dir) == []

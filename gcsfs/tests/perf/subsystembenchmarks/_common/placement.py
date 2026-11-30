@@ -68,6 +68,12 @@ def nodes_needed(world_size: int, per_node: int) -> int:
     return math.ceil(world_size / per_node)
 
 
+def _tpu_ranks_skip(ranks_per_host: int) -> Skip:
+    """Skip TPU rank counts TorchTPU cannot build a slice for (one TensorCore each)."""
+    allowed = ", ".join(map(str, accelerator.TPU_LOCAL_WORLD_SIZES))
+    return Skip(f"TPU runs need {allowed} ranks per host, case needs {ranks_per_host}")
+
+
 def _size_placement(
     *,
     world_size: int,
@@ -96,6 +102,8 @@ def _size_placement(
         return Placement(active_nodes=1, local_nprocs=local_nprocs, devices_needed=0)
 
     if need <= per_node:
+        if accel == "tpu" and need not in accelerator.TPU_LOCAL_WORLD_SIZES:
+            return _tpu_ranks_skip(need)
         local_nprocs = world_size if node_rank == 0 else 0
         return Placement(
             active_nodes=1,
@@ -113,6 +121,9 @@ def _size_placement(
         return Skip(
             f"needs {need} devices, not evenly divisible by {per_node} devices per node"
         )
+
+    if accel == "tpu" and per_node not in accelerator.TPU_LOCAL_WORLD_SIZES:
+        return _tpu_ranks_skip(per_node)
 
     active_nodes = need // per_node
     local_nprocs = per_node if node_rank < active_nodes else 0
@@ -132,6 +143,11 @@ def plan(
 ) -> Placement | Skip:
     """Plan node and rank placement for ``params``, or return a ``Skip`` decision."""
     norm_accel = _normalize_accel(accel)
+    if norm_accel in getattr(params, "UNSUPPORTED_DEVICES", ()):
+        return Skip(
+            f"{type(params).__name__} does not support {norm_accel} "
+            "(see limitations.md)"
+        )
     max_ws = params.max_world_size()
     host_only = is_host_only(params)
     need = 0 if host_only else max_ws
@@ -182,6 +198,9 @@ def plan_world_size(
             devices_needed=min(world_size, devices_per_node),
         )
 
+    if norm_accel == "tpu":
+        # Launch-time callers get the TorchTPU error type, not a placement skip.
+        accelerator.check_tpu_local_world_size(min(world_size, devices_per_node))
     result = _size_placement(
         world_size=world_size,
         need=world_size,
