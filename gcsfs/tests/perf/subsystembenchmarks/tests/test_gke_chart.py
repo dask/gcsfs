@@ -597,6 +597,7 @@ echo "helm $*" >> "$STUB_STATE/calls.log"
 case "$1" in
   version) echo v4.3.2 ;;
   install)
+    sleep "${STUB_INSTALL_SLEEP:-0}"
     echo "$2" >> "$STUB_STATE/installed"
     if [[ "${STUB_INSTALL_RC:-0}" != 0 ]]; then
       echo "Error: INSTALLATION FAILED: cannot re-use a name" >&2
@@ -663,6 +664,7 @@ def _stub_env(tmp_path, cases=None, **extra):
         PATH=f"{bin_dir}:{os.environ['PATH']}",
         SSB_PYTHON=str(stub_py),
         SSB_POLL_SECONDS="0",
+        SSB_TEST_MODE="1",
         STUB_STATE=str(state),
     )
     env.update(extra)
@@ -1102,3 +1104,41 @@ def test_run_gke_passes_remaining_deadline_to_job(tmp_path):
     (install,) = [c for c in calls if c.startswith("helm install")]
     deadline = int(re.search(r"activeDeadlineSeconds=(\d+)", install).group(1))
     assert 890 <= deadline <= 900
+
+
+def test_run_gke_stops_installing_once_the_deadline_has_passed(tmp_path):
+    """activeDeadlineSeconds must stay positive: no install after the deadline."""
+    proc, calls = _run_gke(
+        tmp_path,
+        [
+            *_GPU_ARGS,
+            "--group",
+            "checkpointing/pytorch_save",
+            "--deadline-seconds",
+            "1",
+        ],
+        cases=_cases_json(1, 2),
+        STUB_STATES="R;R",
+        STUB_INSTALL_SLEEP="1.5",
+    )
+    assert proc.returncode == 1, proc.stdout + proc.stderr
+    assert "exceeded before launching remaining releases" in proc.stderr
+    installed = _helm(calls, "install")
+    assert len(installed) == 1
+    assert _helm(calls, "uninstall") == installed
+
+
+def test_run_gke_clamps_poll_interval_outside_tests(tmp_path):
+    """A zero poll interval would hammer shared API servers."""
+    env = _stub_env(tmp_path, STUB_STATES="R,R,C")
+    env.pop("SSB_TEST_MODE")
+    started = time.time()
+    proc = subprocess.run(
+        ["bash", _RUN_GKE, *_GPU_ARGS, "--group", "dataloading/webdataset"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert time.time() - started >= 2  # two 1 s sleeps between three polls

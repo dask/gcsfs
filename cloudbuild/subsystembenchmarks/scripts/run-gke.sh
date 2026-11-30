@@ -512,6 +512,11 @@ DEADLINE_EPOCH=$(( $(date +%s) + DEADLINE_SECONDS ))
 for idx in "${!PLAN_NODES[@]}"; do
   n="${PLAN_NODES[$idx]}"
   remaining=$(( DEADLINE_EPOCH - $(date +%s) ))
+  # activeDeadlineSeconds must be positive; the EXIT trap reaps what is installed.
+  if (( remaining <= 0 )); then
+    echo "ERROR: Deadline (${DEADLINE_SECONDS}s) exceeded before launching remaining releases (${idx}/${#PLAN_NODES[@]} installed)." >&2
+    exit 1
+  fi
   name_release "$n"
   build_helm_cmd "$RELEASE" "$n" "${PLAN_CASES[$idx]}" "$BPREFIX" "$remaining"
   ACTIVE+=("$RELEASE")
@@ -530,6 +535,10 @@ if (( ${#ACTIVE[@]} > 0 )); then
   echo "Waiting for JobSet(s) ${ACTIVE[*]} (${KUBE_CONTEXT}, ns=${NAMESPACE})..."
 fi
 poll="${SSB_POLL_SECONDS:-10}"
+# Never poll shared API servers in a tight loop; sub-second polls are for tests.
+if [[ "${SSB_TEST_MODE:-0}" != "1" ]] && ! [[ "$poll" =~ ^[1-9][0-9]*$ ]]; then
+  poll=1
+fi
 while (( ${#ACTIVE[@]} > 0 )); do
   for rel in "${ACTIVE[@]}"; do
     poll_release "$rel"
