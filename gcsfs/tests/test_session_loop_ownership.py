@@ -140,3 +140,23 @@ def test_dead_owner_uses_shutdown_fallback(monkeypatch, explicit_foreign):
     finally:
         if not session.closed:
             session._connector._close()
+
+
+def test_stopped_owner_preserves_a_borrowed_connector():
+    async def create():
+        connector = aiohttp.TCPConnector()
+        borrower = aiohttp.ClientSession(connector=connector, connector_owner=False)
+        owner = aiohttp.ClientSession(connector=connector)
+        return borrower, owner, connector
+
+    loop = asyncio.new_event_loop()
+    borrower, owner, connector = loop.run_until_complete(create())
+    try:
+        GCSFileSystem.close_session(None, borrower, asynchronous=True)
+        assert borrower.closed
+        assert not connector.closed
+        assert not owner.closed
+    finally:
+        loop.run_until_complete(borrower.close())
+        loop.run_until_complete(owner.close())
+        loop.close()

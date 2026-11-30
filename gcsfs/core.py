@@ -664,6 +664,9 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
             force_close = True
         if force_close:
             # during shutdown, this is the fallback
+            if not session.connector_owner:
+                session.detach()
+                return
             connector = getattr(session, "_connector", None)
             if connector is not None:
                 # close after loop is dead
