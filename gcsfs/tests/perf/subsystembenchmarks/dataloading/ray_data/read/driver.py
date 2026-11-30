@@ -52,9 +52,14 @@ class _GCSFileSystemWithCacheType(gcsfs.GCSFileSystem):
         return super()._open(path, mode, **kwargs)
 
 
-def _uses_tpu_actors(params) -> bool:
-    """Return True when TPU consumers must run in rank-pinned persistent Ray actors."""
-    return accelerator.device_kind() == "tpu" and not params.has_features
+def _uses_actors(params) -> bool:
+    """Return True when accelerator consumers run in rank-pinned persistent actors.
+
+    Each actor binds its device in an untimed ``ready()`` and keeps its split for
+    the whole case, so no round pays worker start-up or device initialization.
+    Feature-column batches stay on the host and use plain tasks.
+    """
+    return accelerator.device_kind() != "cpu" and not params.has_features
 
 
 def _kill_actors(actors) -> None:
@@ -73,11 +78,14 @@ RAY_GET_TIMEOUT_SECONDS = dl_driver.ROUND_BARRIER_TIMEOUT_SECONDS
 
 
 def _ray_get(refs, *, cancel_tasks=False):
-    """``ray.get`` with ``RAY_GET_TIMEOUT_SECONDS``; fails fast on timeout.
+    """``ray.get`` bounded by ``RAY_GET_TIMEOUT_SECONDS`` off CPU.
 
-    ``cancel_tasks`` force-cancels task refs on timeout so their workers stop;
-    callers holding actors kill them in ``finally`` instead.
+    CPU waits unbounded as on main. ``cancel_tasks`` force-cancels task refs on
+    timeout so their workers stop; callers holding actors kill them in
+    ``finally`` instead.
     """
+    if accelerator.device_kind() == "cpu":
+        return ray.get(refs)
     try:
         return ray.get(refs, timeout=RAY_GET_TIMEOUT_SECONDS)
     except ray.exceptions.GetTimeoutError as exc:
@@ -120,8 +128,11 @@ def _actor_rank_env(kind: str, world_size: int, rank: int) -> dict[str, str]:
 def ensure_ray_initialized():
     """Initializes local Ray cluster if not already running."""
     if not ray.is_initialized():
+        # Off CPU the read runs in an isolated child that must never attach to an
+        # inherited RAY_ADDRESS cluster; CPU keeps main's arguments.
+        extra = {} if accelerator.device_kind() == "cpu" else {"address": "local"}
         ray.init(
-            address="local",
+            **extra,
             include_dashboard=False,
             ignore_reinit_error=True,
             logging_level=logging.WARNING,
@@ -272,7 +283,7 @@ def _consume_batches(source, params, shuffle_seed, collate_fn, device):
 
 @ray.remote(num_cpus=1)
 class _ShardConsumer:
-    """Persistent rank-pinned TPU consumer that keeps its dataset or split.
+    """Persistent rank-pinned accelerator consumer that keeps its dataset or split.
 
     Holding ``source`` for the whole case keeps Ray's execution count across
     rounds, so ``FileShuffleConfig(reseed_after_execution=True)`` reshuffles files
@@ -291,7 +302,10 @@ class _ShardConsumer:
         os.environ.update(rank_env)
         self._params = params
         self._source = source
-        self._device = device_lib.rank_device(rank)
+        # Ray pins a GPU actor to one device via CUDA_VISIBLE_DEVICES (index 0);
+        # TPU actors (RAY_EXPERIMENTAL_NOSET_TPU_VISIBLE_CHIPS) bind by rank.
+        index = rank if accelerator.device_kind() == "tpu" else 0
+        self._device = device_lib.rank_device(index)
 
     def ready(self) -> bool:
         return True
@@ -307,7 +321,7 @@ def run_single_rank(dataset, params):
     collate_fn = _TextParquetCollateFn() if params.fmt == "text_parquet" else None
     per_epoch = []
     ttfb = None
-    if _uses_tpu_actors(params):
+    if _uses_actors(params):
         resources = accelerator.ray_resources(1)
         actor_env = _actor_rank_env(accelerator.device_kind(), 1, 0)
         actor = None
@@ -369,7 +383,7 @@ def run_multi_rank(dataset, params):
         # coordinator's execution count, and a fresh split resets that count, so
         # main read every round's files in round 1's order.
         splits = dataset.streaming_split(n=world_size, equal=False)
-        if _uses_tpu_actors(params):
+        if _uses_actors(params):
             kind = accelerator.device_kind()
             for rank in range(world_size):
                 actor_env = _actor_rank_env(kind, world_size, rank)

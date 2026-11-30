@@ -32,9 +32,6 @@ from gcsfs.tests.perf.subsystembenchmarks.dataloading.ray_data.read import (  # 
 from gcsfs.tests.perf.subsystembenchmarks.dataloading.tests._worker_entries import (  # noqa: E402
     write_spec,
 )
-from gcsfs.tests.perf.subsystembenchmarks.tests._device import (  # noqa: E402
-    fake_device,
-)
 
 FAKE_GPU = torch.device("meta")
 _FEATURES = dict(seq_len=2, feature_column_count=6, projected_feature_count=3)
@@ -97,15 +94,55 @@ def cpu_batches_from_ray(monkeypatch):
     monkeypatch.setattr(driver, "_torch_batch_kwargs", kwargs)
 
 
-def test_uses_tpu_actors_only_on_tpu_without_features(monkeypatch):
-    monkeypatch.setattr(accelerator, "device_kind", lambda: "tpu")
-    assert driver._uses_tpu_actors(_params()) is True
-    assert driver._uses_tpu_actors(_params(**_FEATURES)) is False
-
-    for kind in ("cpu", "cuda"):
+def test_uses_actors_on_accelerators_without_features(monkeypatch):
+    for kind in ("cuda", "tpu"):
         monkeypatch.setattr(accelerator, "device_kind", lambda k=kind: k)
-        assert driver._uses_tpu_actors(_params()) is False
-        assert driver._uses_tpu_actors(_params(**_FEATURES)) is False
+        assert driver._uses_actors(_params()) is True
+        assert driver._uses_actors(_params(**_FEATURES)) is False
+
+    monkeypatch.setattr(accelerator, "device_kind", lambda: "cpu")
+    assert driver._uses_actors(_params()) is False
+    assert driver._uses_actors(_params(**_FEATURES)) is False
+
+
+def test_cpu_ray_init_keeps_mains_arguments(monkeypatch):
+    calls = []
+    monkeypatch.setattr(driver.ray, "is_initialized", lambda: False)
+    monkeypatch.setattr(driver.ray, "init", lambda **kw: calls.append(kw))
+    monkeypatch.setattr(accelerator, "device_kind", lambda: "cpu")
+    driver.ensure_ray_initialized()
+    monkeypatch.setattr(accelerator, "device_kind", lambda: "cuda")
+    driver.ensure_ray_initialized()
+
+    main_kwargs = dict(
+        include_dashboard=False,
+        ignore_reinit_error=True,
+        logging_level=driver.logging.WARNING,
+    )
+    assert calls == [main_kwargs, {"address": "local", **main_kwargs}]
+
+
+def test_cpu_ray_get_waits_like_main(monkeypatch):
+    seen = []
+    monkeypatch.setattr(driver.ray, "get", lambda refs, **kw: seen.append(kw) or refs)
+    monkeypatch.setattr(accelerator, "device_kind", lambda: "cpu")
+    assert driver._ray_get(["r"]) == ["r"]
+    monkeypatch.setattr(accelerator, "device_kind", lambda: "cuda")
+    driver._ray_get(["r"])
+    assert seen == [{}, {"timeout": driver.RAY_GET_TIMEOUT_SECONDS}]
+
+
+def test_cuda_shard_consumer_binds_the_gpu_ray_assigned(monkeypatch):
+    """Ray pins a GPU actor to one device via CUDA_VISIBLE_DEVICES: index 0."""
+    bound = []
+    monkeypatch.setattr(accelerator, "device_kind", lambda: "cuda")
+    monkeypatch.setattr(
+        driver.device_lib, "rank_device", lambda idx: bound.append(idx) or FAKE_GPU
+    )
+    driver._ShardConsumer.__ray_actor_class__(3, 8, _params(), "src", {})
+    monkeypatch.setattr(accelerator, "device_kind", lambda: "tpu")
+    driver._ShardConsumer.__ray_actor_class__(3, 8, _params(), "src", {})
+    assert bound == [0, 3]
 
 
 def test_torch_batch_kwargs_on_cpu_match_todays_arguments():
@@ -197,32 +234,20 @@ def test_consume_shard_binds_its_gpu_and_synchronizes(
     assert sync_calls == [FAKE_GPU]
 
 
-def test_multi_rank_tasks_request_their_accelerator_resources(
-    ray_cluster, tmp_path, monkeypatch
+def test_cuda_multi_rank_uses_one_rank_pinned_actor_per_gpu(
+    fake_tpu_actors, monkeypatch
 ):
-    requested = []
-    real_consume = driver._consume_shard
+    monkeypatch.setattr(accelerator, "device_kind", lambda: "cuda")
+    dataset = _CountingDataset()
+    params = _params(split_by_node=True, world_size=4, rounds=3)
 
-    class _RecordingRemote:
-        def options(self, **options):
-            requested.append(options)
-            # No accelerators in the test cluster: schedule on CPU after recording.
-            return real_consume.options(num_gpus=0, resources={})
+    _, rows, _ = driver.run_multi_rank(dataset, params)
 
-    monkeypatch.setattr(driver, "_consume_shard", _RecordingRemote())
-    fake_device(monkeypatch, "cuda", 2)
-    params = _params(split_by_node=True, world_size=2)
-    arrow_fs, paths = driver.resolve_parquet_source(
-        _write_shards(tmp_path, "pretok_parquet")
-    )
-
-    _, rows, _ = driver.run_multi_rank(
-        driver.build_dataset(arrow_fs, paths, params), params
-    )
-
-    assert rows == [20, 20]
-    # One task per rank per round.
-    assert requested == [{"num_gpus": 1}] * (params.world_size * params.rounds)
+    assert dataset.split_calls == 1
+    assert [init[3] for init in fake_tpu_actors["inits"]] == [{"num_gpus": 1}] * 4
+    assert fake_tpu_actors["ready"] == [0, 1, 2, 3]
+    assert len(fake_tpu_actors["consume"]) == 12
+    assert rows == [20, 20, 20]
 
 
 def test_feature_columns_skip_the_accelerator(
@@ -409,8 +434,9 @@ def test_tpu_actor_get_timeout_fails_fast_and_kills_actors(
     assert cancelled == []
 
 
-def test_cpu_task_get_timeout_cancels_tasks_and_fails_fast(monkeypatch):
-    monkeypatch.setattr(accelerator, "device_kind", lambda: "cpu")
+def test_host_task_get_timeout_cancels_tasks_and_fails_fast(monkeypatch):
+    # Feature-column cases on an accelerator host use bounded host tasks.
+    monkeypatch.setattr(accelerator, "device_kind", lambda: "cuda")
     refs = []
 
     class _Task:
@@ -428,7 +454,7 @@ def test_cpu_task_get_timeout_cancels_tasks_and_fails_fast(monkeypatch):
     monkeypatch.setattr(
         driver.ray, "cancel", lambda ref, force: cancelled.append((ref, force))
     )
-    params = _params(split_by_node=True, world_size=2)
+    params = _params(split_by_node=True, world_size=2, **_FEATURES)
 
     with pytest.raises(TimeoutError, match="did not finish within"):
         driver.run_multi_rank(_CountingDataset(), params)
@@ -474,6 +500,7 @@ def test_tpu_single_rank_gives_the_actor_its_dataset_once(fake_tpu_actors, monke
 
 
 def test_shard_consumer_assigns_rank_env_over_inherited(monkeypatch):
+    monkeypatch.setattr(accelerator, "device_kind", lambda: "tpu")
     monkeypatch.setenv("RANK", "0")
     monkeypatch.setenv("LOCAL_RANK", "0")
     monkeypatch.setenv("WORLD_SIZE", "1")

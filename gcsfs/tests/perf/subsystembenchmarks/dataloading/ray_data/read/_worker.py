@@ -81,7 +81,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     prefix, params, _ = dl_driver.read_worker_spec(args.spec_file)
 
     kind = accelerator.device_kind()
-    uses_tpu_actors = driver._uses_tpu_actors(params)
+    uses_tpu_actors = kind == "tpu" and driver._uses_actors(params)
     multi_rank = params.split_by_node and params.world_size > 1
     world_size = params.world_size if multi_rank else 1
 
