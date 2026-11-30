@@ -26,7 +26,10 @@ from gcsfs.tests.perf.microbenchmarks.listing.configs import (
     get_listing_benchmark_cases,
 )
 from gcsfs.tests.perf.microbenchmarks.open.configs import get_open_benchmark_cases
-from gcsfs.tests.perf.microbenchmarks.pipe.configs import get_pipe_benchmark_cases
+from gcsfs.tests.perf.microbenchmarks.pipe.configs import (
+    PipeConfigurator,
+    get_pipe_benchmark_cases,
+)
 from gcsfs.tests.perf.microbenchmarks.put.configs import (
     PutConfigurator,
     get_put_benchmark_cases,
@@ -56,6 +59,9 @@ def mock_config_dependencies():
         mock.patch("gcsfs.tests.perf.microbenchmarks.configs.BENCHMARK_FILTER", ""),
         mock.patch(
             "gcsfs.tests.perf.microbenchmarks.configs.BENCHMARK_BUCKET_TYPES", ""
+        ),
+        mock.patch(
+            "gcsfs.tests.perf.microbenchmarks.configs.BENCHMARK_PARALLEL_UPLOAD", False
         ),
     ):
         yield
@@ -198,6 +204,55 @@ def test_put_configurator(mock_config_dependencies):
     assert case.processes == 2
     assert case.files == 2  # threads * processes
     assert case.bucket_name == "test-bucket"
+
+
+UPLOAD_COMMON_CONFIG = {
+    "bucket_types": ["regional"],
+    "file_sizes_mb": [200],
+    "chunk_sizes_mb": [50],
+    "rounds": 1,
+}
+
+
+@pytest.mark.parametrize(
+    "configurator_cls, scenario_name",
+    [(PipeConfigurator, "pipe_test"), (PutConfigurator, "put_test")],
+)
+def test_upload_cases_have_no_parallel_upload_twin_by_default(
+    mock_config_dependencies, configurator_cls, scenario_name
+):
+    """Without the opt-in, pipe and put keep their cases and leave the option unset."""
+    cases = configurator_cls("dummy").build_cases(
+        {"name": scenario_name}, UPLOAD_COMMON_CONFIG
+    )
+
+    assert [(case.name, case.parallel_upload) for case in cases] == [
+        (f"{scenario_name}_1procs_1threads_200MB_file_50MB_chunk_regional", None),
+    ]
+
+
+@pytest.mark.parametrize(
+    "configurator_cls, scenario_name",
+    [(PipeConfigurator, "pipe_test"), (PutConfigurator, "put_test")],
+)
+def test_upload_cases_run_with_parallel_upload_off_then_on_when_enabled(
+    mock_config_dependencies, configurator_cls, scenario_name
+):
+    """The opt-in runs each case with the option off, then its twin with it on."""
+    scenario = {"name": scenario_name, "processes": [1, 2]}
+    with mock.patch(
+        "gcsfs.tests.perf.microbenchmarks.configs.BENCHMARK_PARALLEL_UPLOAD", True
+    ):
+        cases = configurator_cls("dummy").build_cases(scenario, UPLOAD_COMMON_CONFIG)
+
+    one_proc = f"{scenario_name}_1procs_1threads_200MB_file_50MB_chunk_regional"
+    two_procs = f"{scenario_name}_2procs_1threads_200MB_file_50MB_chunk_regional"
+    assert [(case.name, case.parallel_upload, case.files) for case in cases] == [
+        (one_proc, False, 1),
+        (f"{one_proc}_parallel_upload", True, 1),
+        (two_procs, False, 2),
+        (f"{two_procs}_parallel_upload", True, 2),
+    ]
 
 
 def test_listing_configurator(mock_config_dependencies):

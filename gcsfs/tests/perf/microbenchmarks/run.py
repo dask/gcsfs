@@ -96,6 +96,11 @@ def _setup_environment(args):
     else:
         os.environ.pop("GCSFS_BENCHMARK_BUCKET_TYPES", None)
 
+    if getattr(args, "parallel_upload", False):
+        os.environ["GCSFS_BENCHMARK_PARALLEL_UPLOAD"] = "true"
+    else:
+        os.environ.pop("GCSFS_BENCHMARK_PARALLEL_UPLOAD", None)
+
 
 def _run_benchmarks(results_dir, args):
     """Execute the benchmark suite using pytest.
@@ -340,6 +345,7 @@ def _create_table_row(row):
         _format_mb(throughput_val),
         f"{float(row.get('cpu_max_global', 0)):.2f}",
         _format_mb(row.get("mem_max", 0)),
+        row.get("parallel_upload", "N/A"),
     ]
 
 
@@ -386,6 +392,7 @@ def _print_csv_to_shell(report_path):
             "Mean Throughput (MiB/s)",
             "Max CPU (%)",
             "Max Memory (MiB)",
+            "Parallel Upload",
         ]
         table = PrettyTable()
         table.set_style(TableStyle.MARKDOWN)
@@ -444,6 +451,11 @@ def main():
             "Optional list of bucket_type values to run "
             "(e.g., --bucket-types standard_rcu_z standard_rcu_warm)."
         ),
+    )
+    parser.add_argument(
+        "--parallel-upload",
+        action="store_true",
+        help="Run each pipe and put case with parallel uploads off and then on.",
     )
     parser.add_argument(
         "--log",

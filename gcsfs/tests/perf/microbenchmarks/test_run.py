@@ -299,3 +299,41 @@ def test_main_exits_nonzero_when_no_report(tmp_path):
 
     # Assert
     assert exc.value.code == 1
+
+
+@pytest.mark.parametrize(
+    "extra_argv, expected",
+    [(["--parallel-upload"], "true"), ([], None)],
+)
+def test_main_parallel_upload_flag_sets_environment(extra_argv, expected):
+    """The flag turns the twin cases on, and a stale variable never does."""
+    stale_environment = (
+        {} if extra_argv else {"GCSFS_BENCHMARK_PARALLEL_UPLOAD": "true"}
+    )
+    with (
+        mock.patch("sys.argv", ["run.py", "--regional-bucket=bkt", *extra_argv]),
+        mock.patch.dict(os.environ, stale_environment, clear=True),
+        mock.patch.object(run, "_run_benchmarks", return_value=None),
+        mock.patch("os.makedirs"),
+    ):
+        run.main()
+        assert os.environ.get("GCSFS_BENCHMARK_PARALLEL_UPLOAD") == expected
+
+
+def test_print_csv_to_shell_shows_parallel_upload(tmp_path, capsys):
+    """A twin differs from its case only in this column of the printed table."""
+    report = tmp_path / "results.csv"
+    report.write_text(
+        "bucket_type,group,files,file_size,mean,parallel_upload\n"
+        "regional,pipe,1,1048576,1.0,False\n"
+        "regional,pipe,1,1048576,0.5,True\n"
+        "regional,read,1,1048576,0.5,N/A\n",
+        encoding="utf-8",
+    )
+
+    run._print_csv_to_shell(str(report))
+
+    lines = capsys.readouterr().out.strip().splitlines()
+    cells = [[cell.strip() for cell in line.strip("|").split("|")] for line in lines]
+    assert cells[0][-1] == "Parallel Upload"
+    assert [row[-1] for row in cells[2:]] == ["False", "True", "N/A"]
