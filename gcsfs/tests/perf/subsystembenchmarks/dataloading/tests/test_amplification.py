@@ -74,14 +74,16 @@ _FIELDS = [
 ]
 
 
-def test_bucket_egress_bytes_filters_to_object_reads():
+def test_read_queries_filter_to_object_reads():
     client = _RecordingClient()
 
-    amplification.bucket_egress_bytes(client, "proj", "bucket", 100, 160)
+    filter_ = amplification._read_filter(amplification._SENT, "bucket")
+    amplification._minute_series(client, "proj", filter_, 100, 160, 60)
 
     filter_ = client.requests[0]["filter"]
     assert 'metric.labels.method = "ReadObject"' in filter_
     assert 'metric.labels.method = "BidiReadObject"' in filter_
+    assert 'resource.labels.bucket_name = "bucket"' in filter_
 
 
 def test_align_interval_pads_end_window_for_late_delta_flushes():
@@ -95,11 +97,18 @@ def test_align_interval_rounds_a_minute_boundary_end_strictly_up():
     assert amplification.align_interval(1000, 1020, period=60) == (960, 1200)
 
 
-def test_bucket_queries_include_padded_trailing_minutes():
+def test_bucket_queries_include_padded_trailing_minutes(tmp_path):
+    """enrich_csv's egress and request queries and the hit-ratio query share the window."""
+    csv_path = tmp_path / "results.csv"
+    row = dict(
+        _dataset_row("zonal"),
+        measurement_window_start_unix_seconds="1010",
+        measurement_window_end_unix_seconds="1054",
+    )
+    _write_csv(csv_path, [row], _FIELDS + ["bucket_type"])
     client = _RecordingClient()
 
-    amplification.bucket_egress_bytes(client, "proj", "bucket", 1010, 1054)
-    amplification.bucket_read_requests(client, "proj", "bucket", 1010, 1054)
+    amplification.enrich_csv(str(csv_path), "proj", client=client)
     amplification.bucket_cache_hit_ratio(client, "proj", "bucket", 1010, 1054)
 
     assert len(client.requests) == 3

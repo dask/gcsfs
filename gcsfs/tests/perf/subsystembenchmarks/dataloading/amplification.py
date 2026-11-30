@@ -100,11 +100,6 @@ def _minute_series(client, project, filter_, start_epoch, end_epoch, period):
     return minutes or None
 
 
-def _sum_series(client, project, filter_, start_epoch, end_epoch, period):
-    minutes = _minute_series(client, project, filter_, start_epoch, end_epoch, period)
-    return sum(minutes.values()) if minutes is not None else None
-
-
 def _minutes_consistent(egress_minutes, req_minutes, period=60):
     """False if the per-minute points show that a DELTA point was dropped.
 
@@ -137,16 +132,6 @@ def _read_filter(metric, bucket):
         f'metric.type = "{metric}" AND resource.type = "gcs_bucket" '
         f'AND resource.labels.bucket_name = "{bucket}" AND ({methods})'
     )
-
-
-def bucket_egress_bytes(client, project, bucket, start_epoch, end_epoch, period=60):
-    filter_ = _read_filter(_SENT, bucket)
-    return _sum_series(client, project, filter_, start_epoch, end_epoch, period)
-
-
-def bucket_read_requests(client, project, bucket, start_epoch, end_epoch, period=60):
-    filter_ = _read_filter(_REQ, bucket)
-    return _sum_series(client, project, filter_, start_epoch, end_epoch, period)
 
 
 def bucket_cache_hit_ratio(client, project, bucket, start_epoch, end_epoch, period=60):
