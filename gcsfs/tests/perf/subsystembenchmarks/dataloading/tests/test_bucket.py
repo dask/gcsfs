@@ -441,3 +441,10 @@ def test_case_bucket_reraises_when_409_not_adopted(deterministic, error_response
     fs.ls.assert_not_called()
     fs.rm.assert_not_called()
     fs.rmdir.assert_not_called()
+
+
+def test_case_bucket_defaults_to_random_names_so_cpu_reruns_never_collide():
+    spec = _spec()
+    with bucket.case_bucket(spec, "load-gpt2", fs=_FakeFS()) as p1:
+        with bucket.case_bucket(spec, "load-gpt2", fs=_FakeFS()) as p2:
+            assert p1 != p2

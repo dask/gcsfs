@@ -208,8 +208,11 @@ def test_checkpoint_case_prefix_generation(monkeypatch):
     # Test with full URI returned by bucket_ctx
     driver_uri = _FakeWriteDriver()
 
+    bucket_kwargs = []
+
     @contextlib.contextmanager
     def uri_bucket_ctx(spec, case_id, **kw):
+        bucket_kwargs.append(kw)
         yield "gs://my-bucket/data/"
 
     checkpoint_case.run_checkpoint_case(
@@ -221,6 +224,8 @@ def test_checkpoint_case_prefix_generation(monkeypatch):
     )
 
     assert driver_uri.run_prefix == "gs://my-bucket/checkpoint/"
+    # Single-node (CPU) cases keep main's random bucket names.
+    assert bucket_kwargs == [{}]
 
     # Test with plain bucket name returned by bucket_ctx
     driver_name = _FakeWriteDriver()

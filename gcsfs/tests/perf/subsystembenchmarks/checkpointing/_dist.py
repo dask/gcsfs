@@ -229,8 +229,8 @@ def setup_distributed_env(
             os.environ["WORLD_SIZE"] = str(world_size)
         os.environ["MASTER_ADDR"] = "localhost"
         os.environ["MASTER_PORT"] = str(port)
-        if not os.environ.get("GLOO_SOCKET_IFNAME", "").strip():
-            os.environ["GLOO_SOCKET_IFNAME"] = "lo"
+        # Localhost rendezvous: always loopback, as on main.
+        os.environ["GLOO_SOCKET_IFNAME"] = "lo"
 
     bound_device = accelerator.bind_rank(local_rank)
     backend = accelerator.process_group_backend(world_size)

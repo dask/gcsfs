@@ -2,6 +2,7 @@ import dataclasses
 import json
 import subprocess
 import sys
+import types
 
 import pytest
 
@@ -387,3 +388,20 @@ def test_multinode_prepare_runs_in_a_child_process(monkeypatch):
 
     assert len(children) == 1
     assert children[0][1] == ("gs://bucket/m", (layout,))
+
+
+def test_global_rank0_without_result_file_names_the_node0_contract(monkeypatch):
+    """Static rendezvous puts global rank 0 on node 0, the only node with a result file."""
+    from gcsfs.tests.perf.subsystembenchmarks.checkpointing.pytorch import _worker
+
+    monkeypatch.setattr(_worker.dist, "get_rank", lambda: 0)
+    monkeypatch.setattr(_worker.dist, "get_world_size", lambda: 1)
+    monkeypatch.setattr(
+        _worker.dist,
+        "gather_object",
+        lambda payload, out, dst: out.__setitem__(0, payload),
+    )
+    window = types.SimpleNamespace(snapshot=lambda: None, start=0.0, end=1.0)
+
+    with pytest.raises(RuntimeError, match="node 0"):
+        _worker._gather_and_write(None, window, [(0.0, 1.0)], {}, 1)

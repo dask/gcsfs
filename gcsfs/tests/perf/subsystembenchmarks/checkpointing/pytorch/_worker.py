@@ -145,7 +145,13 @@ def _gather_and_write(
     dist.gather_object(payload, gathered, dst=0)
     if rank != 0:
         return
-    assert result_file is not None
+    if result_file is None:
+        # launcher.run_torchrun uses static rendezvous, so global rank 0 runs on
+        # node 0 -- the only node that passes --result-file.
+        raise RuntimeError(
+            "global rank 0 has no --result-file: it must run on node 0 "
+            f"(this is node {_node_rank()}); check the torchrun rendezvous backend"
+        )
     reduced, all_stats, resource_metrics = _reduce_gathered(
         gathered, world_size, rounds  # type: ignore[arg-type]
     )

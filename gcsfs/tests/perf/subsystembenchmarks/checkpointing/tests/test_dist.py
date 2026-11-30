@@ -82,11 +82,12 @@ def test_explicit_mode_forces_localhost_master(monkeypatch):
     assert os.environ["MASTER_PORT"] == "29500"
     assert os.environ["GLOO_SOCKET_IFNAME"] == "lo"
 
-    # Caller-supplied GLOO_SOCKET_IFNAME is preserved in explicit mode.
+    # Explicit mode (main's mp.spawn path) rendezvous on localhost, so it forces
+    # the loopback interface even over an inherited value, as on main.
     events.clear()
     monkeypatch.setenv("GLOO_SOCKET_IFNAME", "ens4")
     setup_distributed_env(rank=2, world_size=4, port=29501)
-    assert os.environ["GLOO_SOCKET_IFNAME"] == "ens4"
+    assert os.environ["GLOO_SOCKET_IFNAME"] == "lo"
     assert os.environ["MASTER_ADDR"] == "localhost"
     assert os.environ["MASTER_PORT"] == "29501"
 
