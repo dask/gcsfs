@@ -103,7 +103,13 @@ def test_gpu_pod_matches_a3_ultra_gib_prototype(nodes):
     spec = pod["spec"]
     assert spec["hostNetwork"] is True
     assert spec["dnsPolicy"] == "ClusterFirstWithHostNet"
-    for absent in ("serviceAccountName", "subdomain", "affinity", "nodeSelector"):
+    for absent in (
+        "serviceAccountName",
+        "subdomain",
+        "affinity",
+        "nodeSelector",
+        "priorityClassName",
+    ):
         assert absent not in spec, absent
     assert spec["tolerations"] == [
         {"key": "nvidia.com/gpu", "operator": "Exists"},
@@ -184,6 +190,9 @@ def test_tpu_one_node_pod_spec():
     )
     spec = pod["spec"]
     assert spec["serviceAccountName"] == "ssb-ksa"
+    # Pod priority matches the declared Kueue priority (otherwise the cluster's
+    # global default, medium, applies to the pods).
+    assert spec["priorityClassName"] == "low"
     for absent in ("hostNetwork", "dnsPolicy", "initContainers", "affinity"):
         assert absent not in spec, absent
     assert spec["nodeSelector"] == {
@@ -336,7 +345,8 @@ def test_launcher_tpu_slice_env_uses_four_dim_topology(tmp_path):
         tmp_path,
         "python3",
         f"""if [[ "$1" == "-m" && "$2" == "torch.tpu.distributed" ]]; then
-  echo "autoload=${{TORCH_DEVICE_BACKEND_AUTOLOAD-unset}} topo=$TORCH_TPU_TOPOLOGY rank=$NODE_RANK" > "{seen}"
+  dph=${{TORCH_TPU_DEVICES_PER_HOST-unset}}
+  echo "autoload=${{TORCH_DEVICE_BACKEND_AUTOLOAD-unset}} topo=$TORCH_TPU_TOPOLOGY rank=$NODE_RANK dph=$dph" > "{seen}"
   echo "Registered Python module for 'tpu'."
   echo "TORCH_TPU_TOPOLOGY=\\"$TORCH_TPU_TOPOLOGY\\""
   echo "TORCH_TPU_SLICEBUILDER_ADDRESSES=\\"h0:8070,h1:8070\\""
@@ -351,6 +361,7 @@ exec "{sys.executable}" "$@"
         PATH=f"{bin_dir}:{os.environ['PATH']}",
         TORCH_DEVICE_BACKEND_AUTOLOAD="0",
         GCSFS_SUBSYSTEM_NODE_RANK="1",
+        GCSFS_SUBSYSTEM_DEVICES_PER_NODE="8",
         SSB_TPU_TOPOLOGY="2x2x2",
         TORCH_TPU_TOPOLOGY="stale",
     )
@@ -368,7 +379,9 @@ exec "{sys.executable}" "$@"
         text=True,
     )
     assert proc.returncode == 0, proc.stdout + proc.stderr
-    assert seen.read_text().strip() == "autoload=unset topo=2,2,2,2 rank=1"
+    # Slice addresses use the configured TensorCores per host, matching the
+    # TORCH_TPU_DEVICES_PER_HOST child_env gives the ranks.
+    assert seen.read_text().strip() == "autoload=unset topo=2,2,2,2 rank=1 dph=8"
     assert "TOPO=2,2,2,2\nADDRS=h0:8070,h1:8070\nRAW=\n" in proc.stdout
     assert "tpu_node_rank=1" in proc.stdout
 

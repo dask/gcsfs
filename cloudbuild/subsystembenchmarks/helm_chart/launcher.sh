@@ -8,7 +8,9 @@ collect_tpu_slice_env() {
   local raw_tpu_env="" parsed="" slice_topo="" slice_addrs="" tpu_node_rank="" err_file
   err_file=$(mktemp)
   for _ in $(seq 1 60); do
-    raw_tpu_env=$(env -u TORCH_DEVICE_BACKEND_AUTOLOAD TORCH_TPU_TOPOLOGY="$slice_topo_hint" NODE_RANK="${GCSFS_SUBSYSTEM_NODE_RANK:-0}" python3 -m torch.tpu.distributed 2>"$err_file") || { sleep 2; continue; }
+    # TORCH_TPU_DEVICES_PER_HOST: one slicebuilder address per configured rank,
+    # matching what child_env gives the ranks (not the visible device count).
+    raw_tpu_env=$(env -u TORCH_DEVICE_BACKEND_AUTOLOAD TORCH_TPU_TOPOLOGY="$slice_topo_hint" TORCH_TPU_DEVICES_PER_HOST="${GCSFS_SUBSYSTEM_DEVICES_PER_NODE:-8}" NODE_RANK="${GCSFS_SUBSYSTEM_NODE_RANK:-0}" python3 -m torch.tpu.distributed 2>"$err_file") || { sleep 2; continue; }
     parsed=$(RAW_TPU_ENV="$raw_tpu_env" python3 - <<'PY'
 import os, re, shlex
 

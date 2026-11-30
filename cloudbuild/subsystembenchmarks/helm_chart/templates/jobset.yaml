@@ -61,6 +61,9 @@ spec:
           spec:
             {{- if eq $acc "tpu" }}
             serviceAccountName: {{ .Values.tpu.serviceAccount | quote }}
+            # Pod priority matches the Kueue priority label; without it the
+            # cluster's global default class applies to the pods.
+            priorityClassName: {{ .Values.tpu.priority | quote }}
             {{- else }}
             # A3 Ultra GPUDirect-RDMA through the gIB NCCL plugin, as in the public
             # AI-Hypercomputer gpu-recipes a3ultra JobSet. Host networking bypasses
