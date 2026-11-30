@@ -38,7 +38,8 @@ def _recording_factory(default_parallel_upload=False):
     def factory(**kwargs):
         created.append(kwargs)
         return mock.MagicMock(
-            parallel_upload=kwargs.get("parallel_upload", default_parallel_upload)
+            parallel_upload=kwargs.get("parallel_upload", default_parallel_upload),
+            finalize_on_close=kwargs.get("finalize_on_close"),
         )
 
     return factory, created
@@ -102,21 +103,24 @@ def test_upload_fixtures_create_the_filesystem_for_the_case(
 
 @pytest.mark.parametrize("group", ["pipe", "put"])
 @pytest.mark.parametrize(
-    "parallel_upload, default_parallel_upload, expected_used",
+    "bucket_type, parallel_upload, default_parallel_upload, expected_used",
     [
-        (None, False, False),
+        ("regional", None, False, False),
         # A case that does not set the option follows the gcsfs default.
-        (None, True, True),
-        (True, False, True),
+        ("regional", None, True, True),
+        ("regional", True, False, True),
         # A case that turns the option off stays off when the default is on.
-        (False, True, False),
+        ("regional", False, True, False),
+        # On Zonal, parallel upload requires finalize_on_close=True.
+        ("zonal", True, False, True),
+        ("zonal", None, True, False),
     ],
 )
 def test_upload_fixtures_record_the_value_the_filesystem_used(
-    group, parallel_upload, default_parallel_upload, expected_used
+    group, bucket_type, parallel_upload, default_parallel_upload, expected_used
 ):
     factory, _ = _recording_factory(default_parallel_upload)
-    params = _upload_params("regional", parallel_upload)
+    params = _upload_params(bucket_type, parallel_upload)
 
     _start_fixture(group, factory, params)
 
@@ -169,21 +173,28 @@ def test_bigquery_schema_declares_every_published_column():
 
 
 @pytest.mark.parametrize(
-    "bucket_type, parallel_upload, configured, expected",
+    "bucket_type, parallel_upload, configured, expected_option, expected_used",
     [
-        ("regional", True, False, True),
-        ("zonal", True, False, True),
+        ("regional", True, False, True, True),
+        ("zonal", True, False, True, True),
         # An off case stays off on a filesystem that is on by configuration.
-        ("regional", False, True, False),
-        ("zonal", False, True, False),
-        # A case that does not set the option follows the configuration.
-        ("regional", None, True, True),
+        ("regional", False, True, False, False),
+        ("zonal", False, True, False, False),
+        # A case that does not set the option follows the configuration, but
+        # unfinalized Zonal writes do not route to parallel upload.
+        ("regional", None, True, True, True),
+        ("zonal", None, True, True, False),
     ],
 )
 def test_put_fixture_sets_the_option_on_a_real_filesystem(
-    extended_gcs_factory, bucket_type, parallel_upload, configured, expected
+    extended_gcs_factory,
+    bucket_type,
+    parallel_upload,
+    configured,
+    expected_option,
+    expected_used,
 ):
-    """The real filesystem takes a case's kwargs and reports the option."""
+    """The real filesystem takes a case's kwargs and reports whether parallel upload runs."""
     params = _upload_params(bucket_type, parallel_upload)
 
     with mock.patch.dict(fsspec.config.conf, {"gcs": {"parallel_upload": configured}}):
@@ -193,5 +204,5 @@ def test_put_fixture_sets_the_option_on_a_real_filesystem(
         gcs, _, _, _ = next(gen)
         gen.close()
 
-    assert gcs.parallel_upload is expected
-    assert params.parallel_upload_used is expected
+    assert gcs.parallel_upload is expected_option
+    assert params.parallel_upload_used is expected_used

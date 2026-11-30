@@ -6,7 +6,7 @@ substitutions:
   _BENCHMARK_CONFIG: ""
   # Format: "hns regional zonal standard_rcu_z standard_rcu_warm standard_rcu_cold hns_rcu_z hns_rcu_warm hns_rcu_cold"
   _BUCKET_TYPES: ""
-  # Set to "true" to run each pipe and put case with parallel uploads off and then on.
+  # Set to "true" to run each pipe and put case with parallel uploads off and then on (valid: "", "true", "false").
   _PARALLEL_UPLOAD: ""
   # Target benchmark workload (e.g., "IO" or "METADATA")
   _BENCHMARK_TYPE: ""
@@ -66,6 +66,14 @@ steps:
           echo "ERROR: One or more required variables (_INFRA_PREFIX, _ZONE, _BENCHMARK_TYPE) are not set."
           exit 1
         fi
+
+        case "${_PARALLEL_UPLOAD}" in
+          ""|true|false) ;;
+          *)
+            echo "ERROR: _PARALLEL_UPLOAD must be empty, true, or false (got '${_PARALLEL_UPLOAD}')."
+            exit 1
+            ;;
+        esac
 
         echo "export BRANCH_NAME=$${SAFE_BRANCH}" >> /workspace/build_vars.env
 

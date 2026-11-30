@@ -78,9 +78,13 @@ def parallel_upload_kwargs(params) -> dict:
 
 
 def _record_parallel_upload(params, gcs) -> None:
-    """Note on an upload case whether its filesystem has parallel uploads on."""
-    if hasattr(params, "parallel_upload"):
-        params.parallel_upload_used = bool(getattr(gcs, "parallel_upload", False))
+    """Note on an upload case whether its writes use parallel uploads."""
+    if not hasattr(params, "parallel_upload"):
+        return
+    used = bool(getattr(gcs, "parallel_upload", False))
+    if used and getattr(params, "bucket_type", None) == "zonal":
+        used = bool(getattr(gcs, "finalize_on_close", False))
+    params.parallel_upload_used = used
 
 
 def get_round_file_paths(params, default_file_paths, round_num: int):

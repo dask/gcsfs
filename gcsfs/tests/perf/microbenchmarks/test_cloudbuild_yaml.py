@@ -379,7 +379,11 @@ def test_run_benchmarks_passes_rcu_buckets_and_bucket_types_to_run_py(tmp_path):
 
 @pytest.mark.parametrize(
     "substitution, expected",
-    [({"_PARALLEL_UPLOAD": "true"}, True), ({}, False)],
+    [
+        ({"_PARALLEL_UPLOAD": "true"}, True),
+        ({"_PARALLEL_UPLOAD": "false"}, False),
+        ({}, False),
+    ],
 )
 def test_run_benchmarks_passes_parallel_upload_only_when_enabled(
     tmp_path, substitution, expected
@@ -397,6 +401,43 @@ def test_run_benchmarks_passes_parallel_upload_only_when_enabled(
     )
 
     assert ["--parallel-upload" in argv for argv in invocations] == [expected]
+
+
+@pytest.mark.parametrize(
+    "value, should_pass",
+    [
+        ("", True),
+        ("true", True),
+        ("false", True),
+        ("True", False),
+        ("1", False),
+        ("ture", False),
+    ],
+)
+def test_init_variables_validates_parallel_upload(tmp_path, value, should_pass):
+    doc = _load_cloudbuild()
+    workspace_dir = tmp_path / "workspace"
+    workspace_dir.mkdir()
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+
+    res = _run_step(
+        doc,
+        "init-variables",
+        workspace_dir,
+        bin_dir,
+        overrides={
+            "_INFRA_PREFIX": "test-pfx",
+            "_ZONE": "us-central1-c",
+            "_BENCHMARK_TYPE": "IO",
+            "_PARALLEL_UPLOAD": value,
+        },
+    )
+    if should_pass:
+        assert res.returncode == 0, res.stderr
+    else:
+        assert res.returncode != 0
+        assert "_PARALLEL_UPLOAD" in res.stdout + res.stderr
 
 
 def test_delete_buckets_and_cleanup_leaked_resources_handle_rcu_buckets(tmp_path):
