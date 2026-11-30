@@ -191,22 +191,21 @@ def config_model_ids(
             cases = [c for c in cases if _matches_filter(c, compiled, parts or ())]
 
     if cases:
+        # Same decision as placement.select, so preflight checks exactly the
+        # models of the cases this run executes.
         job_n = placement.job_nodes()
         accel = accelerator.accelerator_type()
-        dpn: int | None = None
+        resolved: list[int] = []
+
+        def per_node() -> int:
+            if not resolved:
+                resolved.append(placement.devices_per_node())
+            return resolved[0]
 
         kept = []
         for case in cases:
-            if placement.is_host_only(case):
-                case_dpn = 1
-            else:
-                if dpn is None:
-                    dpn = placement.devices_per_node()
-                case_dpn = dpn
-            result = placement.plan(case, accel, case_dpn, job_n)
-            if isinstance(result, placement.Placement) and (
-                job_n is not None or result.active_nodes == 1
-            ):
+            include, reason = placement.case_decision(case, accel, job_n, per_node)
+            if include and reason is None:
                 kept.append(case)
         cases = kept
 

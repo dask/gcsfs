@@ -143,7 +143,10 @@ def plan(
 ) -> Placement | Skip:
     """Plan node and rank placement for ``params``, or return a ``Skip`` decision."""
     norm_accel = _normalize_accel(accel)
-    if norm_accel in getattr(params, "UNSUPPORTED_DEVICES", ()):
+    unsupported = {
+        "gpu" if d == "cuda" else d for d in getattr(params, "UNSUPPORTED_DEVICES", ())
+    }
+    if norm_accel in unsupported:
         return Skip(
             f"{type(params).__name__} does not support {norm_accel} "
             "(see limitations.md)"
@@ -233,6 +236,29 @@ def _cpu_skip_reason(params) -> str | None:
     return None
 
 
+def case_decision(
+    case, accel: str, nodes: int | None, per_node, *, listing: bool = False
+) -> tuple[bool, str | None]:
+    """Return ``(include, skip_reason)`` for ``case`` as ``select`` decides it.
+
+    ``include`` is False when a multi-node job filters the case out; otherwise
+    ``skip_reason`` is the reason the collected case is skipped, or None when it
+    runs. ``per_node`` is a zero-argument callable, resolved only when needed.
+    A CPU run without ``--nodes`` keeps main's per-group skips.
+    """
+    if accel == "cpu" and nodes is None and not listing:
+        return True, _cpu_skip_reason(case)
+    dpn = 1 if is_host_only(case) else per_node()
+    result = plan(case, accel, dpn, nodes)
+    if nodes is not None:
+        return not isinstance(result, Skip), None
+    if isinstance(result, Skip):
+        return True, result.reason
+    if not listing and result.active_nodes > 1:
+        return True, f"needs {case.max_world_size()} devices; host has {per_node()}"
+    return True, None
+
+
 def select(cases) -> list:
     """Filter cases by ``job_nodes()`` and wrap each as a pytest.param with skip marks.
 
@@ -253,24 +279,9 @@ def select(cases) -> list:
 
     selected = []
     for case in cases:
-        if accel == "cpu" and nodes is None and not listing:
-            reason = _cpu_skip_reason(case)
-            marks = (pytest.mark.skip(reason=reason),) if reason else ()
-            selected.append(pytest.param(case, id=case.name, marks=marks))
+        include, reason = case_decision(case, accel, nodes, per_node, listing=listing)
+        if not include:
             continue
-        dpn = 1 if is_host_only(case) else per_node()
-        result = plan(case, accel, dpn, nodes)
-        if nodes is not None:
-            if not isinstance(result, Skip):
-                selected.append(pytest.param(case, id=case.name))
-            continue
-
-        if isinstance(result, Skip):
-            marks = (pytest.mark.skip(reason=result.reason),)
-        elif not listing and result.active_nodes > 1:
-            reason = f"needs {case.max_world_size()} devices; host has {per_node()}"
-            marks = (pytest.mark.skip(reason=reason),)
-        else:
-            marks = ()
+        marks = (pytest.mark.skip(reason=reason),) if reason else ()
         selected.append(pytest.param(case, id=case.name, marks=marks))
     return selected

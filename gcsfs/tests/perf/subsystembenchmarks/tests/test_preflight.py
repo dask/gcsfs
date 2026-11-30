@@ -217,6 +217,61 @@ def test_config_model_ids_filters_capacity_without_nodes_env(monkeypatch):
     assert preflight.config_model_ids(save_dir) == {"gs://bkt/host-only"}
 
 
+@pytest.mark.parametrize("dpn", [None, "4", "8", "32"])
+def test_config_model_ids_matches_select_on_cpu_without_nodes(monkeypatch, dpn):
+    """A CPU run without --nodes keeps main's skips and ignores devices per node,
+    so preflight must check exactly the models of the cases select() runs."""
+    import types
+
+    from gcsfs.tests.perf.subsystembenchmarks._common import accelerator, placement
+
+    monkeypatch.setenv(accelerator.DEVICE_ENV, "cpu")
+    monkeypatch.delenv(placement.NODES_ENV, raising=False)
+    if dpn is None:
+        monkeypatch.delenv(placement.DEVICES_PER_NODE_ENV, raising=False)
+    else:
+        monkeypatch.setenv(placement.DEVICES_PER_NODE_ENV, dpn)
+
+    ssb_root = os.path.dirname(os.path.dirname(__file__))
+    save_dir = os.path.join(ssb_root, "checkpointing", "pytorch_save")
+    assert preflight.config_model_ids(save_dir) == {
+        "gs://gcs-aiml-huggingface-model-weights/Llama-3.1-8B",
+        "gs://gcs-aiml-huggingface-model-weights/OLMoE-1B-7B-0924",
+    }
+
+    too_wide = accelerator.CPU_MAX_RANKS * 2
+    cases = [
+        types.SimpleNamespace(
+            name="dcp-fits",
+            model_id="gs://bkt/fits",
+            max_world_size=lambda: 8,
+            host_only=lambda: False,
+            MULTI_NODE=True,
+        ),
+        types.SimpleNamespace(
+            name="dcp-too-wide",
+            model_id="gs://bkt/too-wide",
+            max_world_size=lambda: too_wide,
+            host_only=lambda: False,
+            MULTI_NODE=True,
+        ),
+        types.SimpleNamespace(
+            name="lightning-wide",
+            model_id="gs://bkt/lightning",
+            max_world_size=lambda: too_wide,
+            host_only=lambda: False,
+            MULTI_NODE=False,
+        ),
+    ]
+    run_ids = {
+        p.values[0].model_id for p in placement.select(list(cases)) if not p.marks
+    }
+    assert run_ids == {"gs://bkt/fits", "gs://bkt/lightning"}
+    fake_cfg = types.SimpleNamespace(generate_cases=lambda: list(cases))
+    monkeypatch.setattr(preflight, "_group_configurator", lambda _dir: fake_cfg)
+    assert preflight.config_model_ids(save_dir) == run_ids
+
+
 def test_run_py_preflight_flag(monkeypatch, tmp_path):
     from unittest import mock
 

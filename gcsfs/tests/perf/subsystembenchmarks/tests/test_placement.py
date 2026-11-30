@@ -442,6 +442,15 @@ def test_plan_skips_devices_a_framework_does_not_support():
     assert isinstance(placement.plan(case, "cuda", 8, None), placement.Placement)
 
 
+@pytest.mark.parametrize("declared", ["cuda", "gpu"])
+@pytest.mark.parametrize("accel", ["cuda", "gpu"])
+def test_plan_unsupported_devices_treats_cuda_and_gpu_alike(declared, accel):
+    case = _case(ws=8)
+    case.UNSUPPORTED_DEVICES = (declared,)
+    assert isinstance(placement.plan(case, accel, 8, None), placement.Skip)
+    assert isinstance(placement.plan(case, "cpu", 8, None), placement.Placement)
+
+
 def test_list_cases_lightning_on_tpu_is_empty(monkeypatch):
     pytest.importorskip("lightning")
     monkeypatch.setenv(accelerator.DEVICE_ENV, "tpu")
