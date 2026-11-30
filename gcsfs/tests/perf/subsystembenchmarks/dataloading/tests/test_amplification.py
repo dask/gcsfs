@@ -131,6 +131,7 @@ def test_enrich_csv_does_not_count_a_row_with_no_monitoring_data(tmp_path):
     assert result.eligible == 1
     assert result.enriched == 0
     assert result.missing_buckets == ("b1",)
+    assert result.failed_buckets == ()
     with open(csv_path, newline="") as f:
         row = next(csv.DictReader(f))
     assert row["dataset_read_bytes"] == ""
@@ -306,8 +307,10 @@ def test_enrich_csv_rapid_cache_treats_empty_or_zero_series_as_zero_origin_egres
         ],
         fields,
     )
-    client = _SequencedClient([egress_series, req_series])
+    # Egress, requests, then the (empty) Rapid Cache hit-ratio query.
+    client = _SequencedClient([egress_series, req_series, []])
     result = amplification.enrich_csv(str(csv_path), "proj", client=client)
+    assert client.calls == 3
     assert result.eligible == 1
     assert result.enriched == 1
     assert result.missing_buckets == ()
@@ -404,6 +407,7 @@ def test_enrich_csv_keeps_zero_sums_missing_outside_rapid_cache(
 
     assert result.enriched == 0
     assert result.missing_buckets == (f"b-{bucket_type}",)
+    assert result.failed_buckets == ()
     with open(csv_path, newline="") as f:
         row = next(csv.DictReader(f))
     assert row["dataset_read_bytes"] == ""
@@ -450,6 +454,7 @@ def test_enrich_csv_rapid_cache_keeps_one_sided_zero_missing(
     result = amplification.enrich_csv(str(csv_path), "proj", client=client)
 
     assert result.missing_buckets == ("b1",)
+    assert result.failed_buckets == ()
     assert _read_row(csv_path)["dataset_read_bytes"] == ""
 
 
@@ -492,7 +497,94 @@ def test_enrich_csv_keeps_a_minute_dropped_from_both_metrics_missing(tmp_path):
     )
 
     assert result.missing_buckets == ("b1",)
+    assert result.failed_buckets == ()
     assert _read_row(csv_path)["dataset_read_bytes"] == ""
+
+
+def test_enrich_csv_keeps_a_dropped_last_active_minute_missing(tmp_path):
+    """Reads at 1020, a trailing 0 at 1140, and no point for 1080: 1080 was dropped."""
+    csv_path = tmp_path / "results.csv"
+    _write_csv(csv_path, [_dataset_row("zonal")], _FIELDS + ["bucket_type"])
+    egress = _minute_points([(1020, 500.0), (1140, 0.0)])
+    reqs = _minute_points([(1020, 5.0), (1140, 0.0)])
+
+    result = amplification.enrich_csv(
+        str(csv_path), "proj", client=_SequencedClient([egress, reqs])
+    )
+
+    assert result.missing_buckets == ("b1",)
+    assert result.failed_buckets == ()
+
+
+def test_enrich_csv_accepts_a_trailing_zero_skipped_by_one_metric(tmp_path):
+    """Live data: one metric can skip the 0 after the last read while the other has it."""
+    csv_path = tmp_path / "results.csv"
+    _write_csv(csv_path, [_dataset_row("zonal")], _FIELDS + ["bucket_type"])
+    egress = _minute_points([(1020, 500.0), (1140, 0.0)])
+    reqs = _minute_points([(1020, 5.0), (1080, 0.0), (1140, 0.0)])
+
+    result = amplification.enrich_csv(
+        str(csv_path), "proj", client=_SequencedClient([egress, reqs])
+    )
+
+    assert result.missing_buckets == ()
+    assert result.failed_buckets == ()
+    assert _read_row(csv_path)["dataset_read_bytes"] == "500"
+
+
+def test_enrich_csv_fails_a_row_with_a_non_positive_ideal_size(tmp_path):
+    """A zero checkpoint size is a benchmark bug: fail the scrape, don't query."""
+    csv_path = tmp_path / "results.csv"
+    fields = [
+        "benchmark_case_id",
+        "workload_scenario",
+        "gcs_bucket_name",
+        "measurement_window_start_unix_seconds",
+        "measurement_window_end_unix_seconds",
+        "checkpoint_physical_size_bytes",
+        "measurement_round_count",
+    ]
+    _write_csv(
+        csv_path,
+        [
+            {
+                "benchmark_case_id": "zero-size",
+                "workload_scenario": "checkpoint_read",
+                "gcs_bucket_name": "b-zero",
+                "measurement_window_start_unix_seconds": "1000",
+                "measurement_window_end_unix_seconds": "1060",
+                "checkpoint_physical_size_bytes": "0",
+                "measurement_round_count": "1",
+            }
+        ],
+        fields,
+    )
+    client = _RecordingClient()
+
+    result = amplification.enrich_csv(str(csv_path), "proj", client=client)
+
+    assert result.failed_buckets == ("b-zero",)
+    assert result.missing_buckets == ("b-zero",)
+    assert client.requests == []
+
+
+@pytest.mark.parametrize(
+    "bucket_type,start",
+    [("standard_rcu_warm", 900), ("hns_rcu_warm", 900), ("standard_rcu_cold", 960)],
+)
+def test_enrich_csv_starts_warm_rcu_queries_one_minute_early(
+    tmp_path, bucket_type, start
+):
+    """Warm-up reads shift part of the timed reads into the minute before the window."""
+    csv_path = tmp_path / "results.csv"
+    _write_csv(csv_path, [_dataset_row(bucket_type)], _FIELDS + ["bucket_type"])
+    client = _RecordingClient()
+
+    amplification.enrich_csv(str(csv_path), "proj", client=client)
+
+    assert len(client.requests) == 2
+    for req in client.requests:
+        assert req["interval"]["start_time"] == {"seconds": start}
 
 
 def test_enrich_csv_accepts_an_idle_pause_with_explicit_zeros(tmp_path):

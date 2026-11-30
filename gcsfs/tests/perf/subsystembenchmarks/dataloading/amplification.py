@@ -11,7 +11,7 @@ import dataclasses
 import logging
 import time
 
-from gcsfs.tests.perf.subsystembenchmarks.dataloading import rapid_cache
+from gcsfs.tests.perf.subsystembenchmarks.dataloading import rapid_cache, rcu
 
 _SENT = "storage.googleapis.com/network/sent_bytes_count"
 _REQ = "storage.googleapis.com/api/request_count"
@@ -109,9 +109,11 @@ def _minutes_consistent(egress_minutes, req_minutes, period=60):
     """False if the per-minute points show that a DELTA point was dropped.
 
     Cloud Monitoring omits a dropped point entirely, while a quiet minute reports
-    an explicit 0. So a total is truncated when a minute with reads in one metric
-    has no point in the other, or when a minute with reads is followed by no point
-    at all before later reads (an idle pause reports a 0 in the next minute first).
+    an explicit 0 in at least one of the two metrics. So a total is truncated when
+    a minute with reads in one metric has no point in the other, or when a minute
+    with reads is followed by a minute that has no point in either metric before
+    later points. One metric alone can skip the trailing 0, so a gap only counts
+    when both metrics lack it.
     """
     for minutes, other in (
         (egress_minutes, req_minutes),
@@ -119,13 +121,14 @@ def _minutes_consistent(egress_minutes, req_minutes, period=60):
     ):
         if any(value > 0 and minute not in other for minute, value in minutes.items()):
             return False
-        last_positive = max((m for m, v in minutes.items() if v > 0), default=None)
-        if last_positive is not None and any(
-            value > 0 and minute < last_positive and (minute + period) not in minutes
-            for minute, value in minutes.items()
-        ):
-            return False
-    return True
+    present = set(egress_minutes) | set(req_minutes)
+    last_minute = max(present, default=None)
+    active = {m for m, v in egress_minutes.items() if v > 0}
+    active |= {m for m, v in req_minutes.items() if v > 0}
+    return not (
+        last_minute is not None
+        and any(m < last_minute and (m + period) not in present for m in active)
+    )
 
 
 def _read_filter(metric, bucket):
@@ -250,11 +253,25 @@ def enrich_csv(csv_path, project, *, client):
             )
             # Normalize GCS bytes sent by stored bytes times measured rounds.
             rounds = int(float(row.get("measurement_round_count") or 1))
+            ideal = physical_size * rounds
+            if ideal <= 0:
+                # A bad size or round count is a benchmark bug, not a dropped point.
+                raise ValueError(
+                    f"non-positive ideal read bytes {ideal} "
+                    f"(size={physical_size}, rounds={rounds})"
+                )
+            query_start = ws
+            if rcu.rcu_state(row.get("bucket_type")) == "warm":
+                # The warm-up reads start the bucket's series before window_start, so
+                # 60s alignment reports part of the timed reads in the minute before
+                # the window. Including it can add some warm-up bytes (at most the
+                # warm-up's 1 MiB per object), far less than the GBs it otherwise drops.
+                query_start = ws - 60
             egress_minutes = _minute_series(
-                client, project, _read_filter(_SENT, bucket), ws, we, 60
+                client, project, _read_filter(_SENT, bucket), query_start, we, 60
             )
             req_minutes = _minute_series(
-                client, project, _read_filter(_REQ, bucket), ws, we, 60
+                client, project, _read_filter(_REQ, bucket), query_start, we, 60
             )
             egress = sum(egress_minutes.values()) if egress_minutes else None
             reqs = sum(req_minutes.values()) if req_minutes else None
@@ -274,8 +291,7 @@ def enrich_csv(csv_path, project, *, client):
                     and (reqs or 0.0) > 0
                     and _minutes_consistent(egress_minutes, req_minutes, 60)
                 )
-            ideal = physical_size * rounds
-            if ready and ideal > 0:
+            if ready:
                 row[f"{prefix}_read_bytes"] = str(int(egress))
                 row[f"{prefix}_read_request_count"] = str(int(reqs))
                 row[f"{prefix}_read_amplification_ratio"] = str(egress / ideal)
