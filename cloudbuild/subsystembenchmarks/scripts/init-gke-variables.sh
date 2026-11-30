@@ -32,7 +32,9 @@ esac
 
 SAFE_BRANCH=$(printf '%s' "${BRANCH_NAME:-}" | tr -c 'a-zA-Z0-9_.-' '-')
 [[ -n "$SAFE_BRANCH" ]] || fail "BRANCH_NAME is not set"
+[[ -n "${BUILD_ID:-}" ]] || fail "BUILD_ID is required"
 [[ -n "${_INFRA_PREFIX:-}" ]] || fail "_INFRA_PREFIX is required"
+[[ -n "${_GROUP:-}" ]] || fail "_GROUP is required"
 [[ -n "${_ZONE:-}" ]] || fail "_ZONE is required"
 [[ -n "${COMMIT_SHA:-}" ]] || fail "COMMIT_SHA must be non-empty so pods know what revision to clone"
 case "$BUCKET_TYPE" in

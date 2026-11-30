@@ -282,6 +282,8 @@ def test_init_gke_variables_step_accepts_valid_configurations(tmp_path):
         ({"_ACCELERATOR": "cpu"}, "_ACCELERATOR must be gpu or tpu"),
         ({"_ACCELERATOR": "xpu"}, "_ACCELERATOR must be gpu or tpu"),
         ({"_ACCELERATOR": "tpu", "BRANCH_NAME": ""}, "BRANCH_NAME"),
+        ({"_ACCELERATOR": "tpu", "BUILD_ID": ""}, "BUILD_ID is required"),
+        ({"_ACCELERATOR": "tpu", "_GROUP": ""}, "_GROUP is required"),
         ({"_ACCELERATOR": "tpu", "_INFRA_PREFIX": ""}, "_INFRA_PREFIX"),
         ({"_ACCELERATOR": "tpu", "_BUCKET_TYPE": "nearline"}, "unknown _BUCKET_TYPE"),
         ({"_ACCELERATOR": "gpu", "_GKE_CLUSTER": ""}, "_GKE_CLUSTER is required"),
@@ -366,24 +368,27 @@ def test_gke_credentials_always_uses_dns_endpoint(tmp_path):
 def _cleanup_env(tmp_path, releases):
     """Stub helm: `list` prints ``releases``; `get values` prints each one's values.
 
-    ``releases`` maps release name -> (hours since last update, buildId, infraPrefix).
+    ``releases`` maps release name -> (hours since last update, buildId,
+    infraPrefix[, UTC offset hours of the printed timestamp]).
     """
     import json
 
     bin_dir = _bin_dir(tmp_path)
     helm_log = tmp_path / "helm.log"
+
+    def updated(hours, offset):
+        # Helm prints Go time in the local zone of the machine running it.
+        zone = timezone(timedelta(hours=offset))
+        when = (datetime.now(timezone.utc) - timedelta(hours=hours)).astimezone(zone)
+        return when.strftime("%Y-%m-%d %H:%M:%S.123456789 %z ") + "LOCAL"
+
     listing = [
-        {
-            "name": name,
-            "updated": (datetime.now(timezone.utc) - timedelta(hours=hours)).strftime(
-                "%Y-%m-%d %H:%M:%S.123456789 +0000 UTC"
-            ),
-        }
-        for name, (hours, _, _) in releases.items()
+        {"name": name, "updated": updated(spec[0], spec[3] if len(spec) > 3 else 0)}
+        for name, spec in releases.items()
     ]
     values_dir = tmp_path / "values"
     values_dir.mkdir(exist_ok=True)
-    for name, (_, build, prefix) in releases.items():
+    for name, (_, build, prefix, *_rest) in releases.items():
         (values_dir / name).write_text(
             json.dumps({"buildId": build, "infraPrefix": prefix})
         )
@@ -438,7 +443,10 @@ def test_gke_cleanup_finds_releases_through_helm_not_jobsets(tmp_path):
     )
     assert proc.returncode == 0, proc.stdout + proc.stderr
     calls = helm_log.read_text().splitlines()
-    assert calls[0] == "list --kube-context ctx-1 --namespace ns-1 --all -o json"
+    # --max 0: shared namespaces hold more than Helm's default 256 releases.
+    assert calls[0] == (
+        "list --kube-context ctx-1 --namespace ns-1 --all --filter ^ssb- --max 0 -o json"
+    )
     assert _uninstalled(helm_log) == ["ssb-wds-1n-aaaa", "ssb-wds-2n-bbbb"]
     for call in calls:
         if call.startswith("uninstall "):
@@ -469,6 +477,29 @@ def test_gke_cleanup_by_infra_prefix_skips_young_and_foreign_releases(tmp_path):
     )
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert _uninstalled(helm_log) == ["ssb-save-1n-old1"]
+
+
+def test_gke_cleanup_ages_releases_with_the_printed_utc_offset(tmp_path):
+    """A release updated 1 h ago, printed in UTC-8, must not look 9 h old."""
+    env, helm_log = _cleanup_env(
+        tmp_path,
+        {
+            "ssb-save-1n-west": (1, "b-1", "my-pref", -8),
+            "ssb-save-1n-east": (1, "b-2", "my-pref", 9),
+            "ssb-save-1n-stal": (30, "b-3", "my-pref", -8),
+        },
+    )
+    proc = _cleanup(
+        env,
+        "--kube-context",
+        "ctx-1",
+        "--infra-prefix",
+        "my-pref",
+        "--older-than-hours",
+        "5",
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert _uninstalled(helm_log) == ["ssb-save-1n-stal"]
 
 
 @pytest.mark.parametrize("hours", ["0", "abc", "-1", None])

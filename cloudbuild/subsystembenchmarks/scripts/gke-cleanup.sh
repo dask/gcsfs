@@ -63,7 +63,9 @@ install_helm
 # Discover releases through Helm's own records, not their JobSets: a JobSet may
 # already be gone (finished JobSets are garbage-collected on shared clusters, a
 # failed install never created one) while the release still holds ConfigMaps.
-LISTING=$(helm list --kube-context "$KUBE_CONTEXT" --namespace "$NAMESPACE" --all -o json)
+# --max 0: shared namespaces can hold more than Helm's default 256 releases.
+LISTING=$(helm list --kube-context "$KUBE_CONTEXT" --namespace "$NAMESPACE" --all \
+  --filter '^ssb-' --max 0 -o json)
 CANDIDATES=$(python3 - "$LISTING" "$THRESHOLD_SECONDS" <<'PY'
 import json
 import re
@@ -77,12 +79,15 @@ for rel in json.loads(sys.argv[1] or "[]"):
     if not name.startswith("ssb-"):
         continue
     if threshold:
-        # e.g. "2026-11-30 05:00:00.123456789 +0000 UTC"
-        m = re.match(r"(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)", rel.get("updated", ""))
+        # Go time in helm's local zone, e.g. "2026-11-30 05:00:00.123456789 -0800 PST".
+        m = re.match(
+            r"(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)(?:\.\d+)?\s+([+-]\d{4})",
+            rel.get("updated", ""),
+        )
         if not m:
             continue
-        updated = datetime.strptime(m.group(1), "%Y-%m-%d %H:%M:%S")
-        age = (now - updated.replace(tzinfo=timezone.utc)).total_seconds()
+        updated = datetime.strptime(f"{m.group(1)} {m.group(2)}", "%Y-%m-%d %H:%M:%S %z")
+        age = (now - updated).total_seconds()
         if age <= threshold:
             print(f"Skipping active GKE release {name} (age={int(age)}s)", file=sys.stderr)
             continue
