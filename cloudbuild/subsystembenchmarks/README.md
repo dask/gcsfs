@@ -532,10 +532,12 @@ hours, so its build timeout is Cloud Build's maximum (24 h):
   will not delete yet are reaped by the CPU pipeline's
   `cleanup-leaked-resources` step on later builds with the same
   `_INFRA_PREFIX`.
-- Artifacts upload to `gs://<_INFRA_PREFIX>-run-results/subsystembenchmarks/branch=<branch>/<YYYYMMDD>/<BUILD_ID>/<release>/<YYYYMMDD-HHMMSS>/`,
-  which the unchanged `subsystembenchmarks-ingestion-cloudbuild.yaml` pipeline
-  loads into `history_subsystem`. Accelerator rows carry
-  `compute_accelerator_type`, `accelerator_model` and `ssb_image`.
+- Artifacts upload to `gs://<_INFRA_PREFIX>-run-results/<root>/branch=<branch>/<YYYYMMDD>/<BUILD_ID>/<release>/<YYYYMMDD-HHMMSS>/`.
+  As in the CPU pipeline, `<root>` is `subsystembenchmarks` only for
+  `_RUN_SOURCE=scheduled`, which the unchanged
+  `subsystembenchmarks-ingestion-cloudbuild.yaml` pipeline loads into
+  `history_subsystem`; manual runs use `subsystembenchmarks-manual`. Accelerator
+  rows carry `compute_accelerator_type`, `accelerator_model` and `ssb_image`.
 - No secrets are forwarded to pods: the pipeline has no `_HF_TOKEN`.
 
 | Substitution | Default | Meaning |
@@ -553,6 +555,7 @@ hours, so its build timeout is Cloud Build's maximum (24 h):
 | `_TPU_PLACEMENT_POLICY` | empty | Optional `cloud.google.com/placement-policy-name` for multi-node TPU releases (leave empty when the cluster injects one). |
 | `_MAX_CASES_PER_RELEASE` | empty | Override the TPU batch size, which is otherwise derived from `_TPU_DURATION` and per-group case budgets. |
 | `_GCSFS_REPO` | `https://github.com/fsspec/gcsfs.git` | Git repository cloned by GKE pods at `COMMIT_SHA`. |
+| `_RUN_SOURCE` | `manual` | `manual` or `scheduled`, as in the CPU pipeline: leave it unset on the trigger and pass `_RUN_SOURCE=scheduled` from the scheduler, so only scheduled runs reach BigQuery. |
 
 - **Additional one-time access for Cloud Build GKE triggers:**
   - Trigger service account: permission to create JobSets, ConfigMaps and

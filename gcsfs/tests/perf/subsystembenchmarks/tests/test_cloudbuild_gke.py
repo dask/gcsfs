@@ -1,3 +1,4 @@
+import json
 import os
 import re
 import subprocess
@@ -608,7 +609,9 @@ def test_gke_run_maps_build_vars_to_run_gke(tmp_path):
             TPU_PLACEMENT_POLICY="my-pp", MAX_CASES_PER_RELEASE="4", GKE_QUEUE="q"
         ),
         build_vars=_base_build_vars(
-            REQUIREMENTS_OVERRIDE="gcsfs==2026.9.0", FILTER="fsdp"
+            REQUIREMENTS_OVERRIDE="gcsfs==2026.9.0",
+            FILTER="fsdp",
+            RUN_SOURCE="scheduled",
         ),
     )
     assert proc.returncode == 7, proc.stdout + proc.stderr
@@ -669,6 +672,60 @@ def test_gke_run_maps_build_vars_to_run_gke(tmp_path):
         "--max-cases-per-release",
         "4",
     ]
+
+
+@pytest.mark.parametrize(
+    "run_source, root",
+    [
+        (None, "subsystembenchmarks-manual"),
+        ("manual", "subsystembenchmarks-manual"),
+        ("scheduled", "subsystembenchmarks"),
+    ],
+)
+def test_gke_run_keeps_manual_results_out_of_bigquery_ingestion(
+    tmp_path, run_source, root
+):
+    extra = {"RUN_SOURCE": run_source} if run_source else {}
+    proc, argv = _gke_run(tmp_path, build_vars=_base_build_vars(**extra))
+    assert proc.returncode == 7, proc.stdout + proc.stderr
+    uri = argv[argv.index("--results-uri") + 1]
+    assert uri == f"gs://my-pref-run-results/{root}"
+    schema_path = os.path.join(
+        _REPO_ROOT,
+        "cloudbuild",
+        "subsystembenchmarks",
+        "subsystembenchmarks_schema.json",
+    )
+    with open(schema_path) as f:
+        glob = json.load(f)["sourceUris"][0].replace("@INFRA_PREFIX@", "my-pref")
+    glob_re = re.compile("^" + re.escape(glob).replace(r"\*", ".*") + "$")
+    sample = f"{uri}/branch=main/20261130/run/20261130-000000/results.csv"
+    assert bool(glob_re.match(sample)) is (run_source == "scheduled")
+
+
+def test_init_gke_variables_step_validates_run_source(tmp_path):
+    run_step, _ = _init_step_runner(tmp_path)
+
+    def run_source_of(overrides):
+        proc = run_step({"_ACCELERATOR": "tpu", **overrides})
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        out = subprocess.run(
+            [
+                "bash",
+                "-c",
+                f'source "{tmp_path / "build_vars.env"}"; echo "$RUN_SOURCE"',
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return out.stdout.strip()
+
+    assert run_source_of({}) == "manual"
+    assert run_source_of({"_RUN_SOURCE": "scheduled"}) == "scheduled"
+    bad = run_step({"_ACCELERATOR": "tpu", "_RUN_SOURCE": "bogus"})
+    assert bad.returncode != 0
+    assert "_RUN_SOURCE" in bad.stdout + bad.stderr
 
 
 def test_gke_run_omits_empty_optional_flags(tmp_path):
@@ -784,6 +841,7 @@ def test_gke_substitutions():
         "_TPU_PLACEMENT_POLICY": "",
         "_MAX_CASES_PER_RELEASE": "",
         "_GCSFS_REPO": "https://github.com/fsspec/gcsfs.git",
+        "_RUN_SOURCE": "manual",
     }
 
 

@@ -22,6 +22,7 @@ substitutions:
   _TPU_PLACEMENT_POLICY: ""  # optional placement policy for multi-node TPU releases
   _MAX_CASES_PER_RELEASE: ""  # optional override of the derived TPU batch size (exact case IDs)
   _GCSFS_REPO: "https://github.com/fsspec/gcsfs.git"  # repo cloned by GKE pods at COMMIT_SHA
+  _RUN_SOURCE: "manual"  # manual | scheduled (only scheduled runs upload to the BigQuery-ingested prefix)
 
 steps:
   # 1. Validate the substitutions; write /workspace/build_vars.env and gke_vars.env.
@@ -53,6 +54,7 @@ steps:
       - "_TPU_PLACEMENT_POLICY=${_TPU_PLACEMENT_POLICY}"
       - "_MAX_CASES_PER_RELEASE=${_MAX_CASES_PER_RELEASE}"
       - "_GCSFS_REPO=${_GCSFS_REPO}"
+      - "_RUN_SOURCE=${_RUN_SOURCE}"
     args:
       - "-c"
       - |

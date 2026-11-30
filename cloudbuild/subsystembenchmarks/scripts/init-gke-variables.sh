@@ -37,6 +37,11 @@ SAFE_BRANCH=$(printf '%s' "${BRANCH_NAME:-}" | tr -c 'a-zA-Z0-9_.-' '-')
 [[ -n "${_GROUP:-}" ]] || fail "_GROUP is required"
 [[ -n "${_ZONE:-}" ]] || fail "_ZONE is required"
 [[ -n "${COMMIT_SHA:-}" ]] || fail "COMMIT_SHA must be non-empty so pods know what revision to clone"
+RUN_SOURCE="${_RUN_SOURCE:-manual}"
+case "$RUN_SOURCE" in
+  manual|scheduled) ;;
+  *) fail "unknown _RUN_SOURCE '${RUN_SOURCE}' (expected manual or scheduled)" ;;
+esac
 case "$BUCKET_TYPE" in
   regional|zonal|hns|rapid_cache_cold|rapid_cache_warm) ;;
   standard_rcu_z|standard_rcu_warm|standard_rcu_cold|hns_rcu_z|hns_rcu_warm|hns_rcu_cold) ;;
@@ -109,6 +114,7 @@ mkdir -p "$(dirname "$BUILD_VARS_FILE")" "$(dirname "$GKE_VARS_FILE")"
   printf 'export SWEEP_AXES=%q\n' "${_SWEEP_AXES:-}"
   printf 'export FILTER=%q\n' "${_FILTER:-}"
   printf 'export MODEL_ID=%q\n' "${_MODEL_ID:-}"
+  printf 'export RUN_SOURCE=%q\n' "$RUN_SOURCE"
 } > "$BUILD_VARS_FILE"
 {
   printf 'export ACCELERATOR=%q\n' "$ACC"

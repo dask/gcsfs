@@ -60,6 +60,12 @@ KUBE_CONTEXT=$(bash "${SCRIPT_DIR}/gke-credentials.sh" \
   "$GKE_CLUSTER" "$GKE_CLUSTER_PROJECT" "$GKE_CLUSTER_LOCATION")
 
 RUN_GKE="${SSB_RUN_GKE_SCRIPT:-${SCRIPT_DIR}/run-gke.sh}"
+# BigQuery ingestion reads gs://<prefix>-run-results/subsystembenchmarks/*.csv, so only
+# scheduled runs upload there (as in the CPU pipeline's upload-results.sh).
+RESULTS_ROOT="subsystembenchmarks-manual"
+if [[ "${RUN_SOURCE:-manual}" == "scheduled" ]]; then
+  RESULTS_ROOT="subsystembenchmarks"
+fi
 ARGS=(
   --accelerator "$ACCELERATOR"
   --kube-context "$KUBE_CONTEXT"
@@ -70,7 +76,7 @@ ARGS=(
   --group "$GROUP"
   --bucket-type "$BUCKET_TYPE"
   --bucket-prefix "$BUCKET_PREFIX"
-  --results-uri "gs://${RESULTS_BUCKET}/subsystembenchmarks"
+  --results-uri "gs://${RESULTS_BUCKET}/${RESULTS_ROOT}"
   --branch "$BRANCH_NAME"
   --run-id "$RUN_ID"
   --repo "$GCSFS_REPO"
