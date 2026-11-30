@@ -515,6 +515,61 @@ def test_run_case_with_timeout_dumps_and_kills_new_session_children(tmp_path):
                 _wait_until_gone(list(alive), timeout_s=5)
 
 
+# Like a Ray worker whose parent died: it moved into its own process group and was
+# reparented out of the case's tree, but it is still in the case's session.
+_HUNG_ORPHAN_CASE = textwrap.dedent("""
+    import os
+    import subprocess
+    import sys
+    import time
+
+
+    if __name__ == "__main__":
+        pid_file = sys.argv[1]
+        role = sys.argv[2] if len(sys.argv) > 2 else "root"
+        if role == "orphan_parent":
+            subprocess.Popen([sys.executable, __file__, pid_file, "orphan"], process_group=0)
+            sys.exit(0)
+        with open(pid_file, "a") as f:
+            f.write(f"{role} {os.getpid()} {os.getpgrp()} {os.getsid(0)}\\n")
+        if role == "root":
+            subprocess.run([sys.executable, __file__, pid_file, "orphan_parent"], check=True)
+        time.sleep(600)
+    """)
+
+
+def test_run_case_with_timeout_dumps_and_kills_orphans_in_the_case_session(tmp_path):
+    case = tmp_path / "hung_orphan.py"
+    case.write_text(_HUNG_ORPHAN_CASE)
+    pid_file = tmp_path / "pids"
+    recorded = {}
+    try:
+        rc, out, marker = _run_case_with_timeout(
+            tmp_path, 3, sys.executable, str(case), str(pid_file)
+        )
+        for line in pid_file.read_text().splitlines():
+            role, pid_s, pgid_s, sid_s = line.split()
+            recorded[role] = (int(pid_s), int(pgid_s), int(sid_s))
+        assert set(recorded) == {"root", "orphan"}
+        root_pid, root_pgid, root_sid = recorded["root"]
+        orphan_pid, orphan_pgid, orphan_sid = recorded["orphan"]
+        assert orphan_pgid not in (root_pgid, 1) and orphan_sid == root_sid
+
+        assert rc == 124
+        assert marker.exists()
+        dumped = [int(p) for p in re.findall(r"^===== pid (\d+): ", out, re.M)]
+        assert {root_pid, orphan_pid} <= set(dumped), out
+        dumps = re.findall(r"^Fatal Python error: Aborted$", out, re.M)
+        assert len(dumps) == len(dumped)
+        assert _wait_until_gone([root_pid, orphan_pid]) == []
+    finally:
+        for pid, _, _ in recorded.values():
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+
+
 def _wait_until_gone(pids, timeout_s=10):
     """Returns the pids still running (zombies count as gone) after up to timeout_s."""
 

@@ -143,18 +143,18 @@ export RAY_DEFAULT_OBJECT_STORE_MEMORY_PROPORTION=0.05
 PORT_BLOCK_START=21000
 PORT_BLOCK_SIZE=16
 
-# run_case_with_timeout <timeout_s> <marker> <cmd...>: runs cmd in its own process group
-# and returns its exit status, or 124 once timeout_s has passed. `timeout --signal=ABRT`
+# run_case_with_timeout <timeout_s> <marker> <cmd...>: runs cmd in its own session and
+# returns its exit status, or 124 once timeout_s has passed. `timeout --signal=ABRT`
 # would signal the whole group at once, and the concurrent faulthandler dumps interleave
-# mid-line in the shared run.log. Instead the full process tree (including descendants in
-# new sessions from start_new_session=True, e.g. launcher._owned_process_group or Ray
-# workers) is frozen in a 2-pass fixpoint, then each live process gets SIGABRT + SIGCONT
-# on its own (leaves first) so every dump is written alone; SIGKILL ends the rest.
+# mid-line in the shared run.log. Instead every process of the case is frozen, then each
+# gets SIGABRT + SIGCONT on its own (leaves first) so every dump is written alone, and
+# SIGKILL ends them all. A process group is not enough: Ray workers move into their own
+# groups, and launcher._owned_process_group starts workers in new sessions.
 run_case_with_timeout() {
   local timeout_s=$1 marker=$2
   shift 2
   rm -f "$marker"
-  # No job control in a script, so setsid execs in place and $! leads the new group.
+  # No job control in a script, so setsid execs in place and $! leads the new session.
   setsid "$@" &
   local pid=$!
   (
@@ -168,127 +168,36 @@ run_case_with_timeout() {
     kill -0 "$pid" 2>/dev/null || exit 0
     touch "$marker"
     echo "===== TIMEOUT after ${timeout_s}s: stack dumps follow, one process at a time ====="
-    my_pgid=$(ps -o pgid= -p $$ | tr -d ' ')
-    declare -A seen_pgids=()
-    declare -A seen_pids=()
-    pids=()
-    seed_pgids=""
-    # 2-pass snapshot-and-freeze fixpoint: pass 1 stops the discovered tree and process
-    # groups; pass 2 catches any child forked (or moved to a new session) during pass 1.
-    for _ in 1 2; do
-      pids=()
-      pass_pgids=()
-      while read -r kind val; do
-        if [[ "$kind" == "P" ]]; then
-          pids+=("$val")
-          seen_pids["$val"]=1
-        elif [[ "$kind" == "G" ]]; then
-          pass_pgids+=("$val")
-          seen_pgids["$val"]=1
-        fi
-      done < <(
-        ps -eo pid=,ppid=,pgid=,stat= | awk -v root="$pid" -v my_pgid="$my_pgid" -v seed_pgids="$seed_pgids" '
-          function enqueue(list,   a, n, k, x) {
-            n = split(list, a, " ")
-            for (k = 1; k <= n; k++) {
-              x = a[k] + 0
-              if (x > 1 && !(x in visited)) {
-                visited[x] = 1
-                queue[++tail] = x
-              }
-            }
-          }
-          NF >= 4 {
-            p = $1 + 0; pp = $2 + 0; g = $3 + 0; st = $4
-            seen_proc[p] = 1
-            pgid_of[p] = g
-            stat_of[p] = st
-            children[pp] = (pp in children ? children[pp] " " p : p)
-            if (g > 1 && g != my_pgid) {
-              group[g] = (g in group ? group[g] " " p : p)
-            }
-          }
-          END {
-            head = 1; tail = 0
-            enqueue(root)
-            if (root > 1 && root != my_pgid) {
-              pgids[root] = 1
-            }
-            n_seeds = split(seed_pgids, seeds, " ")
-            for (stage = 1; stage <= 2; stage++) {
-              if (stage == 2) {
-                for (i = 1; i <= n_seeds; i++) {
-                  sg = seeds[i] + 0
-                  if (sg > 1 && sg != my_pgid) {
-                    pgids[sg] = 1
-                    if (sg in group) enqueue(group[sg])
-                  }
-                }
-              }
-              while (head <= tail) {
-                cur = queue[head++]
-                if (cur in children) enqueue(children[cur])
-                cg = (cur in pgid_of) ? pgid_of[cur] : cur
-                if (cg > 1 && cg != my_pgid) {
-                  pgids[cg] = 1
-                  if (cg in group) enqueue(group[cg])
-                }
-                if (cur == root && root > 1 && root != my_pgid && (root in group)) {
-                  enqueue(group[root])
-                }
-              }
-            }
-            for (i = tail; i >= 1; i--) {
-              p = queue[i]
-              if ((p in seen_proc) && stat_of[p] !~ /^Z/) {
-                print "P " p
-              }
-            }
-            for (g in pgids) {
-              print "G " g
-            }
-          }
-        '
-      )
-      if ((${#pass_pgids[@]})); then
-        for g in "${pass_pgids[@]}"; do
-          kill -STOP -- "-$g" 2>/dev/null || true
-        done
-      fi
-      if ((${#pids[@]})); then
-        for p in "${pids[@]}"; do
-          kill -STOP "$p" 2>/dev/null || true
-        done
-      fi
-      if ((${#seen_pgids[@]})); then
-        seed_pgids="${!seen_pgids[*]}"
-      fi
+    # Freeze processes as they are found, until a pass finds nothing new: children of
+    # each frozen process (listed after it stops, so none slip out) and members of the
+    # case's session (setsid made its id $pid), which catches orphans reparented away.
+    declare -A seen=()
+    found=()
+    while :; do
+      mapfile -t queue < <(echo "$pid"; pgrep -s "$pid" || true)
+      before=${#found[@]}
+      while ((${#queue[@]})); do
+        p=${queue[0]}
+        queue=("${queue[@]:1}")
+        [[ -z "${seen[$p]+x}" ]] || continue
+        seen[$p]=1
+        found+=("$p")
+        kill -STOP "$p" 2>/dev/null || true
+        mapfile -t -O "${#queue[@]}" queue < <(pgrep -P "$p" || true)
+      done
+      ((${#found[@]} > before)) || break
     done
-    if ((${#pids[@]})); then
-      for p in "${pids[@]}"; do
-        kill -0 "$p" 2>/dev/null || continue
-        cmdline=$(tr '\0' ' ' 2>/dev/null <"/proc/$p/cmdline" | cut -c1-200 || true)
-        echo "===== pid $p: $cmdline"
-        kill -ABRT "$p" 2>/dev/null || true
-        kill -CONT "$p" 2>/dev/null || true
-        sleep 0.5
-      done
-    fi
-    if [[ "$pid" -gt 1 && "$pid" != "$my_pgid" ]]; then
-      seen_pgids["$pid"]=1
-    fi
-    if ((${#seen_pgids[@]})); then
-      for g in "${!seen_pgids[@]}"; do
-        if [[ "$g" -gt 1 && "$g" != "$my_pgid" ]]; then
-          kill -KILL -- "-$g" 2>/dev/null || true
-        fi
-      done
-    fi
-    if ((${#seen_pids[@]})); then
-      for p in "${!seen_pids[@]}"; do
-        kill -KILL "$p" 2>/dev/null || true
-      done
-    fi
+    for ((i = ${#found[@]} - 1; i >= 0; i--)); do
+      p=${found[i]}
+      stat=$(ps -o stat= -p "$p" 2>/dev/null || true)
+      [[ -n "$stat" && "$stat" != Z* ]] || continue
+      cmdline=$(tr '\0' ' ' 2>/dev/null <"/proc/$p/cmdline" | cut -c1-200 || true)
+      echo "===== pid $p: $cmdline"
+      kill -ABRT "$p" 2>/dev/null || true
+      kill -CONT "$p" 2>/dev/null || true
+      sleep 0.5
+    done
+    kill -KILL "${found[@]}" 2>/dev/null || true
   ) &
   local watchdog=$!
   local rc=0
