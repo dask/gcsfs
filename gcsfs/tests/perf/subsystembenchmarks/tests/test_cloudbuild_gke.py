@@ -16,18 +16,25 @@ _CLOUDBUILD_YAML = os.path.join(
     "subsystembenchmarks",
     "subsystembenchmarks-cloudbuild.yaml",
 )
+_GKE_YAML = os.path.join(
+    _REPO_ROOT,
+    "cloudbuild",
+    "subsystembenchmarks",
+    "subsystembenchmarks-gke-cloudbuild.yaml",
+)
 _GOLDEN_YAML = os.path.join(
     os.path.dirname(__file__), "fixtures", "cloudbuild_cpu_golden.yaml"
 )
 _CLOUD_SDK = "gcr.io/google.com/cloudsdktool/cloud-sdk"
-_CPU_GUARD = (
-    'if [ "${_ACCELERATOR}" != "cpu" ]; then '
-    'echo "Skipping: _ACCELERATOR=${_ACCELERATOR}"; exit 0; fi'
+_GKE_STEPS = (
+    "init-gke-variables",
+    "cleanup-leaked-gke",
+    "create-buckets",
+    "run-subsystembenchmarks-gke",
+    "cleanup-gke",
+    "delete-buckets",
+    "check-failure",
 )
-_GKE_GUARD = (
-    'if [ "${_ACCELERATOR}" = "cpu" ]; then echo "Skipping: CPU run"; exit 0; fi'
-)
-_GKE_STEPS = ("cleanup-leaked-gke", "run-subsystembenchmarks-gke", "cleanup-gke")
 
 # A helm stub that satisfies the shared install_helm (already the pinned v4.3.2)
 # and logs every other call.
@@ -105,17 +112,23 @@ def _base_build_vars(**overrides):
 
 
 def test_init_gke_variables_writes_quoted_env(tmp_path):
-    out_file = tmp_path / "gke_vars.env"
+    build_file = tmp_path / "build_vars.env"
+    gke_file = tmp_path / "gke_vars.env"
     env = dict(
         os.environ,
+        BUILD_ID="0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0",
+        BRANCH_NAME="feat/x y",
+        COMMIT_SHA="abcdef1234567890",
+        PROJECT_ID="my-bucket-proj",
         _ACCELERATOR="tpu",
-        _MODE="nightly",
-        _HF_TOKEN="",
         _ZONE="us-central1-c",
         _BUCKET_TYPE="regional",
         _GROUP="checkpointing/pytorch_save",
-        COMMIT_SHA="abcdef1234567890",
-        _INFRA_PREFIX="my prefix",
+        _INFRA_PREFIX="my-pref",
+        _REQUIREMENTS="gcsfs==2026.9.0",
+        _SWEEP_AXES="",
+        _FILTER="fsdp and not ws16",
+        _MODEL_ID="",
         _GKE_CLUSTER="my-tpu-cluster",
         _GKE_CLUSTER_PROJECT="my-cluster-project",
         _GKE_CLUSTER_LOCATION="us-central1",
@@ -130,7 +143,12 @@ def test_init_gke_variables_writes_quoted_env(tmp_path):
     )
     before = int(time.time())
     proc = subprocess.run(
-        ["bash", os.path.join(_SCRIPTS_DIR, "init-gke-variables.sh"), str(out_file)],
+        [
+            "bash",
+            os.path.join(_SCRIPTS_DIR, "init-gke-variables.sh"),
+            str(build_file),
+            str(gke_file),
+        ],
         env=env,
         capture_output=True,
         text=True,
@@ -140,24 +158,43 @@ def test_init_gke_variables_writes_quoted_env(tmp_path):
         [
             "bash",
             "-c",
-            f'source "{out_file}" && printf "%s|" "$ACCELERATOR" "$GKE_NAMESPACE" '
-            '"$GKE_CLUSTER" "$GKE_SERVICE_ACCOUNT" "$TPU_DURATION" "$INFRA_PREFIX" '
-            '"$BUILD_START_EPOCH"',
+            f'source "{build_file}" && source "{gke_file}" && printf "%s|" '
+            '"$ACCELERATOR" "$GKE_NAMESPACE" "$GKE_CLUSTER" "$GKE_SERVICE_ACCOUNT" '
+            '"$TPU_DURATION" "$INFRA_PREFIX" "$BRANCH_NAME" "$RUN_ID" "$COMMIT_SHA" '
+            '"$GROUP" "$BUCKET_TYPE" "$PROJECT_ID" "$REGION" "$ZONE" "$BUCKET_PREFIX" '
+            '"$RESULTS_BUCKET" "$REQUIREMENTS_OVERRIDE" "$FILTER" "$BUILD_START_EPOCH"',
         ],
         capture_output=True,
         text=True,
         check=True,
     )
     *values, start = check.stdout.rstrip("|").split("|")
-    assert values == ["tpu", "default", "my-tpu-cluster", "ssb-ksa", "120", "my prefix"]
+    assert values == [
+        "tpu",
+        "default",
+        "my-tpu-cluster",
+        "ssb-ksa",
+        "120",
+        "my-pref",
+        "feat-x-y",
+        "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0",
+        "abcdef1234567890",
+        "checkpointing/pytorch_save",
+        "regional",
+        "my-bucket-proj",
+        "us-central1",
+        "us-central1-c",
+        "my-pref-regional-0f1e2d3c",
+        "my-pref-run-results",
+        "gcsfs==2026.9.0",
+        "fsdp and not ws16",
+    ]
     assert before <= int(start) <= time.time()
-    text = out_file.read_text()
-    for removed in ("GKE_ENDPOINT", "GKE_DEADLINE_SECONDS", "MAX_CONCURRENT"):
-        assert removed not in text
+    assert "HF_TOKEN" not in build_file.read_text() + gke_file.read_text()
 
 
 def _init_step_runner(tmp_path):
-    cfg = _load_yaml(_CLOUDBUILD_YAML)
+    cfg = _load_yaml(_GKE_YAML)
     step = {s["id"]: s for s in cfg["steps"]}["init-gke-variables"]
     bin_dir = _bin_dir(tmp_path)
     gcloud_log = tmp_path / "gcloud.log"
@@ -171,6 +208,9 @@ def _init_step_runner(tmp_path):
         subs = dict(cfg["substitutions"])
         subs.update(
             {
+                "BUILD_ID": "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0",
+                "BRANCH_NAME": "main",
+                "PROJECT_ID": "my-bucket-proj",
                 "COMMIT_SHA": "abcdef1234567890",
                 "_INFRA_PREFIX": "my-prefix",
                 "_ZONE": "us-central1-c",
@@ -194,9 +234,10 @@ def _init_step_runner(tmp_path):
         for item in step.get("env", []):
             k, v = item.split("=", 1)
             env[k] = render(v)
-        out_path = tmp_path / "gke_vars.env"
-        script = render(step["args"][-1]).replace(
-            "/workspace/gke_vars.env", str(out_path)
+        script = (
+            render(step["args"][-1])
+            .replace("/workspace/gke_vars.env", str(tmp_path / "gke_vars.env"))
+            .replace("/workspace/build_vars.env", str(tmp_path / "build_vars.env"))
         )
         return subprocess.run(
             ["bash", "-c", script],
@@ -211,20 +252,12 @@ def _init_step_runner(tmp_path):
 
 def test_init_gke_variables_step_accepts_valid_configurations(tmp_path):
     run_step, gcloud_log = _init_step_runner(tmp_path)
-    cpu = run_step(
-        {
-            "_ACCELERATOR": "cpu",
-            "_GKE_CLUSTER": "",
-            "_GKE_CLUSTER_PROJECT": "",
-            "_GKE_CLUSTER_LOCATION": "",
-            "_GKE_SERVICE_ACCOUNT": "",
-            "COMMIT_SHA": "",
-            "_BUCKET_TYPE": "zonal",
-        }
+    gpu = run_step(
+        {"_ACCELERATOR": "gpu", "_GKE_SERVICE_ACCOUNT": "", "_GKE_QUEUE": "q"}
     )
-    assert cpu.returncode == 0, cpu.stdout + cpu.stderr
-    gpu = run_step({"_ACCELERATOR": "gpu", "_GKE_SERVICE_ACCOUNT": ""})
     assert gpu.returncode == 0, gpu.stdout + gpu.stderr
+    tpu = run_step({"_ACCELERATOR": "tpu", "_TPU_DURATION": "180"})
+    assert tpu.returncode == 0, tpu.stdout + tpu.stderr
     assert not gcloud_log.exists()  # regional buckets need no zone lookup
 
     zonal = run_step({"_ACCELERATOR": "tpu", "_BUCKET_TYPE": "zonal"})
@@ -245,24 +278,28 @@ def test_init_gke_variables_step_accepts_valid_configurations(tmp_path):
 @pytest.mark.parametrize(
     ("overrides", "message"),
     [
-        ({"_ACCELERATOR": ""}, "unknown _ACCELERATOR"),
-        ({"_ACCELERATOR": "xpu"}, "unknown _ACCELERATOR"),
+        ({"_ACCELERATOR": ""}, "_ACCELERATOR must be gpu or tpu"),
+        ({"_ACCELERATOR": "cpu"}, "_ACCELERATOR must be gpu or tpu"),
+        ({"_ACCELERATOR": "xpu"}, "_ACCELERATOR must be gpu or tpu"),
+        ({"_ACCELERATOR": "tpu", "BRANCH_NAME": ""}, "BRANCH_NAME"),
+        ({"_ACCELERATOR": "tpu", "_INFRA_PREFIX": ""}, "_INFRA_PREFIX"),
+        ({"_ACCELERATOR": "tpu", "_BUCKET_TYPE": "nearline"}, "unknown _BUCKET_TYPE"),
         ({"_ACCELERATOR": "gpu", "_GKE_CLUSTER": ""}, "_GKE_CLUSTER is required"),
         ({"_ACCELERATOR": "gpu", "_GKE_CLUSTER_PROJECT": ""}, "_GKE_CLUSTER_PROJECT"),
         ({"_ACCELERATOR": "gpu", "_GKE_CLUSTER_LOCATION": ""}, "_GKE_CLUSTER_LOCATI"),
-        ({"_ACCELERATOR": "gpu", "_MODE": "ci"}, "only supports _MODE=nightly"),
-        ({"_ACCELERATOR": "gpu", "_HF_TOKEN": "hf_secret"}, "_HF_TOKEN must be empty"),
-        ({"_ACCELERATOR": "gpu", "COMMIT_SHA": ""}, "COMMIT_SHA must be non-empty"),
+        ({"_ACCELERATOR": "gpu", "_GKE_QUEUE": ""}, "_GKE_QUEUE is required"),
+        ({"_ACCELERATOR": "tpu", "COMMIT_SHA": ""}, "COMMIT_SHA must be non-empty"),
         ({"_ACCELERATOR": "tpu", "_GKE_SERVICE_ACCOUNT": ""}, "_GKE_SERVICE_ACCOUNT"),
         ({"_ACCELERATOR": "tpu", "_TPU_PRIORITY": "high"}, "_TPU_PRIORITY"),
         ({"_ACCELERATOR": "tpu", "_TPU_DURATION": "0"}, "_TPU_DURATION"),
+        ({"_ACCELERATOR": "tpu", "_TPU_DURATION": "181"}, "_TPU_DURATION"),
         (
             {"_ACCELERATOR": "tpu", "_GROUP": "checkpointing/pytorch_lightning"},
             "not supported on TPU",
         ),
-        ({"_ACCELERATOR": "gpu", "_MAX_CASES_PER_RELEASE": "x"}, "_MAX_CASES"),
+        ({"_ACCELERATOR": "tpu", "_MAX_CASES_PER_RELEASE": "x"}, "_MAX_CASES"),
         (
-            {"_ACCELERATOR": "gpu", "_ZONE": "us-east1-b"},
+            {"_ACCELERATOR": "tpu", "_ZONE": "us-east1-b"},
             "does not match _GKE_CLUSTER_LOCATION",
         ),
         (
@@ -273,7 +310,7 @@ def test_init_gke_variables_step_accepts_valid_configurations(tmp_path):
             },
             "is not a node location of my-cluster",
         ),
-        ({"_ACCELERATOR": "gpu", "_BUCKET_TYPE": "zonal", "_ZONE": ""}, "_ZONE is"),
+        ({"_ACCELERATOR": "tpu", "_ZONE": ""}, "_ZONE is required"),
     ],
 )
 def test_init_gke_variables_step_rejects_misconfiguration(tmp_path, overrides, message):
@@ -326,20 +363,46 @@ def test_gke_credentials_always_uses_dns_endpoint(tmp_path):
 # --------------------------------------------------------------------------
 
 
-def _cleanup_env(tmp_path, rows):
+def _cleanup_env(tmp_path, releases):
+    """Stub helm: `list` prints ``releases``; `get values` prints each one's values.
+
+    ``releases`` maps release name -> (hours since last update, buildId, infraPrefix).
+    """
+    import json
+
     bin_dir = _bin_dir(tmp_path)
-    kubectl_log = tmp_path / "kubectl.log"
     helm_log = tmp_path / "helm.log"
+    listing = [
+        {
+            "name": name,
+            "updated": (datetime.now(timezone.utc) - timedelta(hours=hours)).strftime(
+                "%Y-%m-%d %H:%M:%S.123456789 +0000 UTC"
+            ),
+        }
+        for name, (hours, _, _) in releases.items()
+    ]
+    values_dir = tmp_path / "values"
+    values_dir.mkdir(exist_ok=True)
+    for name, (_, build, prefix) in releases.items():
+        (values_dir / name).write_text(
+            json.dumps({"buildId": build, "infraPrefix": prefix})
+        )
+    (tmp_path / "list.json").write_text(json.dumps(listing))
     _write_exe(
-        bin_dir / "kubectl",
-        f'#!/usr/bin/env bash\necho "$@" >> "{kubectl_log}"\n'
-        f'[[ -z "${{STUB_KUBECTL_FAIL:-}}" ]] || {{ echo "error: denied" >&2; exit 1; }}\n'
-        f"printf '{rows}'\n",
+        bin_dir / "helm",
+        "#!/usr/bin/env bash\n"
+        'if [[ "$1" == "version" ]]; then echo v4.3.2; exit 0; fi\n'
+        f'echo "$@" >> "{helm_log}"\n'
+        'case "$1" in\n'
+        '  list) [[ -z "${STUB_LIST_FAIL:-}" ]] || { echo "Error: denied" >&2; exit 1; }\n'
+        f'        cat "{tmp_path / "list.json"}" ;;\n'
+        f'  get) cat "{values_dir}/$3" ;;\n'
+        '  uninstall) exit "${STUB_HELM_RC:-0}" ;;\n'
+        "esac\n",
     )
-    _write_exe(bin_dir / "helm", _HELM_STUB.format(log=helm_log))
     env = {k: v for k, v in os.environ.items() if k != "HELM_DRIVER"}
     env["PATH"] = f"{bin_dir}:{os.environ['PATH']}"
-    return env, kubectl_log, helm_log
+    return env, helm_log
 
 
 def _cleanup(env, *args):
@@ -348,34 +411,52 @@ def _cleanup(env, *args):
         env=env,
         capture_output=True,
         text=True,
+        timeout=60,
     )
 
 
-def _ts(hours_ago):
-    return (datetime.now(timezone.utc) - timedelta(hours=hours_ago)).strftime(
-        "%Y-%m-%dT%H:%M:%SZ"
+def _uninstalled(helm_log):
+    return sorted(
+        line.split()[1]
+        for line in helm_log.read_text().splitlines()
+        if line.startswith("uninstall ")
     )
 
 
-def test_gke_cleanup_uninstalls_build_releases_in_the_foreground(tmp_path):
-    env, kubectl_log, helm_log = _cleanup_env(
-        tmp_path, f"ssb-wds-1n-aaaa\\t{_ts(1)}\\nssb-wds-2n-bbbb\\t{_ts(1)}\\n"
+def test_gke_cleanup_finds_releases_through_helm_not_jobsets(tmp_path):
+    """Releases whose JobSet is already gone (auto-deleted, failed install) still leak."""
+    env, helm_log = _cleanup_env(
+        tmp_path,
+        {
+            "ssb-wds-1n-aaaa": (1, "b-123", "pref"),
+            "ssb-wds-2n-bbbb": (1, "b-123", "pref"),
+            "ssb-wds-1n-cccc": (1, "b-999", "pref"),
+        },
     )
     proc = _cleanup(
         env, "--kube-context", "ctx-1", "--namespace", "ns-1", "--build-id", "b-123"
     )
     assert proc.returncode == 0, proc.stdout + proc.stderr
-    assert "-l gcsfs-ssb/build-id=b-123" in kubectl_log.read_text()
-    assert helm_log.read_text().splitlines() == [
-        f"uninstall {rel} --kube-context ctx-1 --namespace ns-1 "
-        "--cascade foreground --wait --timeout 15m"
-        for rel in ("ssb-wds-1n-aaaa", "ssb-wds-2n-bbbb")
-    ]
+    calls = helm_log.read_text().splitlines()
+    assert calls[0] == "list --kube-context ctx-1 --namespace ns-1 --all -o json"
+    assert _uninstalled(helm_log) == ["ssb-wds-1n-aaaa", "ssb-wds-2n-bbbb"]
+    for call in calls:
+        if call.startswith("uninstall "):
+            assert call.endswith(
+                "--kube-context ctx-1 --namespace ns-1 "
+                "--cascade foreground --wait --timeout 10m"
+            ), call
 
 
-def test_gke_cleanup_by_infra_prefix_skips_young_releases(tmp_path):
-    env, _, helm_log = _cleanup_env(
-        tmp_path, f"ssb-save-1n-old1\\t{_ts(12)}\\nssb-save-1n-new1\\t{_ts(1)}\\n"
+def test_gke_cleanup_by_infra_prefix_skips_young_and_foreign_releases(tmp_path):
+    env, helm_log = _cleanup_env(
+        tmp_path,
+        {
+            "ssb-save-1n-old1": (30, "b-1", "my-pref"),
+            "ssb-save-1n-new1": (1, "b-2", "my-pref"),
+            "ssb-save-1n-othr": (30, "b-3", "other-pref"),
+            "unrelated-chart": (30, "", ""),
+        },
     )
     proc = _cleanup(
         env,
@@ -384,29 +465,26 @@ def test_gke_cleanup_by_infra_prefix_skips_young_releases(tmp_path):
         "--infra-prefix",
         "my-pref",
         "--older-than-hours",
-        "10",
+        "26",
     )
     assert proc.returncode == 0, proc.stdout + proc.stderr
-    calls = helm_log.read_text()
-    assert "uninstall ssb-save-1n-old1 " in calls
-    assert "ssb-save-1n-new1" not in calls
+    assert _uninstalled(helm_log) == ["ssb-save-1n-old1"]
 
 
 @pytest.mark.parametrize("hours", ["0", "abc", "-1", None])
 def test_gke_cleanup_rejects_unsafe_age_threshold(tmp_path, hours):
-    env, kubectl_log, helm_log = _cleanup_env(tmp_path, f"ssb-x-1n-aaaa\\t{_ts(1)}\\n")
+    env, helm_log = _cleanup_env(tmp_path, {"ssb-x-1n-aaaa": (30, "b", "my-pref")})
     args = ["--kube-context", "ctx-1", "--infra-prefix", "my-pref"]
     if hours is not None:
         args += ["--older-than-hours", hours]
     proc = _cleanup(env, *args)
     assert proc.returncode == 2
     assert "--older-than-hours >= 1" in proc.stderr
-    assert not kubectl_log.exists()
     assert not helm_log.exists()
 
 
 def test_gke_cleanup_reports_failures(tmp_path):
-    env, _, _ = _cleanup_env(tmp_path, f"ssb-wds-1n-aaaa\\t{_ts(1)}\\n")
+    env, _ = _cleanup_env(tmp_path, {"ssb-wds-1n-aaaa": (1, "b", "p")})
     failed_uninstall = _cleanup(
         dict(env, STUB_HELM_RC="1"), "--kube-context", "c", "--build-id", "b"
     )
@@ -414,27 +492,28 @@ def test_gke_cleanup_reports_failures(tmp_path):
     assert "WARNING: helm uninstall ssb-wds-1n-aaaa failed" in failed_uninstall.stderr
 
     failed_list = _cleanup(
-        dict(env, STUB_KUBECTL_FAIL="1"), "--kube-context", "c", "--build-id", "b"
+        dict(env, STUB_LIST_FAIL="1"), "--kube-context", "c", "--build-id", "b"
     )
     assert failed_list.returncode != 0
-    assert "error: denied" in failed_list.stderr
+    assert "Error: denied" in failed_list.stderr
 
 
 def test_gke_cleanup_defaults_helm_driver_to_configmap_and_allows_override(tmp_path):
-    env, _, _ = _cleanup_env(tmp_path, f"ssb-wds-1n-aaaa\\t{_ts(1)}\\n")
+    env, _ = _cleanup_env(tmp_path, {})
     driver_log = tmp_path / "driver.log"
     _write_exe(
         tmp_path / "bin" / "helm",
         "#!/usr/bin/env bash\n"
         'if [[ "$1" == "version" ]]; then echo v4.3.2; exit 0; fi\n'
-        f'echo "$1:${{HELM_DRIVER:-<unset>}}" >> "{driver_log}"\n',
+        f'echo "$1:${{HELM_DRIVER:-<unset>}}" >> "{driver_log}"\n'
+        'echo "[]"\n',
     )
     args = ("--kube-context", "ctx-1", "--build-id", "b-123")
     assert _cleanup(env, *args).returncode == 0
-    assert driver_log.read_text().splitlines() == ["uninstall:configmap"]
+    assert driver_log.read_text().splitlines() == ["list:configmap"]
     driver_log.unlink()
     assert _cleanup(dict(env, HELM_DRIVER="secret"), *args).returncode == 0
-    assert driver_log.read_text().splitlines() == ["uninstall:secret"]
+    assert driver_log.read_text().splitlines() == ["list:secret"]
 
 
 @pytest.mark.parametrize(
@@ -504,7 +583,7 @@ def test_gke_run_maps_build_vars_to_run_gke(tmp_path):
     assert proc.returncode == 7, proc.stdout + proc.stderr
     deadline_idx = argv.index("--deadline-seconds") + 1
     deadline = int(argv[deadline_idx])
-    assert 16190 <= deadline <= 16200  # 18000 - 1200 reserve - 600 s elapsed
+    assert 83990 <= deadline <= 84000  # 86400 - 1800 reserve - 600 s elapsed
     argv[deadline_idx] = "<deadline>"
     assert argv == [
         "--accelerator",
@@ -581,7 +660,7 @@ def test_gke_run_omits_empty_optional_flags(tmp_path):
 def test_gke_run_fails_when_the_build_has_no_time_left(tmp_path):
     proc, argv = _gke_run(
         tmp_path,
-        gke_vars=_base_gke_vars(BUILD_START_EPOCH=str(int(time.time()) - 16900)),
+        gke_vars=_base_gke_vars(BUILD_START_EPOCH=str(int(time.time()) - 84700)),
     )
     assert proc.returncode == 1
     assert "no time left" in proc.stderr
@@ -609,7 +688,7 @@ def test_gke_run_uses_the_shared_checksum_verified_helm(tmp_path):
 def test_gke_run_timeout_matches_cloudbuild_timeout():
     text = open(os.path.join(_SCRIPTS_DIR, "gke-run.sh")).read()
     timeout = re.search(r"^BUILD_TIMEOUT_SECONDS=(\d+)$", text, re.M).group(1)
-    assert _load_yaml(_CLOUDBUILD_YAML)["timeout"] == f"{timeout}s"
+    assert _load_yaml(_GKE_YAML)["timeout"] == f"{timeout}s"
 
 
 def test_gke_run_reinstalls_local_gcsfs_after_group_requirements(tmp_path):
@@ -641,56 +720,28 @@ def test_gke_run_reinstalls_local_gcsfs_after_group_requirements(tmp_path):
 
 
 # --------------------------------------------------------------------------
-# subsystembenchmarks-cloudbuild.yaml
+# Cloud Build pipelines
 # --------------------------------------------------------------------------
 
-# Dependencies on the GKE steps are the only change allowed in CPU steps.
-_ALLOWED_WAIT_FOR_ADDITIONS = {"init-gke-variables", "cleanup-gke"}
-_CPU_ONLY_STEPS = {
-    "generate-ssh-key",
-    "create-vm",
-    "run-subsystembenchmarks",
-    "cleanup-ssh-key",
-    "cleanup-vm",
-}
 
-
-def test_cpu_steps_match_golden():
-    golden = _load_yaml(_GOLDEN_YAML)
-    current = _load_yaml(_CLOUDBUILD_YAML)
-
-    assert set(golden) == set(current)
-    for key in golden:
-        if key not in ("steps", "substitutions"):
-            assert current[key] == golden[key], key
-    for key, val in golden["substitutions"].items():
-        assert current["substitutions"][key] == val, f"substitution {key} changed"
-
-    golden_steps = {s["id"]: s for s in golden["steps"]}
-    current_steps = {s["id"]: s for s in current["steps"]}
-    current_order = [s["id"] for s in current["steps"] if s["id"] in golden_steps]
-    assert current_order == [s["id"] for s in golden["steps"]]
-
-    for step_id, g_step in golden_steps.items():
-        c_step = current_steps[step_id]
-        assert set(c_step) == set(g_step), step_id
-        for field in ("name", "entrypoint", "env", "allowFailure"):
-            assert c_step.get(field) == g_step.get(field), (step_id, field)
-        c_wait = c_step.get("waitFor", [])
-        assert [
-            w for w in c_wait if w not in _ALLOWED_WAIT_FOR_ADDITIONS
-        ] == g_step.get("waitFor", []), step_id
-        assert c_step["args"][:-1] == g_step["args"][:-1], step_id
-        body = g_step["args"][-1]
-        if step_id in _CPU_ONLY_STEPS:
-            body = f"{_CPU_GUARD}\n{body}"
-        assert c_step["args"][-1] == body, f"step {step_id} body drifted"
+def test_cpu_pipeline_is_byte_identical_to_main():
+    """GPU/TPU live in their own pipeline; the CPU pipeline stays main's file."""
+    with open(_CLOUDBUILD_YAML, "rb") as current, open(_GOLDEN_YAML, "rb") as golden:
+        assert current.read() == golden.read()
 
 
 def test_gke_substitutions():
-    subs = _load_yaml(_CLOUDBUILD_YAML)["substitutions"]
-    expected = {
-        "_ACCELERATOR": "cpu",
+    subs = _load_yaml(_GKE_YAML)["substitutions"]
+    assert subs == {
+        "_ZONE": "",
+        "_INFRA_PREFIX": "",
+        "_GROUP": "dataloading/huggingface_datasets",
+        "_BUCKET_TYPE": "regional",
+        "_REQUIREMENTS": "",
+        "_SWEEP_AXES": "",
+        "_FILTER": "",
+        "_MODEL_ID": "",
+        "_ACCELERATOR": "",
         "_GKE_CLUSTER": "",
         "_GKE_CLUSTER_PROJECT": "",
         "_GKE_CLUSTER_LOCATION": "",
@@ -703,60 +754,53 @@ def test_gke_substitutions():
         "_MAX_CASES_PER_RELEASE": "",
         "_GCSFS_REPO": "https://github.com/fsspec/gcsfs.git",
     }
-    golden = _load_yaml(_GOLDEN_YAML)["substitutions"]
-    assert {k: v for k, v in subs.items() if k not in golden} == expected
 
 
-def test_gke_steps_guarded_and_wired():
-    steps = {s["id"]: s for s in _load_yaml(_CLOUDBUILD_YAML)["steps"]}
+def test_gke_pipeline_steps_are_wired_for_long_queue_waits():
+    cfg = _load_yaml(_GKE_YAML)
+    # Queueing for many hours is expected: the build waits as long as Cloud Build
+    # allows, and the leaked-release reaper never touches a live build's releases.
+    assert cfg["timeout"] == "86400s"
+    steps = {s["id"]: s for s in cfg["steps"]}
+    assert [s["id"] for s in cfg["steps"]] == list(_GKE_STEPS)
+    assert all(s["name"] == _CLOUD_SDK for s in cfg["steps"])
 
     init = steps["init-gke-variables"]
     assert init["waitFor"] == ["-"]
     assert not init.get("allowFailure")
-    assert init["name"] == _CLOUD_SDK
-
-    for gid in _GKE_STEPS:
-        step = steps[gid]
-        assert step["name"] == _CLOUD_SDK, gid
-        body = step["args"][-1]
-        assert body.startswith(_GKE_GUARD + "\n"), f"{gid} missing GKE guard"
-        assert "export KUBECONFIG=/workspace/.kube/config" in body
-        assert "gke-tools.sh" not in body
-        assert "ssb-tools" not in body
-    assert all(s["name"] != "python:3.12-slim" for s in steps.values())
-
-    run_body = steps["run-subsystembenchmarks-gke"]["args"][-1]
-    assert "apt-get install -y -qq --no-install-recommends python3-venv" in run_body
+    for sid in ("cleanup-leaked-gke", "create-buckets"):
+        assert steps[sid]["waitFor"] == ["init-gke-variables"], sid
+        assert steps[sid].get("allowFailure") is True, sid
+    leaked = steps["cleanup-leaked-gke"]["args"][-1]
+    hours = int(re.search(r"--older-than-hours (\d+)", leaked).group(1))
+    assert hours * 3600 > 86400
+    run = steps["run-subsystembenchmarks-gke"]
+    assert set(run["waitFor"]) == {"create-buckets", "cleanup-leaked-gke"}
+    assert run.get("allowFailure") is True
+    run_body = run["args"][-1]
     assert run_body.index("python3-venv") < run_body.index("gke-run.sh")
-
-    assert set(steps["cleanup-leaked-gke"]["waitFor"]) == {
-        "init-variables",
-        "init-gke-variables",
-    }
-    assert steps["cleanup-leaked-gke"].get("allowFailure") is True
-    assert set(steps["run-subsystembenchmarks-gke"]["waitFor"]) == {
-        "create-buckets",
-        "cleanup-leaked-gke",
-    }
-    assert steps["run-subsystembenchmarks-gke"].get("allowFailure") is True
     assert steps["cleanup-gke"]["waitFor"] == ["run-subsystembenchmarks-gke"]
-    assert "cleanup-gke" in steps["check-failure"]["waitFor"]
-    assert "cleanup-gke" in steps["delete-buckets"]["waitFor"]
-    for gated in ("cleanup-leaked-resources", "create-buckets", "create-vm"):
-        assert "init-gke-variables" in steps[gated]["waitFor"], gated
+    assert steps["delete-buckets"]["waitFor"] == ["cleanup-gke"]
+    assert set(steps["check-failure"]["waitFor"]) == {"delete-buckets", "cleanup-gke"}
+    for sid in ("cleanup-leaked-gke", "run-subsystembenchmarks-gke", "cleanup-gke"):
+        assert "export KUBECONFIG=/workspace/.kube/config" in steps[sid]["args"][-1]
+
+    text = open(_GKE_YAML).read()
+    assert "_HF_TOKEN" not in text and "HF_TOKEN" not in text
 
 
 def test_init_step_passes_every_validated_substitution():
-    steps = {s["id"]: s for s in _load_yaml(_CLOUDBUILD_YAML)["steps"]}
+    steps = {s["id"]: s for s in _load_yaml(_GKE_YAML)["steps"]}
     env_names = {e.split("=", 1)[0] for e in steps["init-gke-variables"]["env"]}
     script = open(os.path.join(_SCRIPTS_DIR, "init-gke-variables.sh")).read()
-    used = set(re.findall(r"\$\{(_[A-Z_]+)", script)) | {"COMMIT_SHA"}
+    used = set(re.findall(r"\$\{(_[A-Z_]+)", script))
+    used |= {"COMMIT_SHA", "BUILD_ID", "BRANCH_NAME", "PROJECT_ID"}
     used |= set(re.findall(r"\b(_GKE_[A-Z_]+)\b", script))
     assert used <= env_names, used - env_names
 
 
 def test_no_internal_identifiers_in_yaml_and_readme():
-    subs = _load_yaml(_CLOUDBUILD_YAML)["substitutions"]
+    subs = _load_yaml(_GKE_YAML)["substitutions"]
     for key in (
         "_GKE_CLUSTER",
         "_GKE_CLUSTER_PROJECT",
@@ -769,6 +813,7 @@ def test_no_internal_identifiers_in_yaml_and_readme():
     readme = open(
         os.path.join(_REPO_ROOT, "cloudbuild", "subsystembenchmarks", "README.md")
     ).read()
+    assert "subsystembenchmarks-gke-cloudbuild.yaml" in readme
     for name in ("_ACCELERATOR", "_GKE_CLUSTER", "_GKE_SERVICE_ACCOUNT", "_GKE_QUEUE"):
         assert f"`{name}`" in readme, name
     for removed in ("_GKE_ENDPOINT", "_GKE_DEADLINE_SECONDS", "_MAX_CONCURRENT"):

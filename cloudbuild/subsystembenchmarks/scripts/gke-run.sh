@@ -4,10 +4,12 @@ set -euo pipefail
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 REPO_ROOT=$(cd "${SCRIPT_DIR}/../../.." && pwd)
 
-# Matches `timeout:` in subsystembenchmarks-cloudbuild.yaml. The run stops early
-# enough to leave CLEANUP_RESERVE_SECONDS for the cleanup steps.
-BUILD_TIMEOUT_SECONDS=18000
-CLEANUP_RESERVE_SECONDS=1200
+# Matches `timeout:` in subsystembenchmarks-gke-cloudbuild.yaml (Cloud Build's
+# maximum: releases may queue for hours). The run stops early enough to leave
+# CLEANUP_RESERVE_SECONDS for its own concurrent uninstalls (10 min), cleanup-gke
+# (10 min) and delete-buckets.
+BUILD_TIMEOUT_SECONDS=86400
+CLEANUP_RESERVE_SECONDS=1800
 
 BUILD_VARS="${SSB_BUILD_VARS:-/workspace/build_vars.env}"
 GKE_VARS="${SSB_GKE_VARS:-/workspace/gke_vars.env}"

@@ -36,10 +36,14 @@ if [[ -z "$KUBE_CONTEXT" ]]; then
 fi
 
 THRESHOLD_SECONDS=0
+MATCH_KEY=""
+MATCH_VALUE=""
 if [[ -n "$BUILD_ID" ]]; then
-  SELECTOR="gcsfs-ssb/build-id=${BUILD_ID}"
+  MATCH_KEY="buildId"
+  MATCH_VALUE="$BUILD_ID"
 elif [[ -n "$INFRA_PREFIX" ]]; then
-  SELECTOR="gcsfs-ssb/infra-prefix=${INFRA_PREFIX}"
+  MATCH_KEY="infraPrefix"
+  MATCH_VALUE="$INFRA_PREFIX"
   # Releases younger than the threshold may belong to a running build.
   if ! [[ "$OLDER_THAN_HOURS" =~ ^[1-9][0-9]*$ ]]; then
     echo "ERROR: --infra-prefix needs --older-than-hours >= 1, got '${OLDER_THAN_HOURS}'" >&2
@@ -56,28 +60,61 @@ fi
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")/../../macrobenchmarks/scripts" && pwd)/lib.sh"
 install_helm
 
-NOW_EPOCH=$(date +%s)
-ROWS=$(kubectl --context "$KUBE_CONTEXT" -n "$NAMESPACE" get jobsets \
-  -l "$SELECTOR" \
-  -o jsonpath='{range .items[*]}{.metadata.name}{"\t"}{.metadata.creationTimestamp}{"\n"}{end}')
+# Discover releases through Helm's own records, not their JobSets: a JobSet may
+# already be gone (finished JobSets are garbage-collected on shared clusters, a
+# failed install never created one) while the release still holds ConfigMaps.
+LISTING=$(helm list --kube-context "$KUBE_CONTEXT" --namespace "$NAMESPACE" --all -o json)
+CANDIDATES=$(python3 - "$LISTING" "$THRESHOLD_SECONDS" <<'PY'
+import json
+import re
+import sys
+from datetime import datetime, timezone
 
-RC=0
-while IFS=$'\t' read -r name created; do
+threshold = int(sys.argv[2])
+now = datetime.now(timezone.utc)
+for rel in json.loads(sys.argv[1] or "[]"):
+    name = rel.get("name", "")
+    if not name.startswith("ssb-"):
+        continue
+    if threshold:
+        # e.g. "2026-11-30 05:00:00.123456789 +0000 UTC"
+        m = re.match(r"(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)", rel.get("updated", ""))
+        if not m:
+            continue
+        updated = datetime.strptime(m.group(1), "%Y-%m-%d %H:%M:%S")
+        age = (now - updated.replace(tzinfo=timezone.utc)).total_seconds()
+        if age <= threshold:
+            print(f"Skipping active GKE release {name} (age={int(age)}s)", file=sys.stderr)
+            continue
+    print(name)
+PY
+)
+
+RELEASES=()
+while IFS= read -r name; do
   [[ -n "$name" ]] || continue
-  if (( THRESHOLD_SECONDS > 0 )); then
-    age=$((NOW_EPOCH - $(date -d "$created" +%s)))
-    if (( age <= THRESHOLD_SECONDS )); then
-      echo "Skipping active GKE release ${name} (age=${age}s <= ${THRESHOLD_SECONDS}s)"
-      continue
-    fi
+  owner=$(helm get values "$name" --kube-context "$KUBE_CONTEXT" --namespace "$NAMESPACE" -o json \
+    | python3 -c 'import json, sys; print((json.load(sys.stdin) or {}).get(sys.argv[1], ""))' "$MATCH_KEY") || continue
+  if [[ "$owner" == "$MATCH_VALUE" ]]; then
+    RELEASES+=("$name")
   fi
+done <<< "$CANDIDATES"
+
+# Concurrent foreground-cascade uninstalls (no TPU pod is left Terminating),
+# so cleanup takes one --timeout however many releases leaked.
+PIDS=()
+for name in "${RELEASES[@]}"; do
   echo "Uninstalling GKE release ${name} (ns=${NAMESPACE})..."
-  # Foreground cascade + --wait: no TPU pod is left Terminating.
-  if ! helm uninstall "$name" --kube-context "$KUBE_CONTEXT" --namespace "$NAMESPACE" \
-    --cascade foreground --wait --timeout 15m; then
-    echo "WARNING: helm uninstall ${name} failed (see above)" >&2
-    RC=1
-  fi
-done <<< "$ROWS"
+  (
+    helm uninstall "$name" --kube-context "$KUBE_CONTEXT" --namespace "$NAMESPACE" \
+      --cascade foreground --wait --timeout 10m \
+      || { echo "WARNING: helm uninstall ${name} failed (see above)" >&2; exit 1; }
+  ) &
+  PIDS+=("$!")
+done
+RC=0
+for pid in "${PIDS[@]}"; do
+  wait "$pid" || RC=1
+done
 
 exit "$RC"
