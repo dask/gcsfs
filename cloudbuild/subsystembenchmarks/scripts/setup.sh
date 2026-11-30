@@ -16,7 +16,8 @@ if [[ ! -d .git ]]; then
   export SETUPTOOLS_SCM_PRETEND_VERSION="0.0.0"
 fi
 pip install -e . >/dev/null
-pip install -r "gcsfs/tests/perf/subsystembenchmarks/$GROUP/requirements.txt" >/dev/null
+pip install -r "gcsfs/tests/perf/subsystembenchmarks/requirements-cpu.txt" \
+  -r "gcsfs/tests/perf/subsystembenchmarks/$GROUP/requirements.txt" >/dev/null
 
 if [[ "${GROUP}" == "checkpointing/pytorch_lightning" || "${GROUP}" == "checkpointing/ray_pytorch" ]]; then
   STAGE_MODEL_ID="${MODEL_ID:-}"

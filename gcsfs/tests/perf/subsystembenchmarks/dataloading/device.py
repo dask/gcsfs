@@ -10,7 +10,7 @@ On a CPU host every helper is a no-op and loaders are used unwrapped.
 
 import math
 
-from gcsfs.tests.perf.subsystembenchmarks._common import env
+from gcsfs.tests.perf.subsystembenchmarks._common import accelerator
 
 # Ray accepts fractional resource quantities to four decimal places.
 _RAY_RESOURCE_DECIMALS = 4
@@ -22,7 +22,7 @@ def rank_device(rank):
     Also creates the CUDA context, which a training job has already paid for
     by the time its data loop starts, so timed rounds never include it.
     """
-    if env.detect_accelerator() != "gpu":
+    if accelerator.device_kind() != "cuda":
         return None
     import torch
 
@@ -80,7 +80,7 @@ def feed(loader, device):
 
 def ray_task_num_gpus(world_size):
     """GPUs each Ray consumer task requests: 0 on CPU, else a fair share <= 1."""
-    if env.detect_accelerator() != "gpu":
+    if accelerator.device_kind() != "cuda":
         return 0
     import torch
 

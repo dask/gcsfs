@@ -1,14 +1,12 @@
 import json
 import pathlib
+import types
 
 import pytest
 
+from gcsfs.tests.perf.subsystembenchmarks._common import accelerator, placement
 from gcsfs.tests.perf.subsystembenchmarks.checkpointing.pytorch.configs import (
-    HostConfig,
     PyTorchCheckpointConfigurator,
-    case_params,
-    host_config,
-    placement_skip_reason,
 )
 from gcsfs.tests.perf.subsystembenchmarks.checkpointing.pytorch.layout import Layout
 from gcsfs.tests.perf.subsystembenchmarks.checkpointing.pytorch.tests.tiny import (
@@ -57,6 +55,7 @@ EXPECTED_LOAD_IDS = [
     "load-olmoe_1b_7b_0924-fsdp-ws8-reg",
     "load-olmoe_1b_7b_0924-ep-dp8ep8-ws8-reg",
 ]
+from gcsfs.tests.perf.subsystembenchmarks.tests._device import fake_device
 
 
 def _cases(group: str = "load"):
@@ -73,8 +72,13 @@ def _clean_env(monkeypatch):
         "GCSFS_BENCHMARK_FILTER",
         "GCSFS_SUBSYSTEM_CONFIG",
         "GCSFS_SUBSYSTEM_DEVICE",
+        placement.NODES_ENV,
+        placement.DEVICES_PER_NODE_ENV,
+        placement.COLLECTED_CASES_FILE_ENV,
+        placement.GROUP_ENV,
     ):
         monkeypatch.delenv(key, raising=False)
+    yield
 
 
 def test_group_row_counts_and_frameworks():
@@ -114,7 +118,23 @@ def test_reshard_rows_all_set_source_and_load_rows_never_do():
         assert "-from-" not in c.name
 
 
-def test_ws16_rows_skip_on_8_rank_host():
+def test_cpu_select_keeps_main_rank_cap(monkeypatch):
+    # CPU without --nodes: every ws<=16 DCP row runs, as on main.
+    monkeypatch.setenv(placement.DEVICES_PER_NODE_ENV, "8")
+    for group, (cls, path) in GROUP_SPECS.items():
+        params = placement.select(cls(path).generate_cases())
+        assert len(params) == 12 and not [p for p in params if p.marks], group
+
+    wide = types.SimpleNamespace(
+        name="wide", MULTI_NODE=True, max_world_size=lambda: 32, host_only=lambda: False
+    )
+    (param,) = placement.select([wide])
+    (mark,) = param.marks
+    assert mark.mark.kwargs["reason"] == "needs 32 ranks, run has 1x16"
+
+
+def test_ws16_rows_skip_on_8_gpu_host(monkeypatch):
+    fake_device(monkeypatch, "cuda", 8)
     expected_skipped = {
         "save": "save-llama_3_1_8b-pp-hsdp-tp-pp2dpr2dp2tp2-ws16-reg",
         "load": "load-llama_3_1_8b-pp-hsdp-tp-pp2dpr2dp2tp2-ws16-reg",
@@ -124,7 +144,8 @@ def test_ws16_rows_skip_on_8_rank_host():
         ),
     }
     for group, expected_id in expected_skipped.items():
-        params = case_params(*GROUP_SPECS[group], host=HostConfig(1, 8))
+        cls, path = GROUP_SPECS[group]
+        params = placement.select(cls(path).generate_cases())
         assert len(params) == 12
         assert all(p.id == p.values[0].name for p in params)
         skipped = {}
@@ -133,22 +154,21 @@ def test_ws16_rows_skip_on_8_rank_host():
                 (mark,) = param.marks
                 assert mark.mark.name == "skip"
                 skipped[param.id] = mark.mark.kwargs["reason"]
-        assert skipped == {expected_id: "needs 16 ranks, run has 1x8"}, group
+        assert skipped == {expected_id: "needs 16 devices; host has 8"}, group
 
 
-def test_case_params_default_host_follows_cuda_device_count(monkeypatch):
-    import torch
-
+def test_placement_select_default_host_follows_cuda_device_count(monkeypatch):
     from gcsfs.tests.perf.subsystembenchmarks.checkpointing._dist import MAX_RANKS
 
-    assert HostConfig() == HostConfig(1, MAX_RANKS)
-    assert host_config("cpu") == HostConfig(1, MAX_RANKS)
-    monkeypatch.setattr(torch.cuda, "device_count", lambda: 8)
-    assert host_config("cuda") == HostConfig(1, 8)
+    monkeypatch.setenv("GCSFS_SUBSYSTEM_DEVICE", "cpu")
+    assert placement.devices_per_node() == MAX_RANKS
 
     monkeypatch.setenv("GCSFS_SUBSYSTEM_DEVICE", "cuda")
-    monkeypatch.setattr(torch.cuda, "device_count", lambda: 4)
-    default_params = case_params(PyTorchLoadConfigurator, CONFIG)
+    fake_device(monkeypatch, "cuda", 8)
+    assert placement.devices_per_node() == 8
+
+    fake_device(monkeypatch, "cuda", 4)
+    default_params = placement.select(PyTorchLoadConfigurator(CONFIG).generate_cases())
     assert len(default_params) == 12
     assert all(p.marks for p in default_params)
 
@@ -299,6 +319,7 @@ def test_parameters_layouts_max_world_size_and_extra_columns(monkeypatch):
     assert p.max_world_size() == 16
     assert p.target_layout().mesh_dims() == [("dp_shard", 4), ("tp", 2)]
     assert not hasattr(p, "mesh_dims")
+    fake_device(monkeypatch, "cpu", 0)
     assert p.extra_columns() == {
         "device": "cpu",
         "world_size": 8,
@@ -315,7 +336,9 @@ def test_parameters_layouts_max_world_size_and_extra_columns(monkeypatch):
         "setup_pipeline_parallel_size": 2,
         "setup_expert_parallel_size": 1,
     }
+
     monkeypatch.setenv("GCSFS_SUBSYSTEM_DEVICE", "cuda")
+    fake_device(monkeypatch, "cuda", 8)
     assert p.extra_columns()["device"] == "cuda"
 
     wider_target = make_params(
@@ -407,23 +430,37 @@ def test_columns_in_schema():
                 assert col in fields_by_name, f"param column {col} missing from schema"
 
 
-def test_placement_skip_reason_cuda_capacity():
+def test_placement_plan_cuda_capacity(monkeypatch):
     ws16 = make_params(strategy="pp_hsdp_tp", pp=2, dpr=2, dp=2, tp=2, world_size=16)
-    assert placement_skip_reason(ws16, HostConfig(1, 8)) == (
-        "needs 16 ranks, run has 1x8"
+    assert placement.plan(ws16, "gpu", 8, None) == placement.Placement(
+        active_nodes=2, local_nprocs=8, devices_needed=8
     )
-    assert placement_skip_reason(ws16, HostConfig(1, 16)) is None
-    assert placement_skip_reason(ws16, HostConfig(2, 8)) is None
+    assert placement.plan(ws16, "gpu", 16, None) == placement.Placement(
+        active_nodes=1, local_nprocs=16, devices_needed=16
+    )
+    assert placement.plan(ws16, "gpu", 8, 2) == placement.Placement(
+        active_nodes=2, local_nprocs=8, devices_needed=8
+    )
+
+    fake_device(monkeypatch, "cuda", 8)
+    (ws16_param,) = placement.select([ws16])
+    assert ws16_param.marks[0].mark.kwargs["reason"] == "needs 16 devices; host has 8"
 
     reshard = make_params(
         dp=4,
         world_size=4,
         source={"strategy": "fsdp", "data_parallel_size": 8, "world_size": 8},
     )
-    assert placement_skip_reason(reshard, HostConfig(1, 4)) == (
-        "needs 8 ranks, run has 1x4"
+    assert placement.plan(reshard, "gpu", 4, None) == placement.Placement(
+        active_nodes=2, local_nprocs=4, devices_needed=4
     )
-    assert placement_skip_reason(reshard, HostConfig(1, 8)) is None
+    assert placement.plan(reshard, "gpu", 8, None) == placement.Placement(
+        active_nodes=1, local_nprocs=8, devices_needed=8
+    )
+
+    fake_device(monkeypatch, "cuda", 4)
+    (reshard_param,) = placement.select([reshard])
+    assert reshard_param.marks[0].mark.kwargs["reason"] == "needs 8 devices; host has 4"
 
 
 def _collect(suite_dir, flag, env):
@@ -472,3 +509,15 @@ def test_group_pytest_collection_honors_benchmark_flags():
             f"{group_name} leaked live benchmark items under --run-benchmarks-infra:\n"
             f"{infra.stdout}\n{infra.stderr}"
         )
+
+
+@pytest.mark.parametrize("raw_env", [None, "", "cpu"])
+def test_extra_columns_device_defaults_to_cpu(monkeypatch, raw_env):
+    p = make_params()
+    if raw_env is None:
+        monkeypatch.delenv(accelerator.DEVICE_ENV, raising=False)
+    else:
+        monkeypatch.setenv(accelerator.DEVICE_ENV, raw_env)
+    assert p.extra_columns()["device"] == accelerator.device_kind() == "cpu"
+    fake_device(monkeypatch, "cuda", 8)
+    assert p.extra_columns()["device"] == accelerator.device_kind() == "cuda"

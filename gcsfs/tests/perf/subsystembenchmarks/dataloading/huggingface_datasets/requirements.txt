@@ -1,12 +1,13 @@
-# Self-contained HF read benchmark deps (installed JIT by CI, on top of the `pip install -e .`
-# of gcsfs itself -- do NOT list gcsfs here, or pip may pull a release over the checkout under
-# test). torch drives the DataLoader (num_workers, mp.spawn ranks); pyarrow writes the
-# per-case Parquet corpus; google-cloud-monitoring powers the read-amplification scrape.
+# Self-contained HF read benchmark deps (installed before `pip install -e .` of gcsfs itself
+# so gcsfs's fsspec floor wins over framework caps -- do NOT list gcsfs here, or pip may
+# pull a release over the checkout under test). torch comes from requirements-cpu.txt on CPU
+# hosts or the preinstalled accelerator image on GPU/TPU hosts; pyarrow writes the per-case
+# Parquet corpus; google-cloud-monitoring powers the read-amplification scrape.
 # pytest/pytest-benchmark/pytest-timeout/pytest-asyncio/PyYAML run the harness itself --
 # `pip install -e .` only installs gcsfs's runtime deps, not test tooling, and gcsfs's own
 # conftest.py imports pytest_asyncio at collection time even for these non-async tests.
 #
-# PINNED on purpose. `datasets` is the library being benchmarked and torch/pyarrow set the
+# PINNED on purpose. `datasets` is the library being benchmarked and pyarrow sets the
 # cost of the read path, so an unpinned install would make repeated measurements incomparable.
 datasets==5.2.0
 google-cloud-monitoring==2.32.0
@@ -19,4 +20,3 @@ pytest-asyncio==1.4.1.post1
 pytest-benchmark==5.3.1
 pytest-timeout==2.5.0
 PyYAML==6.0.3
-torch==2.15.0
