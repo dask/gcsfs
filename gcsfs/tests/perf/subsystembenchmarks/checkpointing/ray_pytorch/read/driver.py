@@ -7,7 +7,6 @@ import dataclasses
 import os
 import shutil
 import time
-from collections.abc import Mapping
 
 import ray
 import ray.train
@@ -51,17 +50,7 @@ from gcsfs.tests.perf.subsystembenchmarks.checkpointing.ray_pytorch.common impor
 class RayCheckpointSetupWorker:
     """Ray Actor that creates the initial checkpoint on storage for load benchmarks."""
 
-    def __init__(
-        self,
-        rank,
-        world_size,
-        port,
-        prefix,
-        params,
-        rank_env: Mapping[str, str] | None = None,
-    ):
-        if rank_env:
-            os.environ.update(rank_env)
+    def __init__(self, rank, world_size, port, prefix, params):
         self.rank = rank
         self.world_size = world_size
         self.port = port
@@ -104,17 +93,7 @@ class RayCheckpointSetupWorker:
 class RayCheckpointLoadWorker:
     """Ray Actor executing distributed checkpoint load operations."""
 
-    def __init__(
-        self,
-        rank,
-        world_size,
-        port,
-        prefix,
-        params,
-        rank_env: Mapping[str, str] | None = None,
-    ):
-        if rank_env:
-            os.environ.update(rank_env)
+    def __init__(self, rank, world_size, port, prefix, params):
         self.rank = rank
         self.world_size = world_size
         self.port = port

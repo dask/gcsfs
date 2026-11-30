@@ -73,12 +73,13 @@ def _actor_rank_env(
     rank: int,
     master_port: int,
 ) -> dict[str, str]:
-    """Build the explicit environment dict applied inside a Ray checkpoint actor.
+    """Build the per-rank env dict passed via Ray actor ``runtime_env["env_vars"]``.
 
     Carries post-``ray.init`` launch keys (``MASTER_*``, ``TORCH_TPU_*``,
     ``CHILD_MARKER_ENV``) because Ray actors otherwise inherit the raylet's
     pre-``ray.init`` environment, plus each rank's explicit identity from
-    ``child_env.rank_env``.
+    ``child_env.rank_env``. Passing them in ``runtime_env`` ensures they are
+    present before ``import torch`` inside the actor process.
     """
     spec = child_env.LaunchSpec(
         kind=kind,
@@ -144,12 +145,6 @@ def _init_isolated_ray(world_size: int) -> None:
     kind = accelerator.device_kind()
     if kind == "tpu":
         accelerator.check_tpu_local_world_size(world_size)
-        count = accelerator.local_device_count()
-        if world_size > count:
-            raise ValueError(
-                f"world_size {world_size} exceeds {count} "
-                f"{accelerator.accelerator_type()} devices"
-            )
     spec = child_env.LaunchSpec(
         kind=kind,
         world_size=world_size,
@@ -216,9 +211,9 @@ def run_ray_workers(
         return ray.get([getattr(w, run_method).remote() for w in workers])
 
     model_cache = cache_root()
+    actor_options = dict(accelerator.ray_resources(world_size))
     _init_isolated_ray(world_size)
     kind = accelerator.device_kind()
-    actor_options = dict(accelerator.ray_resources(world_size))
     port = find_free_port()
     if kind == "tpu" and world_size > 1:
         _configure_post_ray_tpu_env(world_size, port)
@@ -226,23 +221,26 @@ def run_ray_workers(
         # Checkpoint.as_directory() downloads into tempfile.gettempdir(); keep it
         # off the boot disk in a private per-run directory removed on exit. Every
         # actor on the host shares run_tmpdir, so Ray's download lock still dedupes
-        # across ranks. Pin the model cache so actors still find the staged model.
-        actor_options["runtime_env"] = {
-            "env_vars": {
-                "TMPDIR": run_tmpdir,
-                MODEL_CACHE_DIR_ENV: model_cache,
-            }
-        }
+        # across ranks. Pin the model cache so actors still find the staged model,
+        # and pass per-rank env via runtime_env so it is set before import torch.
         workers = []
         try:
             workers = [
-                worker_cls.options(**actor_options).remote(
+                worker_cls.options(
+                    **actor_options,
+                    runtime_env={
+                        "env_vars": {
+                            "TMPDIR": run_tmpdir,
+                            MODEL_CACHE_DIR_ENV: model_cache,
+                            **_actor_rank_env(kind, world_size, rank, port),
+                        }
+                    },
+                ).remote(
                     rank,
                     world_size,
                     port,
                     prefix,
                     params,
-                    _actor_rank_env(kind, world_size, rank, port),
                 )
                 for rank in range(world_size)
             ]

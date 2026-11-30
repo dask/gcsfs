@@ -324,30 +324,26 @@ def test_ray_tmpdir_is_per_run_and_removed(monkeypatch, tmp_path, tmp_root_mode)
     assert not os.path.exists(first_tmpdir)
     assert os.environ["TMPDIR"] == fallback_tmp
 
-    expected_env_vars = {"TMPDIR": first_tmpdir, MODEL_CACHE_DIR_ENV: expected_cache}
-    assert (
-        recorded_options
-        == [{"num_gpus": 1, "runtime_env": {"env_vars": expected_env_vars}}] * 2
-    )
-    # Each actor receives its explicit rank_env as the 6th arg.
-    assert [a[5] for a in recorded_args] == [
+    expected_common = {"TMPDIR": first_tmpdir, MODEL_CACHE_DIR_ENV: expected_cache}
+    assert recorded_options == [
         {
-            child_env.CHILD_MARKER_ENV: "1",
-            "MASTER_ADDR": "localhost",
-            "MASTER_PORT": "29500",
-            "RANK": "0",
-            "LOCAL_RANK": "0",
-            "WORLD_SIZE": "2",
-        },
-        {
-            child_env.CHILD_MARKER_ENV: "1",
-            "MASTER_ADDR": "localhost",
-            "MASTER_PORT": "29500",
-            "RANK": "1",
-            "LOCAL_RANK": "1",
-            "WORLD_SIZE": "2",
-        },
+            "num_gpus": 1,
+            "runtime_env": {
+                "env_vars": {
+                    **expected_common,
+                    child_env.CHILD_MARKER_ENV: "1",
+                    "MASTER_ADDR": "localhost",
+                    "MASTER_PORT": "29500",
+                    "RANK": str(rank),
+                    "LOCAL_RANK": str(rank),
+                    "WORLD_SIZE": "2",
+                }
+            },
+        }
+        for rank in range(2)
     ]
+    assert [a[:3] for a in recorded_args] == [(0, 2, 29500), (1, 2, 29500)]
+    assert all(len(a) == 5 for a in recorded_args)
 
     # A second run gets a fresh per-run TMPDIR, and cleanup still runs when ray.get fails.
     killed.clear()
@@ -467,8 +463,8 @@ def test_tpu_bootstrap_calls_ray_init_before_set_tpu_launch_env_and_forwards_ran
 
     class _FakeWorkerCls:
         def options(self, **kwargs):
-            def _remote(rank, world_size, port, prefix, params, rank_env):
-                actor_envs.append(dict(rank_env))
+            def _remote(rank, world_size, port, prefix, params):
+                actor_envs.append(dict(kwargs["runtime_env"]["env_vars"]))
                 return _Handle()
 
             return SimpleNamespace(remote=_remote)
@@ -541,8 +537,8 @@ def test_tpu_single_rank_skips_set_tpu_launch_env_and_leaves_world_size_unset(
 
     class _FakeWorkerCls:
         def options(self, **kwargs):
-            def _remote(rank, world_size, port, prefix, params, rank_env):
-                actor_envs.append(dict(rank_env))
+            def _remote(rank, world_size, port, prefix, params):
+                actor_envs.append(dict(kwargs["runtime_env"]["env_vars"]))
                 return _Handle()
 
             return SimpleNamespace(remote=_remote)
@@ -555,22 +551,45 @@ def test_tpu_single_rank_skips_set_tpu_launch_env_and_leaves_world_size_unset(
     assert "RAY_EXPERIMENTAL_NOSET_TPU_VISIBLE_CHIPS" not in os.environ
     assert "WORLD_SIZE" not in os.environ
     assert len(actor_envs) == 1
-    assert actor_envs[0] == {child_env.CHILD_MARKER_ENV: "1"}
+    env0 = actor_envs[0]
+    assert env0[child_env.CHILD_MARKER_ENV] == "1"
+    assert env0[MODEL_CACHE_DIR_ENV] == cache_root()
+    assert env0["TMPDIR"].startswith(str(tmp_path))
+    for unexpected in (
+        "RANK",
+        "LOCAL_RANK",
+        "WORLD_SIZE",
+        "MASTER_ADDR",
+        "MASTER_PORT",
+    ):
+        assert unexpected not in env0
+    assert not any(k.startswith("TORCH_TPU_") for k in env0)
 
 
-def test_isolated_ray_rejects_world_size_above_tpu_count(monkeypatch):
+@pytest.mark.parametrize("kind", ["cuda", "tpu"])
+def test_run_ray_workers_rejects_world_size_before_ray_init(monkeypatch, kind):
     monkeypatch.setattr(common.ray, "is_initialized", lambda: False)
-    monkeypatch.setattr(accelerator, "device_kind", lambda: "tpu")
+    monkeypatch.setattr(accelerator, "device_kind", lambda: kind)
     monkeypatch.setattr(accelerator, "local_device_count", lambda: 4)
     monkeypatch.setattr(
         common.ray,
         "init",
         lambda **kw: pytest.fail("ray.init must not run when world_size exceeds count"),
     )
-    with pytest.raises(ValueError, match="exceeds 4 tpu devices"):
-        common._init_isolated_ray(8)
-    # TorchTPU builds no slice for 3, 5, 6 or 7 ranks per host: fail before ray.init.
+    with pytest.raises(ValueError, match="exceeds 4"):
+        common.run_ray_workers(object(), 8, "gs://b/ckpt", object(), run_method="go")
+
+
+def test_isolated_ray_rejects_invalid_tpu_local_world_size(monkeypatch):
+    monkeypatch.setattr(common.ray, "is_initialized", lambda: False)
+    monkeypatch.setattr(accelerator, "device_kind", lambda: "tpu")
     monkeypatch.setattr(accelerator, "local_device_count", lambda: 8)
+    monkeypatch.setattr(
+        common.ray,
+        "init",
+        lambda **kw: pytest.fail("ray.init must not run for invalid TPU world_size"),
+    )
+    # TorchTPU builds no slice for 3, 5, 6 or 7 ranks per host: fail before ray.init.
     with pytest.raises(accelerator.AcceleratorSetupError, match="got 3"):
         common._init_isolated_ray(3)
 
@@ -670,6 +689,29 @@ def test_worker_main_runs_op_and_shuts_down_ray(monkeypatch, tmp_path):
 
     assert events == [("save", "gs://b/ckpt", run_root), ("shutdown",)]
     assert json.loads(result_file.read_text(encoding="utf-8")) == {"durations": [1.25]}
+
+
+def test_worker_main_requires_result_file(monkeypatch, tmp_path):
+    from gcsfs.tests.perf.subsystembenchmarks.checkpointing.ray_pytorch import (
+        _worker,
+    )
+
+    monkeypatch.setattr(_worker, "run_ray_save", lambda *a, **k: [1.25])
+    monkeypatch.setattr(_worker, "run_ray_load", lambda *a, **k: [1.25])
+    monkeypatch.setattr(_worker, "shutdown_ray", lambda: None)
+
+    spec_file = tmp_path / "spec.json"
+    params = _make_params(world_size=2, rounds=1)
+    spec_file.write_text(
+        json.dumps({"prefix": "gs://b/ckpt", "params": params.__dict__}),
+        encoding="utf-8",
+    )
+
+    for op in ("save", "load"):
+        with pytest.raises(
+            ValueError, match=r"--result-file is required for --op load/save"
+        ):
+            _worker.main(["--op", op, "--spec-file", str(spec_file)])
 
 
 def test_staging_dir_lands_under_tmpdir_off_cpu(monkeypatch, tmp_path):
@@ -1014,26 +1056,10 @@ def test_setup_worker_teardown_does_not_mask_error(monkeypatch):
         ("RayCheckpointSaveWorker", write_driver),
     ],
 )
-def test_actors_apply_rank_env_in_init_overwriting_inherited_env(
-    monkeypatch, actor_attr, mod
-):
-    monkeypatch.setenv("RANK", "0")
-    monkeypatch.setenv("LOCAL_RANK", "0")
-    monkeypatch.setenv("WORLD_SIZE", "1")
-    monkeypatch.setenv("MASTER_ADDR", "10.9.9.9")
-
-    rank_env = {
-        "RANK": "3",
-        "LOCAL_RANK": "3",
-        "WORLD_SIZE": "4",
-        "MASTER_ADDR": "localhost",
-        "MASTER_PORT": "29555",
-        child_env.CHILD_MARKER_ENV: "1",
-        "TORCH_TPU_TOPOLOGY": "1,2,1,2",
-    }
+def test_actors_accept_five_arg_signature_without_rank_env(actor_attr, mod):
     params = _make_params(strategy="fsdp_sharded", world_size=4, dp=4, rounds=1)
     worker_cls = getattr(mod, actor_attr).__ray_metadata__.modified_class
-    worker_cls(3, 4, 29555, "gs://b/ckpt", params, rank_env)
-
-    for key, val in rank_env.items():
-        assert os.environ[key] == val
+    worker = worker_cls(3, 4, 29555, "gs://b/ckpt", params)
+    assert worker.rank == 3
+    with pytest.raises(TypeError):
+        worker_cls(3, 4, 29555, "gs://b/ckpt", params, {"RANK": "3"})

@@ -33,6 +33,8 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--spec-file", required=True)
     parser.add_argument("--result-file", default=None)
     args = parser.parse_args(argv)
+    if args.op in ("load", "save") and not args.result_file:
+        raise ValueError("--result-file is required for --op load/save")
 
     with open(args.spec_file, encoding="utf-8") as f:
         spec = json.load(f)
@@ -43,14 +45,9 @@ def main(argv: Sequence[str] | None = None) -> None:
     try:
         if args.op == "setup_load":
             run_ray_setup(prefix, params, tmp_root=tmp_root)
-        elif args.op == "load":
-            durations = run_ray_load(prefix, params, tmp_root=tmp_root)
-            assert args.result_file is not None
-            with open(args.result_file, "w", encoding="utf-8") as f:
-                json.dump({"durations": durations}, f)
-        elif args.op == "save":
-            durations = run_ray_save(prefix, params, tmp_root=tmp_root)
-            assert args.result_file is not None
+        else:
+            runner = run_ray_load if args.op == "load" else run_ray_save
+            durations = runner(prefix, params, tmp_root=tmp_root)
             with open(args.result_file, "w", encoding="utf-8") as f:
                 json.dump({"durations": durations}, f)
     finally:
