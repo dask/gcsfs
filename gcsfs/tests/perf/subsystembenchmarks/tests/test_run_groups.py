@@ -1,9 +1,11 @@
+import glob
 import json
 import os
 import re
 import subprocess
 import sys
 import time
+import types
 from unittest import mock
 
 import pytest
@@ -56,6 +58,91 @@ def test_setup_environment_clears_stale_model_id_when_flag_empty(monkeypatch):
     )
     run._setup_environment(empty)
     assert "GCSFS_SUBSYSTEM_MODEL_ID" not in os.environ
+
+
+def test_setup_environment_preserves_inherited_nodes(monkeypatch):
+    from gcsfs.tests.perf.subsystembenchmarks._common import placement
+
+    monkeypatch.setenv(placement.NODES_ENV, "2")
+    monkeypatch.setenv(placement.DEVICES_PER_NODE_ENV, "8")
+    args = run.parse_args(["--group=dataloading/huggingface_datasets"] + _REQUIRED)
+
+    run._setup_environment(args)
+
+    assert os.environ[placement.NODES_ENV] == "2"
+    assert os.environ[placement.DEVICES_PER_NODE_ENV] == "8"
+
+    override = run.parse_args(
+        [
+            "--group=dataloading/huggingface_datasets",
+            "--nodes=4",
+            "--devices-per-node=4",
+        ]
+        + _REQUIRED
+    )
+    run._setup_environment(override)
+    assert os.environ[placement.NODES_ENV] == "4"
+    assert os.environ[placement.DEVICES_PER_NODE_ENV] == "4"
+
+
+def test_run_logs_inherited_nodes_when_no_tests_collected(
+    monkeypatch, tmp_path, caplog
+):
+    from gcsfs.tests.perf.subsystembenchmarks._common import placement
+
+    monkeypatch.setenv(placement.NODES_ENV, "3")
+    monkeypatch.setattr(run.cli, "run_suite", lambda *a, **kw: (5, None))
+    with caplog.at_level("ERROR"):
+        with pytest.raises(SystemExit) as exc:
+            run.main(
+                [
+                    "--group=dataloading/huggingface_datasets",
+                    f"--results-dir={tmp_path}",
+                ]
+                + _REQUIRED
+            )
+    assert exc.value.code == 2
+    assert "no cases need 3 node(s)" in caplog.text
+
+
+def test_run_without_nodes_keeps_main_exit_code_when_nothing_collected(
+    monkeypatch, tmp_path
+):
+    from gcsfs.tests.perf.subsystembenchmarks._common import placement
+
+    monkeypatch.delenv(placement.NODES_ENV, raising=False)
+    monkeypatch.setattr(run.cli, "run_suite", lambda *a, **kw: (5, None))
+    with pytest.raises(SystemExit) as exc:
+        run.main(
+            ["--group=dataloading/huggingface_datasets", f"--results-dir={tmp_path}"]
+            + _REQUIRED
+        )
+    assert exc.value.code == 5
+
+
+@pytest.mark.parametrize("nodes_env, kept", [(None, 2), ("1", 1)])
+def test_conftest_drops_empty_parameter_sets_only_with_nodes(
+    monkeypatch, nodes_env, kept
+):
+    from gcsfs.tests.perf.subsystembenchmarks import conftest as ssb_conftest
+    from gcsfs.tests.perf.subsystembenchmarks._common import placement
+
+    if nodes_env is None:
+        monkeypatch.delenv(placement.NODES_ENV, raising=False)
+    else:
+        monkeypatch.setenv(placement.NODES_ENV, nodes_env)
+    monkeypatch.delenv(placement.CASES_ENV, raising=False)
+
+    def item(reason):
+        mark = types.SimpleNamespace(kwargs={"reason": reason})
+        return types.SimpleNamespace(
+            get_closest_marker=lambda name: mark if reason else None
+        )
+
+    items = [item("got empty parameter set ['params']"), item("")]
+    config = types.SimpleNamespace(getoption=lambda *a, **kw: True)
+    ssb_conftest.pytest_collection_modifyitems(config, items)
+    assert len(items) == kept
 
 
 def test_parse_args_rejects_negative_amplification_wait(capsys):
@@ -142,7 +229,7 @@ def test_scrape_amplification_skips_write_only_csv(tmp_path, monkeypatch):
     monkeypatch.setattr(
         time,
         "sleep",
-        lambda s: (_ for _ in ()).throw(AssertionError(f"unexpected sleep({s})")),
+        lambda s: pytest.fail(f"unexpected sleep({s})"),
     )
 
     assert run._scrape_amplification(csv_path, args) is None
@@ -372,16 +459,23 @@ def test_parse_args_device_sets_env(monkeypatch, capsys):
     run._setup_environment(default_args)
     assert os.environ["GCSFS_SUBSYSTEM_DEVICE"] == "cpu"
 
-    cuda_args = run.parse_args(
-        ["--group=checkpointing/pytorch_load", "--device=cuda"] + _REQUIRED
-    )
-    assert cuda_args.device == "cuda"
-    run._setup_environment(cuda_args)
-    assert os.environ["GCSFS_SUBSYSTEM_DEVICE"] == "cuda"
+    with pytest.raises(SystemExit):
+        run.parse_args(
+            ["--group=checkpointing/pytorch_load", "--device=auto"] + _REQUIRED
+        )
+    capsys.readouterr()
+
+    for dev in ("cpu", "cuda", "tpu"):
+        dev_args = run.parse_args(
+            ["--group=checkpointing/pytorch_load", f"--device={dev}"] + _REQUIRED
+        )
+        assert dev_args.device == dev
+        run._setup_environment(dev_args)
+        assert os.environ["GCSFS_SUBSYSTEM_DEVICE"] == dev
 
     with pytest.raises(SystemExit):
         run.parse_args(
-            ["--group=checkpointing/pytorch_load", "--device=tpu"] + _REQUIRED
+            ["--group=checkpointing/pytorch_load", "--device=xpu"] + _REQUIRED
         )
     assert "--device" in capsys.readouterr().err
 
@@ -437,7 +531,10 @@ def test_ci_workflow_subsystembenchmark_requirements_exist():
     missing = [
         rel_path
         for rel_path in req_paths
-        if not os.path.isfile(os.path.join(repo_root, rel_path))
+        if not any(
+            os.path.isfile(match)
+            for match in glob.glob(os.path.join(repo_root, rel_path))
+        )
     ]
     assert missing == []
 
@@ -497,3 +594,348 @@ def test_parse_args_allows_read_and_mixed_groups_on_rcu_warm_and_cold(
         + _REQUIRED
     )
     assert args.group == group
+
+
+def test_run_exits_nonzero_when_nodes_selects_nothing(monkeypatch, tmp_path):
+    monkeypatch.setattr(run.cli, "run_suite", lambda *a, **kw: (5, None))
+    with mock.patch.dict(os.environ, {}, clear=False):
+        with pytest.raises(SystemExit) as exc:
+            run.main(
+                [
+                    "--group=dataloading/huggingface_datasets",
+                    "--nodes=2",
+                    "--devices-per-node=8",
+                    f"--results-dir={tmp_path}",
+                ]
+                + _REQUIRED
+            )
+    assert exc.value.code == 2
+
+
+@pytest.mark.parametrize("suite_rc, expected", [(0, 1), (3, 3)])
+def test_main_without_rows_exits_nonzero_like_main(
+    monkeypatch, tmp_path, suite_rc, expected
+):
+    monkeypatch.setattr(run.cli, "run_suite", lambda *a, **kw: (suite_rc, None))
+    with mock.patch.dict(os.environ, {}, clear=False):
+        os.environ.pop("GCSFS_SUBSYSTEM_NODES", None)
+        with pytest.raises(SystemExit) as exc:
+            run.main(
+                [
+                    "--group=checkpointing/pytorch_lightning",
+                    f"--results-dir={tmp_path}",
+                ]
+                + _REQUIRED
+            )
+    assert exc.value.code == expected
+
+
+def test_main_follower_skips_amplification_and_table(monkeypatch, tmp_path):
+    from gcsfs.tests.perf.subsystembenchmarks._common import nodes
+
+    monkeypatch.setattr(run.cli, "run_suite", lambda *a, **kw: (0, None))
+    monkeypatch.setattr(
+        run,
+        "_scrape_amplification",
+        lambda *a, **kw: pytest.fail("follower scraped amp"),
+    )
+    monkeypatch.setattr(
+        run.report,
+        "print_csv_to_shell",
+        lambda *a, **kw: pytest.fail("follower printed csv"),
+    )
+    with mock.patch.dict(
+        os.environ,
+        {nodes.NODE_RANK_ENV: "1", nodes.LEADER_ADDR_ENV: "pod-0.svc"},
+        clear=False,
+    ):
+        with pytest.raises(SystemExit) as exc:
+            run.main(
+                [
+                    "--group=checkpointing/pytorch_save",
+                    "--nodes=2",
+                    "--devices-per-node=8",
+                    f"--results-dir={tmp_path}",
+                ]
+                + _REQUIRED
+            )
+    assert exc.value.code == 0
+
+
+def test_run_exits_nonzero_when_nodes_selects_nothing_end_to_end(tmp_path, caplog):
+    """Real pytest collection with zero matching cases must exit 2."""
+    from gcsfs.tests.perf.subsystembenchmarks._common import nodes, placement
+
+    with caplog.at_level("ERROR"):
+        with mock.patch.dict(
+            os.environ,
+            {nodes.NODE_RANK_ENV: "0", nodes.LEADER_ADDR_ENV: "127.0.0.1"},
+            clear=False,
+        ):
+            os.environ.pop(placement.COLLECTED_CASES_FILE_ENV, None)
+            with pytest.raises(SystemExit) as exc:
+                run.main(
+                    [
+                        "--group=dataloading/huggingface_datasets",
+                        "--nodes=99",
+                        "--devices-per-node=8",
+                        f"--results-dir={tmp_path}",
+                    ]
+                    + _REQUIRED
+                )
+    assert exc.value.code == 2
+    assert "no cases need 99 node(s)" in caplog.text
+    assert not (tmp_path / "results.csv").exists()
+
+
+def test_list_cases_respects_bucket_type_and_rcu_write_check(capsys):
+    with mock.patch.dict(os.environ, {}, clear=False):
+        with pytest.raises(SystemExit) as exc:
+            run.main(
+                [
+                    "--group=dataloading/webdataset",
+                    "--list-cases",
+                    "--devices-per-node=8",
+                    "--bucket-type=zonal",
+                    "--filter=zon",
+                ]
+            )
+    assert exc.value.code == 0
+    entries = json.loads(capsys.readouterr().out)
+    assert entries and {e["nodes"] for e in entries} == {1}
+
+    with pytest.raises(SystemExit) as exc:
+        run.main(
+            [
+                "--group=checkpointing/pytorch_save",
+                "--list-cases",
+                "--devices-per-node=8",
+                "--bucket-type=standard_rcu_warm",
+            ]
+        )
+    assert exc.value.code != 0
+    assert "only write scenarios" in capsys.readouterr().err
+
+
+def test_list_node_counts_flag_removed(capsys):
+    with pytest.raises(SystemExit) as exc:
+        run.parse_args(["--group=checkpointing/pytorch_save", "--list-node-counts"])
+    assert exc.value.code == 2
+    assert "--list-node-counts" in capsys.readouterr().err
+    assert not hasattr(run.cli, "collect_node_counts")
+
+
+def test_list_cases_reports_id_and_nodes(capsys):
+    pytest.importorskip("torch")
+    with mock.patch.dict(os.environ, {}, clear=False):
+        with pytest.raises(SystemExit) as exc:
+            run.main(
+                [
+                    "--group=checkpointing/pytorch_save",
+                    "--list-cases",
+                    "--devices-per-node=8",
+                ]
+            )
+    assert exc.value.code == 0
+    entries = json.loads(capsys.readouterr().out)
+    assert entries
+    assert all(isinstance(e["id"], str) and e["nodes"] in (1, 2) for e in entries)
+    ws16 = [e for e in entries if e["nodes"] == 2]
+    assert len(ws16) == 1
+    assert "ws16" in ws16[0]["id"]
+
+
+def test_cases_selects_exact_ids_only(tmp_path, monkeypatch):
+    seen = {}
+
+    def fake_run_suite(suite_dir, results_dir, filter_expr=None):
+        seen["cases"] = os.environ.get("GCSFS_SUBSYSTEM_CASES")
+        return 0, None
+
+    monkeypatch.setattr(run.cli, "run_suite", fake_run_suite)
+    with mock.patch.dict(os.environ, {}, clear=False):
+        os.environ.pop("GCSFS_SUBSYSTEM_NODES", None)
+        with pytest.raises(SystemExit) as exc:
+            run.main(
+                [
+                    "--group=dataloading/webdataset",
+                    "--cases",
+                    "idA idB",
+                    f"--results-dir={tmp_path}",
+                ]
+                + _REQUIRED
+            )
+    assert exc.value.code == 1  # no rows, as on main
+    assert seen["cases"] == "idA idB"
+
+
+def test_cases_unknown_id_is_usage_error():
+    suite_dir = os.path.join(
+        os.path.dirname(os.path.dirname(__file__)), "dataloading", "webdataset"
+    )
+    collect_cmd = [sys.executable, "-m", "pytest"] + run.cli.build_collect_args(
+        suite_dir
+    )
+    env = os.environ.copy()
+    env["GCSFS_SUBSYSTEM_CASES"] = "no-such-case"
+    env["GCSFS_SUBSYSTEM_BUCKET_PREFIX"] = "listing"
+    proc = subprocess.run(
+        collect_cmd,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 4
+    assert "unknown case id(s): no-such-case" in (proc.stdout + proc.stderr)
+
+    # Positive check: selecting one exact case id keeps only that case.
+    all_cases = run.cli.collect_cases(suite_dir)
+    assert len(all_cases) > 1
+    first_id = all_cases[0]["id"]
+    env["GCSFS_SUBSYSTEM_CASES"] = first_id
+    proc_ok = subprocess.run(
+        collect_cmd,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert proc_ok.returncode == 0, proc_ok.stdout + proc_ok.stderr
+    collected = [line for line in proc_ok.stdout.splitlines() if "::test_" in line]
+    assert len(collected) == 1 and f"[{first_id}]" in collected[0], collected
+
+
+def test_collect_cases_raises_on_unmatched_filter():
+    suite_dir = os.path.join(
+        os.path.dirname(os.path.dirname(__file__)), "dataloading", "webdataset"
+    )
+    with pytest.raises(RuntimeError, match="rc=5"):
+        run.cli.collect_cases(suite_dir, filter_expr="no_such_case_xyz")
+
+
+def _fake_pytest_run(monkeypatch, *, rc=0, write_json=False):
+    """Stub the pytest subprocess in cli.run_suite."""
+
+    def fake_run(cmd, env=None, text=None):
+        if write_json:
+            json_arg = next(a for a in cmd if a.startswith("--benchmark-json="))
+            with open(json_arg.split("=", 1)[1], "w") as f:
+                json.dump({"benchmarks": [{"name": "c", "stats": {}}]}, f)
+        return subprocess.CompletedProcess(cmd, rc)
+
+    monkeypatch.setattr(run.cli.subprocess, "run", fake_run)
+
+
+@pytest.mark.parametrize("rc", [0, 1, 5])
+def test_run_suite_returns_pytest_rc_without_rows(monkeypatch, tmp_path, rc):
+    from gcsfs.tests.perf.subsystembenchmarks._common import placement
+
+    monkeypatch.delenv(placement.NODES_ENV, raising=False)
+    _fake_pytest_run(monkeypatch, rc=rc)
+    assert run.cli.run_suite("suite", str(tmp_path)) == (rc, None)
+
+
+def test_run_suite_keeps_rc_when_rows_written(monkeypatch, tmp_path):
+    from gcsfs.tests.perf.subsystembenchmarks._common import placement
+
+    monkeypatch.delenv(placement.NODES_ENV, raising=False)
+    _fake_pytest_run(monkeypatch, write_json=True)
+    rc, csv_path = run.cli.run_suite("suite", str(tmp_path))
+    assert rc == 0 and csv_path == str(tmp_path / "results.csv")
+
+
+def test_build_pytest_args_exitfirst():
+    from gcsfs.tests.perf.subsystembenchmarks._common.cli import build_pytest_args
+
+    default_args = build_pytest_args("/path/to/suite", "/path/to/results.json")
+    assert "-x" not in default_args
+
+    exitfirst_args = build_pytest_args(
+        "/path/to/suite", "/path/to/results.json", exitfirst=True
+    )
+    assert "-x" in exitfirst_args
+
+
+@pytest.mark.parametrize(
+    "env_vars, expect_exitfirst, expect_benchmark_disable",
+    [
+        ({}, False, False),
+        (
+            {
+                "GCSFS_SUBSYSTEM_NODES": "2",
+                "GCSFS_SUBSYSTEM_NODE_RANK": "0",
+                "GCSFS_SUBSYSTEM_LEADER_ADDR": "pod-0.svc",
+            },
+            True,
+            False,
+        ),
+        (
+            {
+                "GCSFS_SUBSYSTEM_NODES": "2",
+                "GCSFS_SUBSYSTEM_NODE_RANK": "1",
+                "GCSFS_SUBSYSTEM_LEADER_ADDR": "pod-0.svc",
+            },
+            True,
+            True,
+        ),
+    ],
+)
+def test_run_suite_passes_exitfirst_only_on_multi_node(
+    monkeypatch, tmp_path, env_vars, expect_exitfirst, expect_benchmark_disable
+):
+    from gcsfs.tests.perf.subsystembenchmarks._common import nodes, placement
+
+    for key in (
+        placement.NODES_ENV,
+        nodes.NODE_RANK_ENV,
+        nodes.LEADER_ADDR_ENV,
+    ):
+        monkeypatch.delenv(key, raising=False)
+    for key, val in env_vars.items():
+        monkeypatch.setenv(key, val)
+
+    seen_cmds = []
+
+    def fake_run(cmd, env=None, text=None):
+        seen_cmds.append(cmd)
+        if not expect_benchmark_disable:
+            json_arg = next(a for a in cmd if a.startswith("--benchmark-json="))
+            with open(json_arg.split("=", 1)[1], "w") as f:
+                json.dump({"benchmarks": [{"name": "c", "stats": {}}]}, f)
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(run.cli.subprocess, "run", fake_run)
+    rc, _ = run.cli.run_suite("suite", str(tmp_path))
+    assert rc == 0
+    assert len(seen_cmds) == 1
+    assert ("-x" in seen_cmds[0]) is expect_exitfirst
+    assert ("--benchmark-disable" in seen_cmds[0]) is expect_benchmark_disable
+
+
+def test_run_suite_follower_without_rows_is_not_a_failure(monkeypatch, tmp_path):
+    from gcsfs.tests.perf.subsystembenchmarks._common import nodes, placement
+
+    monkeypatch.setenv(placement.NODES_ENV, "2")
+    monkeypatch.setenv(nodes.NODE_RANK_ENV, "1")
+    monkeypatch.setenv(nodes.LEADER_ADDR_ENV, "pod-0.svc")
+    _fake_pytest_run(monkeypatch)
+    assert run.cli.run_suite("suite", str(tmp_path)) == (0, None)
+
+
+def test_main_fails_when_every_case_is_skipped_for_capacity(tmp_path, caplog):
+    """Real pytest run: a host too small for every case must not exit 0."""
+    pytest.importorskip("webdataset")
+    with caplog.at_level("ERROR"), mock.patch.dict(os.environ, {}, clear=False):
+        os.environ.pop("GCSFS_SUBSYSTEM_NODES", None)
+        with pytest.raises(SystemExit) as exc:
+            run.main(
+                [
+                    "--group=dataloading/webdataset",
+                    "--device=cuda",
+                    "--devices-per-node=1",
+                    "--sweep-axes=baseline",
+                    f"--results-dir={tmp_path}",
+                ]
+                + _REQUIRED
+            )
+    assert exc.value.code == 1
+    assert "no benchmark results produced by group" in caplog.text

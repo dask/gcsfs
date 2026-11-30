@@ -40,6 +40,7 @@
       {"name": "num_ranges", "type": "INTEGER"},
       {"name": "total_bytes", "type": "INTEGER"},
       {"name": "concurrency", "type": "INTEGER"},
+      {"name": "parallel_upload", "type": "BOOLEAN"},
       {"name": "requests_total", "type": "INTEGER"},
       {"name": "requests_per_op", "type": "FLOAT"},
       {"name": "requests_download", "type": "INTEGER"},

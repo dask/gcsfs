@@ -41,6 +41,9 @@ BENCHMARK_BUCKET_TYPES = os.environ.get("GCSFS_BENCHMARK_BUCKET_TYPES", "")
 BENCHMARK_CPU_AFFINITY = (
     os.environ.get("GCSFS_BENCHMARK_CPU_AFFINITY", "false").lower() == "true"
 )
+BENCHMARK_PARALLEL_UPLOAD = (
+    os.environ.get("GCSFS_BENCHMARK_PARALLEL_UPLOAD", "false").lower() == "true"
+)
 RCU_WARMUP_SETTLE_SECONDS = float(
     os.environ.get("GCSFS_RCU_WARMUP_SETTLE_SECONDS", "65")
 )

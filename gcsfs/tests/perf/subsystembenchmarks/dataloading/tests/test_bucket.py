@@ -94,6 +94,61 @@ def test_case_bucket_name_truncates_to_the_gcs_limit():
     assert not name.startswith("-") and "--" not in name.strip("-")
 
 
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        "pfx",
+        "gcsfs-ci-ssb-hns_rcu_warm-deadbeef",
+        "0abc_1-2",
+        "a" * 54,
+    ],
+)
+def test_validate_bucket_prefix_accepts_legal_prefixes(prefix):
+    bucket.validate_bucket_prefix(prefix)
+
+
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        "",
+        "Bad!",
+        "Bad.Prefix",
+        "-",
+        "-x",
+        "_x",
+        "Pfx-Region",
+        "a" * 55,
+        "abc\n",
+    ],
+)
+def test_validate_bucket_prefix_rejects_invalid_prefixes(prefix):
+    with pytest.raises(ValueError):
+        bucket.validate_bucket_prefix(prefix)
+
+
+def test_case_bucket_name_preserves_prefix_verbatim_and_trims_only_slug():
+    rcu_prefix = "gcsfs-ci-ssb-hns_rcu_warm-deadbeef"
+    name = bucket.case_bucket_name(rcu_prefix, "read-hf-ptpq")
+    assert name.startswith(f"{rcu_prefix}-read-hf-ptpq-")
+    assert len(name) <= 63
+
+    max_prefix = "a" * 54
+    max_name = bucket.case_bucket_name(max_prefix, "read-hf-long-case")
+    assert max_name.startswith(f"{max_prefix}-")
+    assert len(max_name) == 63
+
+    with pytest.raises(ValueError):
+        bucket.case_bucket_name("Bad!", "case1")
+    with pytest.raises(ValueError):
+        bucket.case_bucket_name("a" * 55, "case1")
+
+
+def test_bucket_spec_rejects_illegal_prefix_characters():
+    with pytest.raises(ValueError):
+        _spec(prefix="bad!prefix").validate()
+    _spec(prefix="gcsfs-ci-ssb-hns_rcu_warm-deadbeef").validate()
+
+
 def test_bucket_name_of_reads_the_bucket_back_out_of_a_prefix():
     assert bucket.bucket_name_of("gs://pfx-read-hf-x-abcd1234/data/") == (
         "pfx-read-hf-x-abcd1234"

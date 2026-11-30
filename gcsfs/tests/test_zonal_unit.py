@@ -2726,6 +2726,82 @@ async def test_cat_file_and_cat_honor_generation_end_to_end(bucket_layout):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "version_aware, suffix, generation, expected_key, expected_generation",
+    [
+        # Version-aware: the key itself ends in "#<digits>".
+        (True, "#1#111", None, "http://example.com/page#1", 111),
+        (True, "#1?generation=111", None, "http://example.com/page#1", 111),
+        (True, "#1#111", 111, "http://example.com/page#1", 111),
+        (True, "#1#0", 0, "http://example.com/page#1", 0),
+        (True, "#frag", None, "http://example.com/page#frag", None),
+        # Not version-aware: the whole key is literal.
+        (False, "#1", None, "http://example.com/page#1", None),
+        (False, "#1", "111", "http://example.com/page#1", 111),
+        (False, "#1#111", None, "http://example.com/page#1#111", None),
+    ],
+)
+async def test_cat_file_mrd_pool_info_keeps_hash_digits_in_object_key(
+    version_aware, suffix, generation, expected_key, expected_generation
+):
+    """MRDPoolCache.get looks up the split key, not a re-parsed ``#digits`` suffix."""
+    live_generation = 222
+    versions = {"0": b"v0", "111": b"v1-payload", "222": b"v2-longer-live-payload"}
+    fake_call, fake_create_mrd = _make_versioned_mrd_env(versions)
+    fs = ExtendedGcsFileSystem(
+        token="anon",
+        version_aware=version_aware,
+        loop=asyncio.get_running_loop(),
+        skip_instance_cache=True,
+    )
+    fs._grpc_client = mock.MagicMock()
+    path = f"{TEST_ZONAL_BUCKET}/http://example.com/page{suffix}"
+    kwargs = {} if generation is None else {"generation": generation}
+    read_generation = (
+        live_generation if expected_generation is None else expected_generation
+    )
+
+    try:
+        with (
+            mock.patch.object(
+                fs,
+                "_lookup_bucket_layout",
+                new=mock.AsyncMock(return_value=layouts.ZONAL_HIERARCHICAL),
+            ),
+            mock.patch.object(
+                fs, "_call", new=mock.AsyncMock(side_effect=fake_call)
+            ) as mock_call,
+            # Only consulted without a generation; the object lookup wins.
+            mock.patch.object(
+                fs,
+                "_get_directory_info",
+                new=mock.AsyncMock(side_effect=FileNotFoundError),
+            ),
+            mock.patch(
+                "gcsfs.zb_hns_utils.AsyncMultiRangeDownloader.create_mrd",
+                new=mock.AsyncMock(side_effect=fake_create_mrd),
+            ) as mock_create_mrd,
+        ):
+            assert await fs._cat_file(path, **kwargs) == versions[str(read_generation)]
+
+        # _info re-parsed the reconstructed path into the same key and generation.
+        object_gets = [
+            call for call in mock_call.await_args_list if call.args[1] == "b/{}/o/{}"
+        ]
+        assert object_gets
+        for call in object_gets:
+            assert call.args[2:] == (TEST_ZONAL_BUCKET, expected_key)
+            requested = call.kwargs.get("generation")
+            assert (None if requested is None else int(requested)) == (
+                expected_generation
+            )
+        assert mock_create_mrd.await_args.args[1:3] == (TEST_ZONAL_BUCKET, expected_key)
+        assert int(mock_create_mrd.await_args.args[3]) == read_generation
+    finally:
+        await fs._mrd_pool_cache.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("bucket_layout", GRPC_READ_LAYOUTS)
 async def test_cat_file_missing_persisted_size_forwards_generation(bucket_layout):
     """Fallback _info() in _cat_file receives the coalesced or pool generation."""
