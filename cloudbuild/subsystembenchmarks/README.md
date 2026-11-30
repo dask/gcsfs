@@ -411,21 +411,27 @@ in the repository.
 
 ### Launching with `run-gke.sh`
 
-`run-gke.sh` lists the group's cases with `--list-cases`, then installs one Helm
-release (a JobSet) at a time:
+`run-gke.sh` lists the group's cases with `--list-cases`, then installs every
+Helm release (a JobSet) up front so Kueue queues them together and admits each
+as capacity frees; long queue waits are expected on the shared clusters. It
+then waits for all of them until `--deadline-seconds`:
 
 - **GPU:** one release per node count (for example, 1-node for
-  `world_size <= 8` cases and 2-node for the 16-rank DCP cases). Before each
-  install it checks that enough Ready `a3-ultragpu-8g` nodes exist and fails
-  that release otherwise, because the node pool does not scale on demand.
-- **TPU:** exact case IDs in batches sized so each release stays under the
-  queue time limit, `min(180, 1.5 x --duration)` minutes from admission
-  (30 minutes for provisioning and setup, 15 minutes per case; override with
-  `--max-cases-per-release`).
+  `world_size <= 8` cases and 2-node for the 16-rank DCP cases). No Ready nodes
+  are needed up front; set `--queue-name` so Kueue manages the wait.
+- **TPU:** exact case IDs in batches sized so each release finishes within its
+  declared duration (`--duration`, the `declared-duration-minutes` label; the
+  queue suspends a workload that runs longer). Set `--duration` no higher than
+  your namespace's own time limit. A batch holds
+  `(--duration - 30) / budget` cases, where the per-case budget is 25 minutes
+  for `checkpointing/pytorch_load`, 30 for `checkpointing/pytorch_reshard`, and
+  15 otherwise (from measured tpu7x case times); override with
+  `--max-cases-per-release`.
 - An empty or unparsable case list fails the run. A release counts as failed
-  when its JobSet fails, its Kueue workload is deactivated or evicted, or the
-  JobSet disappears; the remaining releases still run. A queued (suspended)
-  JobSet is not a failure.
+  when its JobSet fails, its Kueue workload is deactivated, or the JobSet
+  disappears; the other releases continue. A queued (suspended) JobSet, and a
+  workload Kueue evicts and requeues (preemption, pods-ready timeout), are
+  waited on, never resubmitted.
 - **Bucket prefixes:** when `--bucket-prefix` is omitted, each release defaults
   to `ssb-<gpu|tpu>-<8hex>`.
 
@@ -476,10 +482,11 @@ Node 0 uploads `/results` (`results.json` and `results.csv`) whenever
 ### Cleanup
 
 `run-gke.sh` uninstalls each release with `helm uninstall --cascade foreground
---wait`, so its JobSet, Jobs and pods are gone before the next release starts.
-It does so when the release completes, fails, or exceeds `--deadline-seconds`
-(default `16200` s = 270 min), and on `SIGINT`/`SIGTERM` (exit codes 130/143),
-printing the pod logs first. Uninstall errors are logged, not hidden. After a
+--wait --timeout 10m`, so its JobSet, Jobs and pods are gone when the uninstall
+returns. It does so as each release completes or fails, and for every remaining
+release (concurrently) when `--deadline-seconds` passes (default `84600` s =
+23.5 h) or on `SIGINT`/`SIGTERM` (exit codes 130/143), printing the pod logs
+first. Uninstall errors are logged, not hidden. After a
 hard kill, verify that no releases, JobSets, or temporary `ssb-<gpu|tpu>-*`
 buckets remain:
 

@@ -671,8 +671,13 @@ def _stub_env(tmp_path, cases=None, **extra):
 
 def _run_gke(tmp_path, args, cases=None, **extra):
     env = _stub_env(tmp_path, cases, **extra)
+    # A wait-loop regression must fail, not hang the suite.
     proc = subprocess.run(
-        ["bash", _RUN_GKE, *args], env=env, capture_output=True, text=True
+        ["bash", _RUN_GKE, *args],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
     )
     return proc, _calls(tmp_path)
 
@@ -718,7 +723,7 @@ def test_run_gke_gpu_plans_one_release_per_node_count(tmp_path):
         assert re.fullmatch(r"ssb-gpu-[0-9a-f]{8}", values["bucketPrefix"])
         assert values["accelerator"] == "gpu"
         assert values["buildId"] == "build-1"
-        assert values["activeDeadlineSeconds"] == "16200"
+        assert values["activeDeadlineSeconds"] == "84600"
         assert "tpu.serviceAccount" not in values
     list_args = (tmp_path / "state" / "list_args.txt").read_text().split()
     assert "--list-cases" in list_args
@@ -728,17 +733,22 @@ def test_run_gke_gpu_plans_one_release_per_node_count(tmp_path):
 
 
 @pytest.mark.parametrize(
-    ("extra", "expected_batches"),
+    ("group", "extra", "expected_batches"),
     [
-        ([], [10, 2, 1]),  # min(180, 270) min: (180 - 30) / 15 = 10 cases
-        (["--duration", "60"], [4, 4, 4, 1]),  # min(180, 90): (90 - 30) / 15
-        (["--max-cases-per-release", "5"], [5, 5, 2, 1]),
+        # (declared duration - 30 min setup reserve) / per-case budget.
+        ("checkpointing/pytorch_save", [], [10, 2, 1]),  # 150 / 15
+        ("checkpointing/pytorch_save", ["--duration", "60"], [2] * 6 + [1]),
+        ("checkpointing/pytorch_load", [], [6, 6, 1]),  # 150 / 25
+        ("checkpointing/pytorch_reshard", [], [5, 5, 2, 1]),  # 150 / 30
+        ("checkpointing/pytorch_save", ["--max-cases-per-release", "5"], [5, 5, 2, 1]),
     ],
 )
-def test_run_gke_tpu_batches_cases_under_queue_limit(tmp_path, extra, expected_batches):
+def test_run_gke_tpu_batches_cases_under_queue_limit(
+    tmp_path, group, extra, expected_batches
+):
     proc, _ = _run_gke(
         tmp_path,
-        [*_TPU_ARGS, "--group", "checkpointing/pytorch_save", "--dry-run", *extra],
+        [*_TPU_ARGS, "--group", group, "--dry-run", *extra],
         cases=_cases_json(*([1] * 12), 2),
     )
     assert proc.returncode == 0, proc.stdout + proc.stderr
@@ -875,7 +885,8 @@ def test_run_gke_helm_values_cannot_be_injected(tmp_path):
     assert env["GCSFS_REPO"] == "https://github.com/fsspec/gcsfs.git"
 
 
-def test_run_gke_runs_releases_serially_with_foreground_uninstall(tmp_path):
+def test_run_gke_queues_every_release_before_waiting(tmp_path):
+    """All releases go to Kueue at once; each is reaped as soon as it ends."""
     proc, calls = _run_gke(
         tmp_path,
         [*_GPU_ARGS, "--group", "checkpointing/pytorch_save"],
@@ -889,20 +900,20 @@ def test_run_gke_runs_releases_serially_with_foreground_uninstall(tmp_path):
     first, second = _helm(calls, "install")
     assert helm_calls == [
         ["install", first],
-        ["uninstall", first],
         ["install", second],
         ["uninstall", second],
+        ["uninstall", first],
     ]
     for call in calls:
         if call.startswith("helm uninstall"):
             assert call.endswith(
-                "--namespace default --cascade foreground --wait --timeout 15m"
+                "--namespace default --cascade foreground --wait --timeout 10m"
             ), call
     logs = [c for c in calls if " logs " in c]
     assert [c.rsplit("job-completion-index=", 1)[1].split()[0] for c in logs] == [
-        "0",  # completed: rank 0 only
         "0",  # failed 2-node release: every rank
         "1",
+        "0",  # completed: rank 0 only
     ]
     assert "JobSet " + second + " failed." in proc.stderr
 
@@ -932,8 +943,8 @@ def test_run_gke_helm_driver_defaults_to_configmap(tmp_path):
     ("states", "workload", "message"),
     [
         ("S,S,R,G", "", "deleted before it finished"),
-        ("S", "active=false Evicted=True ", "deactivated or evicted"),
-        ("R", "active= Evicted=True ", "deactivated or evicted"),
+        ("S", "active=false Evicted=True ", "Kueue deactivated"),
+        ("S", "active=false ", "Kueue deactivated"),
     ],
 )
 def test_run_gke_detects_kueue_stop_and_deleted_jobset(
@@ -955,8 +966,21 @@ def test_run_gke_detects_kueue_stop_and_deleted_jobset(
     )
     assert proc.returncode == 1, proc.stdout + proc.stderr
     assert message in proc.stderr
-    assert len(_helm(calls, "install")) == 2  # the next release still runs
-    assert _helm(calls, "uninstall") == _helm(calls, "install")
+    assert len(_helm(calls, "install")) == 2  # the other release still runs
+    assert sorted(_helm(calls, "uninstall")) == sorted(_helm(calls, "install"))
+
+
+def test_run_gke_keeps_waiting_through_kueue_requeue(tmp_path):
+    """Preemption or a pods-ready timeout requeues the workload; it is not a failure."""
+    proc, calls = _run_gke(
+        tmp_path,
+        [*_TPU_ARGS, "--group", "checkpointing/pytorch_save"],
+        STUB_STATES="R,S,S,C",
+        STUB_WORKLOAD="active=true Evicted=True QuotaReserved=False \n",
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "requeued" in proc.stdout
+    assert len(_helm(calls, "install")) == 1  # never resubmitted
 
 
 def test_run_gke_queued_suspended_release_is_not_a_failure(tmp_path):
@@ -993,21 +1017,21 @@ def test_run_gke_deadline_dumps_logs_uninstalls_and_stops(tmp_path):
             "1",
         ],
         cases=_cases_json(2, 3),
-        STUB_STATES="R",
-        STUB_NODES="True\nTrue\nTrue\n",
+        STUB_STATES="R;R",
     )
     assert proc.returncode == 1, proc.stdout + proc.stderr
     assert "Deadline (1s) exceeded" in proc.stderr
-    (installed,) = _helm(calls, "install")
-    assert _helm(calls, "uninstall") == [installed]
+    installed = _helm(calls, "install")
+    assert len(installed) == 2
+    assert sorted(_helm(calls, "uninstall")) == sorted(installed)
     assert any(c.endswith(" get workloads") for c in calls)
     assert any(c.endswith(" get pods,events") for c in calls)
-    assert len([c for c in calls if " logs " in c]) == 2  # every rank
+    assert len([c for c in calls if " logs " in c]) == 5  # every rank of both
 
 
 def test_run_gke_sigterm_exits_143_after_cleanup(tmp_path):
     env = _stub_env(
-        tmp_path, _cases_json(1, 2), STUB_STATES="R", SSB_POLL_SECONDS="0.2"
+        tmp_path, _cases_json(1, 2), STUB_STATES="R;R", SSB_POLL_SECONDS="0.2"
     )
     proc = subprocess.Popen(
         ["bash", _RUN_GKE, *_GPU_ARGS, "--group", "checkpointing/pytorch_save"],
@@ -1024,8 +1048,9 @@ def test_run_gke_sigterm_exits_143_after_cleanup(tmp_path):
     proc.communicate(timeout=30)
     assert proc.returncode == 143
     calls = _calls(tmp_path)
-    (installed,) = _helm(calls, "install")
-    assert _helm(calls, "uninstall") == [installed]
+    installed = _helm(calls, "install")
+    assert len(installed) == 2
+    assert sorted(_helm(calls, "uninstall")) == sorted(installed)
 
 
 @pytest.mark.parametrize(
@@ -1053,30 +1078,19 @@ def test_run_gke_logs_uninstall_failures(tmp_path):
     assert "WARNING: helm uninstall ssb-wds-1n-" in proc.stderr
 
 
-def test_run_gke_gpu_capacity_check_fails_fast(tmp_path):
-    proc, calls = _run_gke(
-        tmp_path,
-        [*_GPU_ARGS, "--group", "checkpointing/pytorch_save"],
-        cases=_cases_json(1, 2),
-        STUB_NODES="True\nFalse\n",
-    )
-    assert proc.returncode == 1
-    assert "1 Ready a3-ultragpu-8g node(s), but the release needs 2" in proc.stderr
-    assert len(_helm(calls, "install")) == 1  # the 1-node release still runs
-    node_queries = [c for c in calls if " get nodes " in c]
-    assert all(
-        "node.kubernetes.io/instance-type=a3-ultragpu-8g" in c for c in node_queries
-    )
-
-
-def test_run_gke_tpu_skips_capacity_check(tmp_path):
-    proc, calls = _run_gke(
-        tmp_path,
-        [*_TPU_ARGS, "--group", "checkpointing/pytorch_save"],
-        STUB_NODES="",
-    )
-    assert proc.returncode == 0, proc.stdout + proc.stderr
-    assert not any(" get nodes " in c for c in calls)
+def test_run_gke_never_requires_ready_capacity_up_front(tmp_path):
+    """GPU pools may sit at 0 nodes; releases wait in Kueue for capacity."""
+    for args in (_GPU_ARGS, _TPU_ARGS):
+        proc, calls = _run_gke(
+            tmp_path,
+            [*args, "--group", "checkpointing/pytorch_save"],
+            cases=_cases_json(1, 2),
+        )
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert len(_helm(calls, "install")) == 2
+        assert not any(" get nodes " in c for c in calls)
+        (tmp_path / "state" / "calls.log").unlink()
+        (tmp_path / "state" / "installed").write_text("")
 
 
 def test_run_gke_passes_remaining_deadline_to_job(tmp_path):

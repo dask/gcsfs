@@ -38,7 +38,7 @@ Optional:
   --tpu-placement-policy P  Optional placement policy for multi-node TPU releases
   --queue-name NAME         Optional Kueue LocalQueue label (kueue.x-k8s.io/queue-name)
   --max-cases-per-release N Override the TPU release batch size (exact case IDs)
-  --deadline-seconds S      Overall queueing + execution deadline in seconds (default: 16200)
+  --deadline-seconds S      Overall queueing + execution deadline in seconds (default: 84600)
   --build-id ID             Label value for gcsfs-ssb/build-id (default: run ID)
   --infra-prefix PREFIX     Label value for gcsfs-ssb/infra-prefix
   --dry-run                 Print helm install commands without executing
@@ -46,16 +46,13 @@ Optional:
 EOF
 }
 
-# Hardware constants of the two supported targets (see helm_chart/values.yaml).
+# Hardware constant of the two supported targets (see helm_chart/values.yaml).
 DEVICES_PER_NODE=8
-GPU_MACHINE_TYPE="a3-ultragpu-8g"
-# TPU releases are batched so each stays under the queue's time limit,
-# min(180, 1.5 x declared duration) minutes counted from admission. The setup
-# reserve covers node provisioning, image pull and pip installs; the per-case
-# budget is a conservative estimate for one benchmark case.
-TPU_QUEUE_LIMIT_MINUTES=180
+# TPU releases are batched so each finishes within its declared duration
+# (--duration, declared-duration-minutes): the shared queue suspends a workload
+# whose runtime exceeds it. Set --duration no higher than the namespace's own
+# limit. The setup reserve covers image pull, pip installs and model staging.
 TPU_SETUP_RESERVE_MINUTES=30
-TPU_CASE_BUDGET_MINUTES=15
 
 ACCELERATOR=""
 KUBE_CONTEXT=""
@@ -82,7 +79,7 @@ TPU_DURATION="180"
 TPU_PLACEMENT_POLICY=""
 QUEUE_NAME=""
 MAX_CASES_PER_RELEASE=""
-DEADLINE_SECONDS="16200"
+DEADLINE_SECONDS="84600"
 BUILD_ID_LABEL=""
 INFRA_PREFIX_LABEL=""
 DRY_RUN=0
@@ -214,6 +211,17 @@ abbreviate_group() {
   esac
 }
 
+# Per-case TPU time budget in minutes, from measured single-host tpu7x case
+# times (pytorch_load ws8 about 16 min, pytorch_reshard about 20 min, others
+# under 10 min) plus headroom.
+case_budget_minutes() {
+  case "$1" in
+    checkpointing/pytorch_load) printf '25' ;;
+    checkpointing/pytorch_reshard) printf '30' ;;
+    *) printf '15' ;;
+  esac
+}
+
 rand_hex() {
   od -An -N16 -tx1 /dev/urandom | tr -d ' \n'
 }
@@ -247,9 +255,7 @@ BATCH_SIZE=0
 if [[ -n "$MAX_CASES_PER_RELEASE" ]]; then
   BATCH_SIZE="$MAX_CASES_PER_RELEASE"
 elif [[ "$ACCELERATOR" == "tpu" ]]; then
-  limit=$((TPU_DURATION * 3 / 2))
-  (( limit > TPU_QUEUE_LIMIT_MINUTES )) && limit=$TPU_QUEUE_LIMIT_MINUTES
-  BATCH_SIZE=$(( (limit - TPU_SETUP_RESERVE_MINUTES) / TPU_CASE_BUDGET_MINUTES ))
+  BATCH_SIZE=$(( (TPU_DURATION - TPU_SETUP_RESERVE_MINUTES) / $(case_budget_minutes "$GROUP") ))
   (( BATCH_SIZE < 1 )) && BATCH_SIZE=1
 fi
 
@@ -368,7 +374,6 @@ name_release() {
   BPREFIX="${BUCKET_PREFIX:-ssb-${ACCELERATOR}-${hex:0:8}}"
 }
 
-DEADLINE_EPOCH=$(( $(date +%s) + DEADLINE_SECONDS ))
 
 if [[ "$DRY_RUN" -eq 1 ]]; then
   for idx in "${!PLAN_NODES[@]}"; do
@@ -402,12 +407,12 @@ print_release_logs() {
 }
 
 # Foreground cascade + --wait: the JobSet, its Jobs and pods are gone before the
-# next release is installed (TPU clusters require zero pods before resubmitting).
+# uninstall returns (TPU clusters require zero pods before resubmitting).
 uninstall_release() {
   local rel="$1"
   echo "Uninstalling Helm release ${rel}..."
   helm uninstall "$rel" --kube-context "$KUBE_CONTEXT" --namespace "$NAMESPACE" \
-    --cascade foreground --wait --timeout 15m \
+    --cascade foreground --wait --timeout 10m \
     || echo "WARNING: helm uninstall ${rel} failed (see above); delete it manually" >&2
 }
 
@@ -420,136 +425,141 @@ release_is_ours() {
   [[ "$owner" == "$BUILD_ID" ]]
 }
 
-ACTIVE_RELEASE=""
-ACTIVE_NODES=0
+# Releases installed by this run and not yet uninstalled, with their node counts.
+ACTIVE=()
+declare -A NODES_OF=()
+declare -A SEEN=()
+declare -A REQUEUED=()
+
+remove_active() {
+  local rel="$1" kept=() r
+  for r in "${ACTIVE[@]}"; do
+    [[ "$r" == "$rel" ]] || kept+=("$r")
+  done
+  ACTIVE=("${kept[@]}")
+}
+
 # shellcheck disable=SC2329  # invoked by the EXIT trap
 cleanup_active() {
-  if [[ -n "$ACTIVE_RELEASE" ]]; then
-    print_release_logs "$ACTIVE_RELEASE" "$ACTIVE_NODES" 1
-    uninstall_release "$ACTIVE_RELEASE"
-    ACTIVE_RELEASE=""
+  local rel
+  if (( ${#ACTIVE[@]} == 0 )); then
+    return
   fi
+  for rel in "${ACTIVE[@]}"; do
+    print_release_logs "$rel" "${NODES_OF[$rel]}" 1
+  done
+  # Concurrent foreground uninstalls keep cleanup within one --timeout.
+  for rel in "${ACTIVE[@]}"; do
+    uninstall_release "$rel" &
+  done
+  wait
+  ACTIVE=()
 }
 trap 'exit 130' INT
 trap 'exit 143' TERM
 trap cleanup_active EXIT
 
-# Fails when fewer Ready A3 Ultra nodes exist than the release needs; the GPU
-# pool does not autoscale, so the release would stay Pending until the deadline.
-check_gpu_capacity() {
-  local n="$1" ready
-  ready=$(kubectl --context "$KUBE_CONTEXT" get nodes \
-    -l "node.kubernetes.io/instance-type=${GPU_MACHINE_TYPE}" \
-    -o jsonpath='{range .items[*]}{range .status.conditions[?(@.type=="Ready")]}{.status}{"\n"}{end}{end}') || return 1
-  ready=$(grep -c '^True$' <<< "$ready" || true)
-  if (( ready < n )); then
-    echo "ERROR: ${ready} Ready ${GPU_MACHINE_TYPE} node(s), but the release needs ${n}" >&2
-    return 1
+# Polls one release once and sets RELEASE_STATE to pending, completed or failed.
+# Suspended (queued) and Kueue requeues after preemption or the pods-ready
+# timeout are pending. A deactivated Kueue Workload (retries exhausted or the
+# queue time limit) or a JobSet deleted after it was seen is failed.
+poll_release() {
+  local rel="$1" out uid cond workloads
+  RELEASE_STATE=pending
+  if ! out=$(kube get jobset "$rel" --ignore-not-found \
+    -o jsonpath='{.metadata.uid}{"\t"}{range .status.conditions[*]}{.type}={.status} {end}'); then
+    echo "WARNING: could not read JobSet ${rel} (see above); retrying" >&2
+    return
   fi
-}
-
-# Polls the active release and sets RELEASE_STATE to completed, failed or
-# deadline. A Kueue Workload that was deactivated or evicted (e.g. by a queue
-# time limit), or a JobSet deleted after it was seen, counts as failed.
-# Suspended alone is the normal queued state.
-wait_for_release() {
-  local rel="$1" seen=0 out uid cond workloads
-  local poll="${SSB_POLL_SECONDS:-10}"
-  RELEASE_STATE=""
-  while :; do
-    if out=$(kube get jobset "$rel" --ignore-not-found \
-      -o jsonpath='{.metadata.uid}{"\t"}{range .status.conditions[*]}{.type}={.status} {end}'); then
-      if [[ -z "$out" ]]; then
-        if (( seen )); then
-          echo "ERROR: JobSet ${rel} was deleted before it finished" >&2
-          RELEASE_STATE=failed
-          return
-        fi
-      else
-        seen=1
-        uid="${out%%$'\t'*}"
-        cond="${out#*$'\t'}"
-        if [[ "$cond" == *"Completed=True"* ]]; then
-          RELEASE_STATE=completed
-          return
-        elif [[ "$cond" == *"Failed=True"* ]]; then
-          RELEASE_STATE=failed
-          return
-        fi
-        if [[ "$ACCELERATOR" == "tpu" || -n "$QUEUE_NAME" ]]; then
-          if workloads=$(kube get workloads -l "kueue.x-k8s.io/job-uid=${uid}" \
-            -o jsonpath='{range .items[*]}active={.spec.active} {range .status.conditions[*]}{.type}={.status} {end}{"\n"}{end}'); then
-            if [[ "$workloads" == *"active=false"* || "$workloads" == *"Evicted=True"* ]]; then
-              echo "ERROR: Kueue deactivated or evicted the workload of ${rel}: ${workloads}" >&2
-              RELEASE_STATE=failed
-              return
-            fi
-          else
-            echo "WARNING: could not read the Kueue workload of ${rel} (see above)" >&2
-          fi
-        fi
+  if [[ -z "$out" ]]; then
+    if [[ -n "${SEEN[$rel]:-}" ]]; then
+      echo "ERROR: JobSet ${rel} was deleted before it finished" >&2
+      RELEASE_STATE=failed
+    fi
+    return
+  fi
+  SEEN[$rel]=1
+  uid="${out%%$'\t'*}"
+  cond="${out#*$'\t'}"
+  if [[ "$cond" == *"Completed=True"* ]]; then
+    RELEASE_STATE=completed
+    return
+  elif [[ "$cond" == *"Failed=True"* ]]; then
+    RELEASE_STATE=failed
+    return
+  fi
+  if [[ "$ACCELERATOR" == "tpu" || -n "$QUEUE_NAME" ]]; then
+    if workloads=$(kube get workloads -l "kueue.x-k8s.io/job-uid=${uid}" \
+      -o jsonpath='{range .items[*]}active={.spec.active} {range .status.conditions[*]}{.type}={.status} {end}{"\n"}{end}'); then
+      if [[ "$workloads" == *"active=false"* ]]; then
+        echo "ERROR: Kueue deactivated the workload of ${rel}: ${workloads}" >&2
+        RELEASE_STATE=failed
+      elif [[ "$workloads" == *"Evicted=True"* && -z "${REQUEUED[$rel]:-}" ]]; then
+        REQUEUED[$rel]=1
+        echo "Kueue evicted ${rel} and requeued it; waiting for readmission: ${workloads}"
       fi
     else
-      echo "WARNING: could not read JobSet ${rel} (see above); retrying" >&2
+      echo "WARNING: could not read the Kueue workload of ${rel} (see above)" >&2
     fi
-    if (( $(date +%s) >= DEADLINE_EPOCH )); then
-      RELEASE_STATE=deadline
-      return
-    fi
-    if [[ "$poll" == "0" ]]; then
-      sleep 0.05
-    else
-      sleep "$poll"
-    fi
-  done
+  fi
 }
 
 OVERALL_RC=0
+DEADLINE_EPOCH=$(( $(date +%s) + DEADLINE_SECONDS ))
+# Install every release up front: Kueue queues them together and admits each as
+# capacity frees, so the run's deadline bounds the slowest one rather than the
+# sum of serial queue waits. The pool does not need Ready nodes beforehand.
 for idx in "${!PLAN_NODES[@]}"; do
   n="${PLAN_NODES[$idx]}"
   remaining=$(( DEADLINE_EPOCH - $(date +%s) ))
-  if (( remaining <= 0 )); then
-    echo "ERROR: Deadline (${DEADLINE_SECONDS}s) exceeded before launching remaining releases (${idx}/${#PLAN_NODES[@]} launched)." >&2
-    exit 1
-  fi
-  if [[ "$ACCELERATOR" == "gpu" ]] && ! check_gpu_capacity "$n"; then
-    OVERALL_RC=1
-    continue
-  fi
   name_release "$n"
   build_helm_cmd "$RELEASE" "$n" "${PLAN_CASES[$idx]}" "$BPREFIX" "$remaining"
-  ACTIVE_RELEASE="$RELEASE"
-  ACTIVE_NODES="$n"
+  ACTIVE+=("$RELEASE")
+  NODES_OF[$RELEASE]="$n"
   if ! "${HELM_CMD[@]}"; then
     echo "ERROR: helm install failed for ${RELEASE}" >&2
-    ACTIVE_RELEASE=""
+    remove_active "$RELEASE"
     if release_is_ours "$RELEASE"; then
       uninstall_release "$RELEASE"
     fi
     OVERALL_RC=1
-    continue
   fi
-  echo "Waiting for JobSet ${RELEASE} (${KUBE_CONTEXT}, ns=${NAMESPACE})..."
-  wait_for_release "$RELEASE"
-  case "$RELEASE_STATE" in
-    completed)
-      echo "JobSet ${RELEASE} completed."
-      print_release_logs "$RELEASE" "$n" 0
-      ;;
-    failed)
-      echo "JobSet ${RELEASE} failed." >&2
-      print_release_logs "$RELEASE" "$n" 1
-      OVERALL_RC=1
-      ;;
-    deadline)
-      echo "ERROR: Deadline (${DEADLINE_SECONDS}s) exceeded while ${RELEASE} was active" >&2
-      kube get workloads || true
-      kube get pods,events || true
-      exit 1
-      ;;
-  esac
-  ACTIVE_RELEASE=""
-  uninstall_release "$RELEASE"
+done
+
+if (( ${#ACTIVE[@]} > 0 )); then
+  echo "Waiting for JobSet(s) ${ACTIVE[*]} (${KUBE_CONTEXT}, ns=${NAMESPACE})..."
+fi
+poll="${SSB_POLL_SECONDS:-10}"
+while (( ${#ACTIVE[@]} > 0 )); do
+  for rel in "${ACTIVE[@]}"; do
+    poll_release "$rel"
+    case "$RELEASE_STATE" in
+      completed)
+        echo "JobSet ${rel} completed."
+        print_release_logs "$rel" "${NODES_OF[$rel]}" 0
+        ;;
+      failed)
+        echo "JobSet ${rel} failed." >&2
+        print_release_logs "$rel" "${NODES_OF[$rel]}" 1
+        OVERALL_RC=1
+        ;;
+      *) continue ;;
+    esac
+    remove_active "$rel"
+    uninstall_release "$rel"
+  done
+  (( ${#ACTIVE[@]} > 0 )) || break
+  if (( $(date +%s) >= DEADLINE_EPOCH )); then
+    echo "ERROR: Deadline (${DEADLINE_SECONDS}s) exceeded with release(s) still active: ${ACTIVE[*]}" >&2
+    kube get workloads || true
+    kube get pods,events || true
+    exit 1
+  fi
+  if [[ "$poll" == "0" ]]; then
+    sleep 0.05
+  else
+    sleep "$poll"
+  fi
 done
 
 exit "$OVERALL_RC"
