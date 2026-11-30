@@ -160,3 +160,47 @@ def test_stopped_owner_preserves_a_borrowed_connector():
         loop.run_until_complete(borrower.close())
         loop.run_until_complete(owner.close())
         loop.close()
+
+
+@pytest.mark.parametrize("borrowed", [False, True])
+def test_aclose_session_finishes_before_owner_loop_stops(borrowed):
+    async def create():
+        connector = aiohttp.TCPConnector()
+        fs = GCSFileSystem(
+            asynchronous=True,
+            token="anon",
+            skip_instance_cache=True,
+            session_kwargs={"connector": connector, "connector_owner": not borrowed},
+        )
+        session = await fs._set_session()
+        try:
+            await fs.aclose_session()
+            await fs.aclose_session()
+            assert session.closed
+            assert connector.closed == (not borrowed)
+        finally:
+            if not session.closed:
+                await session.close()
+            if not connector.closed:
+                await connector.close()
+        return fs, session
+
+    fs, session = asyncio.run(create())
+    assert session.closed
+    del fs
+
+
+def test_aclose_session_rejects_foreign_loop_and_cleans_up_on_owner():
+    async def create():
+        fs = GCSFileSystem(asynchronous=True, token="anon", skip_instance_cache=True)
+        return fs, await fs._set_session()
+
+    with running_loop() as owner:
+        fs, session = on(owner, create)
+        try:
+            with pytest.raises(RuntimeError, match="session's event loop"):
+                asyncio.run(fs.aclose_session())
+            assert not session.closed
+        finally:
+            on(owner, fs.aclose_session)
+        assert session.closed

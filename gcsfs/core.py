@@ -672,6 +672,22 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
                 # close after loop is dead
                 connector._close()
 
+    async def aclose_session(self):
+        """Close the HTTP session before stopping the owning event loop.
+
+        Await this on the loop that opened the session, after all requests
+        using this filesystem have finished. Do not reuse the filesystem for
+        HTTP requests after closing. Borrowed connectors remain open.
+        """
+        session = self._session
+        if session is None or session.closed:
+            return
+        if asyncio.get_running_loop() is not session._loop:
+            raise RuntimeError(
+                "aclose_session() must be awaited on the session's event loop"
+            )
+        await session.close()
+
     async def _set_session(self):
         if self._session is None:
             kwargs = self.session_kwargs
