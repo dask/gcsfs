@@ -76,7 +76,7 @@ for group in "${GROUP_LIST[@]}"; do
   (
     python3 -m venv "$venv"
     "$venv/bin/pip" install --quiet --upgrade pip
-    "$venv/bin/pip" install --quiet -r "$SSB/$group/requirements.txt"
+    "$venv/bin/pip" install --quiet -r "$SSB/requirements-cpu.txt" -r "$SSB/$group/requirements.txt"
   ) >"$CI_DIR/install-${group//\//-}.log" 2>&1 &
   INSTALL_PIDS+=("$!")
 done
@@ -143,16 +143,18 @@ export RAY_DEFAULT_OBJECT_STORE_MEMORY_PROPORTION=0.05
 PORT_BLOCK_START=21000
 PORT_BLOCK_SIZE=16
 
-# run_case_with_timeout <timeout_s> <marker> <cmd...>: runs cmd in its own process group
-# and returns its exit status, or 124 once timeout_s has passed. `timeout --signal=ABRT`
+# run_case_with_timeout <timeout_s> <marker> <cmd...>: runs cmd in its own session and
+# returns its exit status, or 124 once timeout_s has passed. `timeout --signal=ABRT`
 # would signal the whole group at once, and the concurrent faulthandler dumps interleave
-# mid-line in the shared run.log. Instead the group is frozen, then each process gets
-# SIGABRT + SIGCONT on its own, so every dump is written alone; SIGKILL ends the rest.
+# mid-line in the shared run.log. Instead every process of the case is frozen, then each
+# gets SIGABRT + SIGCONT on its own (leaves first) so every dump is written alone, and
+# SIGKILL ends them all. A process group is not enough: Ray workers move into their own
+# groups, and launcher._owned_process_group starts workers in new sessions.
 run_case_with_timeout() {
   local timeout_s=$1 marker=$2
   shift 2
   rm -f "$marker"
-  # No job control in a script, so setsid execs in place and $! leads the new group.
+  # No job control in a script, so setsid execs in place and $! leads the new session.
   setsid "$@" &
   local pid=$!
   (
@@ -166,14 +168,36 @@ run_case_with_timeout() {
     kill -0 "$pid" 2>/dev/null || exit 0
     touch "$marker"
     echo "===== TIMEOUT after ${timeout_s}s: stack dumps follow, one process at a time ====="
-    kill -STOP -- "-$pid" 2>/dev/null || true
-    for p in $(pgrep -g "$pid" | sort -rn); do
-      echo "===== pid $p: $(tr '\0' ' ' <"/proc/$p/cmdline" 2>/dev/null | cut -c1-200)"
+    # Freeze processes as they are found, until a pass finds nothing new: children of
+    # each frozen process (listed after it stops, so none slip out) and members of the
+    # case's session (setsid made its id $pid), which catches orphans reparented away.
+    declare -A seen=()
+    found=()
+    while :; do
+      mapfile -t queue < <(echo "$pid"; pgrep -s "$pid" || true)
+      before=${#found[@]}
+      while ((${#queue[@]})); do
+        p=${queue[0]}
+        queue=("${queue[@]:1}")
+        [[ -z "${seen[$p]+x}" ]] || continue
+        seen[$p]=1
+        found+=("$p")
+        kill -STOP "$p" 2>/dev/null || true
+        mapfile -t -O "${#queue[@]}" queue < <(pgrep -P "$p" || true)
+      done
+      ((${#found[@]} > before)) || break
+    done
+    for ((i = ${#found[@]} - 1; i >= 0; i--)); do
+      p=${found[i]}
+      stat=$(ps -o stat= -p "$p" 2>/dev/null || true)
+      [[ -n "$stat" && "$stat" != Z* ]] || continue
+      cmdline=$(tr '\0' ' ' 2>/dev/null <"/proc/$p/cmdline" | cut -c1-200 || true)
+      echo "===== pid $p: $cmdline"
       kill -ABRT "$p" 2>/dev/null || true
       kill -CONT "$p" 2>/dev/null || true
       sleep 0.5
     done
-    kill -KILL -- "-$pid" 2>/dev/null || true
+    kill -KILL "${found[@]}" 2>/dev/null || true
   ) &
   local watchdog=$!
   local rc=0

@@ -22,6 +22,26 @@ BUCKET_TYPES = (
 )
 _MAX_BUCKET_NAME = 63
 _SUFFIX_LEN = 8
+_BUCKET_PREFIX_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
+
+
+def validate_bucket_prefix(
+    prefix: str, *, max_len: int = _MAX_BUCKET_NAME - _SUFFIX_LEN - 1
+) -> None:
+    """Validate a caller-supplied GCS bucket prefix without rewriting it."""
+    if not prefix:
+        raise ValueError("bucket prefix must not be empty")
+    if len(prefix) > max_len:
+        raise ValueError(
+            f"bucket prefix {prefix!r} is {len(prefix)} chars; "
+            f"must be at most {max_len} chars to leave room for the random suffix"
+        )
+    if not _BUCKET_PREFIX_RE.fullmatch(prefix):
+        raise ValueError(
+            f"bucket prefix {prefix!r} must be lowercase and match "
+            f"{_BUCKET_PREFIX_RE.pattern!r} (start with a-z or 0-9, "
+            "contain only a-z, 0-9, '_', or '-')"
+        )
 
 
 def bucket_name_of(prefix):
@@ -80,12 +100,7 @@ class BucketSpec:
             raise ValueError(
                 f"{self.bucket_type} buckets need GCSFS_SUBSYSTEM_ZONE (the placement zone)"
             )
-        if self.prefix != self.prefix.lower():
-            # Bucket prefix must be lowercase (GCS bucket names cannot contain uppercase).
-            raise ValueError(
-                f"GCSFS_SUBSYSTEM_BUCKET_PREFIX {self.prefix!r} must be lowercase "
-                "(GCS bucket names cannot contain uppercase letters)"
-            )
+        validate_bucket_prefix(self.prefix)
 
 
 def bucket_kwargs(spec):
@@ -103,10 +118,14 @@ def bucket_kwargs(spec):
 
 
 def case_bucket_name(prefix, case_id):
-    """`<prefix>-<case-slug>-<rand>`, always a legal (<=63 char, lowercase) bucket name."""
+    """`<prefix>-<case-slug>-<rand>`, preserving ``prefix`` verbatim (<=63 chars)."""
+    validate_bucket_prefix(prefix)
     slug = re.sub(r"[^a-z0-9-]+", "-", case_id.lower()).strip("-")
     suffix = uuid.uuid4().hex[:_SUFFIX_LEN]
-    head = f"{prefix}-{slug}"[: _MAX_BUCKET_NAME - _SUFFIX_LEN - 1].rstrip("-")
+    head_budget = _MAX_BUCKET_NAME - _SUFFIX_LEN - 1
+    slug_budget = head_budget - len(prefix) - 1
+    trimmed_slug = slug[:slug_budget].rstrip("-") if slug and slug_budget > 0 else ""
+    head = f"{prefix}-{trimmed_slug}" if trimmed_slug else prefix
     return f"{head}-{suffix}"
 
 

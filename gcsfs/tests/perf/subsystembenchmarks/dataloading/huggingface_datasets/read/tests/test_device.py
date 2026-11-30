@@ -118,7 +118,7 @@ def test_run_epochs_on_cpu_neither_pins_nor_synchronizes(
     tmp_path, monkeypatch, sync_calls, loader_kwargs
 ):
     prefix, manifest = _ingest(tmp_path)
-    monkeypatch.setattr(_hf_read.device_lib.env, "detect_accelerator", lambda: "cpu")
+    monkeypatch.setattr(_hf_read.device_lib.accelerator, "device_kind", lambda: "cpu")
 
     _, rows, _, _ = _hf_read.run_epochs(
         prefix=prefix,

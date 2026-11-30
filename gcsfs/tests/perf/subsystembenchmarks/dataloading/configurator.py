@@ -86,6 +86,12 @@ class ReadParameters:
         """Loader-specific CSV columns (merged onto shared columns by runner)."""
         return {}
 
+    def max_world_size(self) -> int:
+        return self.world_size
+
+    def host_only(self) -> bool:
+        return False
+
     def benchmark_name(self):
         """Stable, param-encoding pytest-benchmark id using swept values."""
         acc = "shuf" if self.access == "shuffled" else "seq"

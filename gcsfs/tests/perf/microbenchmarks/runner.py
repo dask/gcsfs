@@ -7,6 +7,7 @@ import os
 from concurrent.futures import ThreadPoolExecutor
 
 from gcsfs.tests.perf.microbenchmarks.conftest import (
+    parallel_upload_kwargs,
     publish_benchmark_extra_info,
     publish_fixed_duration_benchmark_extra_info,
     publish_multi_process_benchmark_extra_info,
@@ -277,6 +278,7 @@ def run_multi_process(
     gcs_kwargs = {
         **(gcs_kwargs or {}),
         **rcu_rapid_write_kwargs(getattr(params, "bucket_type", None)),
+        **parallel_upload_kwargs(params),
     }
     worker_gcs_instances = [
         extended_gcs_factory(**gcs_kwargs) for _ in range(params.processes)
