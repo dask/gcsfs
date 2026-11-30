@@ -38,17 +38,18 @@ def main(argv: Sequence[str] | None = None) -> None:
         spec = json.load(f)
     prefix = spec["prefix"]
     params = RayCheckpointParameters(**spec["params"])
+    tmp_root = spec.get("tmp_root")
 
     try:
         if args.op == "setup_load":
-            run_ray_setup(prefix, params)
+            run_ray_setup(prefix, params, tmp_root=tmp_root)
         elif args.op == "load":
-            durations = run_ray_load(prefix, params)
+            durations = run_ray_load(prefix, params, tmp_root=tmp_root)
             assert args.result_file is not None
             with open(args.result_file, "w", encoding="utf-8") as f:
                 json.dump({"durations": durations}, f)
         elif args.op == "save":
-            durations = run_ray_save(prefix, params)
+            durations = run_ray_save(prefix, params, tmp_root=tmp_root)
             assert args.result_file is not None
             with open(args.result_file, "w", encoding="utf-8") as f:
                 json.dump({"durations": durations}, f)

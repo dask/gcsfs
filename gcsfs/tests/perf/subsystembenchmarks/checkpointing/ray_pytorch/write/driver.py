@@ -100,7 +100,7 @@ class RayCheckpointSaveWorker:
                 dist.destroy_process_group()
 
 
-def run_ray_save(prefix, params):
+def run_ray_save(prefix, params, *, tmp_root: str | None = None):
     """Runs single or distributed checkpoint save benchmark across Ray actor workers."""
     world_size = params.world_size
     results = run_ray_workers(
@@ -110,6 +110,7 @@ def run_ray_save(prefix, params):
         params,
         setup_method="setup",
         run_method="save_rounds",
+        tmp_root=tmp_root,
     )
     return reduce_durations(results, world_size, params.rounds)
 

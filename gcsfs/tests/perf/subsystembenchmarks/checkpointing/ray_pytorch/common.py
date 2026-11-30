@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import functools
 import logging
 import os
 import shutil
@@ -101,9 +102,9 @@ def _actor_rank_env(
 
 
 @contextlib.contextmanager
-def _per_run_tmpdir(ram_root: str | None) -> Iterator[str]:
+def _per_run_tmpdir(tmp_root: str | None) -> Iterator[str]:
     """Allocate a private (``0o700``) per-run ``TMPDIR``, export it, and remove it on exit."""
-    parent_dir = ram_root or os.environ.get("TMPDIR") or None
+    parent_dir = tmp_root or os.environ.get("TMPDIR") or None
     run_tmpdir = tempfile.mkdtemp(prefix="ssb-ray-tmp-", dir=parent_dir)
     prev_tmpdir = os.environ.get("TMPDIR")
     prev_cached_tempdir = tempfile.tempdir
@@ -193,6 +194,7 @@ def run_ray_workers(
     *,
     run_method: str,
     setup_method: str | None = None,
+    tmp_root: str | None = None,
 ):
     """Spawn ``world_size`` Ray actors, optionally run setup, then ``run_method``.
 
@@ -220,7 +222,7 @@ def run_ray_workers(
     port = find_free_port()
     if kind == "tpu" and world_size > 1:
         _configure_post_ray_tpu_env(world_size, port)
-    with _per_run_tmpdir(_ram_staging_root()) as run_tmpdir:
+    with _per_run_tmpdir(tmp_root or _ram_staging_root()) as run_tmpdir:
         # Checkpoint.as_directory() downloads into tempfile.gettempdir(); keep it
         # off the boot disk in a private per-run directory removed on exit. Every
         # actor on the host shares run_tmpdir, so Ray's download lock still dedupes
@@ -264,14 +266,30 @@ def run_subprocess_worker(
     *,
     expect_result: bool = False,
 ) -> dict | None:
-    """Launch ``ray_pytorch._worker`` in an isolated subprocess."""
-    return launcher.run_json_worker(
-        launcher.run_subprocess,
-        _WORKER_MODULE,
-        ["--op", op],
-        {"prefix": prefix, "params": dataclasses.asdict(params)},
-        expect_result=expect_result,
-    )
+    """Launch ``ray_pytorch._worker`` in an isolated subprocess.
+
+    The parent owns the per-run Ray temporary root so a crashed or ``SIGKILL``ed
+    subprocess never leaks RAM-disk staging directories.
+    """
+    with tempfile.TemporaryDirectory(
+        prefix="ssb-ray-tmp-",
+        dir=_ram_staging_root(),
+        ignore_cleanup_errors=True,
+    ) as tmp_root:
+        return launcher.run_json_worker(
+            functools.partial(
+                launcher.run_subprocess,
+                env={MODEL_CACHE_DIR_ENV: cache_root()},
+            ),
+            _WORKER_MODULE,
+            ["--op", op],
+            {
+                "prefix": prefix,
+                "params": dataclasses.asdict(params),
+                "tmp_root": tmp_root,
+            },
+            expect_result=expect_result,
+        )
 
 
 def is_distributed_strategy(strategy: str) -> bool:
@@ -441,8 +459,15 @@ def _ram_staging_root(min_free_gb: float = 50.0) -> str | None:
 
 
 def _get_staging_dir(prefix: str, min_free_gb: float = 50.0) -> str:
-    """Creates a temporary staging directory, prioritizing /dev/shm or /mnt/ramdisk to avoid root disk exhaustion."""
-    return tempfile.mkdtemp(prefix=prefix, dir=_ram_staging_root(min_free_gb))
+    """Creates a temporary staging directory.
+
+    On ``cpu_main_path()`` this keeps main's direct RAM-root lookup. Off CPU,
+    actors receive a parent-owned per-run ``TMPDIR``, so staging through
+    ``TMPDIR`` keeps staged checkpoints inside the run directory.
+    """
+    if cpu_main_path():
+        return tempfile.mkdtemp(prefix=prefix, dir=_ram_staging_root(min_free_gb))
+    return tempfile.mkdtemp(prefix=prefix, dir=os.environ.get("TMPDIR") or None)
 
 
 def stage_checkpoint_locally(

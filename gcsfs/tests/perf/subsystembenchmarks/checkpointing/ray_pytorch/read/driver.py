@@ -223,7 +223,7 @@ class RayCheckpointLoadWorker:
                 dist.destroy_process_group()
 
 
-def run_ray_setup(prefix, params):
+def run_ray_setup(prefix, params, *, tmp_root: str | None = None):
     """Writes the source checkpoint with the setup topology across Ray actor workers."""
     setup_params = dataclasses.replace(
         params,
@@ -237,10 +237,11 @@ def run_ray_setup(prefix, params):
         prefix,
         setup_params,
         run_method="setup_and_save",
+        tmp_root=tmp_root,
     )
 
 
-def run_ray_load(prefix, params):
+def run_ray_load(prefix, params, *, tmp_root: str | None = None):
     """Runs single or distributed checkpoint load benchmark across Ray actor workers."""
     world_size = params.world_size
     results = run_ray_workers(
@@ -250,6 +251,7 @@ def run_ray_load(prefix, params):
         params,
         setup_method="setup",
         run_method="load_rounds",
+        tmp_root=tmp_root,
     )
     return reduce_durations(results, world_size, params.rounds)
 

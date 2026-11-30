@@ -236,11 +236,16 @@ def test_cpu_drivers_keep_main_in_process_ray(monkeypatch):
     assert os.environ.get("TMPDIR") == tmpdir
 
 
-@pytest.mark.parametrize("use_ram_root", [True, False])
-def test_ray_tmpdir_is_per_run_and_removed(monkeypatch, tmp_path, use_ram_root):
-    ram_root = str(tmp_path / "ramdisk") if use_ram_root else None
+@pytest.mark.parametrize("tmp_root_mode", ["explicit", "ram_root", "fallback"])
+def test_ray_tmpdir_is_per_run_and_removed(monkeypatch, tmp_path, tmp_root_mode):
+    ram_root = str(tmp_path / "ramdisk") if tmp_root_mode != "fallback" else None
     if ram_root is not None:
         os.mkdir(ram_root)
+    explicit_root = (
+        str(tmp_path / "parent_run") if tmp_root_mode == "explicit" else None
+    )
+    if explicit_root is not None:
+        os.mkdir(explicit_root)
     fallback_tmp = str(tmp_path / "prev_tmp")
     os.mkdir(fallback_tmp)
     monkeypatch.setenv("TMPDIR", fallback_tmp)
@@ -295,7 +300,12 @@ def test_ray_tmpdir_is_per_run_and_removed(monkeypatch, tmp_path, use_ram_root):
 
     expected_cache = cache_root()
     results = common.run_ray_workers(
-        _FakeWorkerCls(), 2, "gs://b/ckpt", object(), run_method="go"
+        _FakeWorkerCls(),
+        2,
+        "gs://b/ckpt",
+        object(),
+        run_method="go",
+        tmp_root=explicit_root,
     )
     assert results == ["go", "go"]
     assert timeouts == [common.RAY_GET_TIMEOUT_S]
@@ -303,7 +313,11 @@ def test_ray_tmpdir_is_per_run_and_removed(monkeypatch, tmp_path, use_ram_root):
     assert tmpdir_alive_at_kill == [True]
     assert len(seen_tmpdirs) == 1
     first_tmpdir = seen_tmpdirs[0]
-    expected_parent = ram_root if use_ram_root else fallback_tmp
+    expected_parent = {
+        "explicit": explicit_root,
+        "ram_root": ram_root,
+        "fallback": fallback_tmp,
+    }[tmp_root_mode]
     assert os.path.dirname(first_tmpdir) == expected_parent
     assert os.path.basename(first_tmpdir).startswith("ssb-ray-tmp-")
     assert first_tmpdir != expected_parent
@@ -351,7 +365,12 @@ def test_ray_tmpdir_is_per_run_and_removed(monkeypatch, tmp_path, use_ram_root):
     )
     with pytest.raises(ray.exceptions.GetTimeoutError, match="actor hung"):
         common.run_ray_workers(
-            _FakeWorkerCls(), 2, "gs://b/ckpt", object(), run_method="go"
+            _FakeWorkerCls(),
+            2,
+            "gs://b/ckpt",
+            object(),
+            run_method="go",
+            tmp_root=explicit_root,
         )
     assert killed == created
     assert tmpdir_alive_at_kill == [True]
@@ -616,15 +635,25 @@ def test_worker_main_runs_op_and_shuts_down_ray(monkeypatch, tmp_path):
     monkeypatch.setattr(
         _worker,
         "run_ray_save",
-        lambda prefix, params: events.append(("save", prefix)) or [1.25],
+        lambda prefix, params, *, tmp_root=None: events.append(
+            ("save", prefix, tmp_root)
+        )
+        or [1.25],
     )
     monkeypatch.setattr(_worker, "shutdown_ray", lambda: events.append(("shutdown",)))
 
     spec_file = tmp_path / "spec.json"
     result_file = tmp_path / "result.json"
+    run_root = str(tmp_path / "run_root")
     params = _make_params(world_size=2, rounds=1)
     spec_file.write_text(
-        json.dumps({"prefix": "gs://b/ckpt", "params": params.__dict__}),
+        json.dumps(
+            {
+                "prefix": "gs://b/ckpt",
+                "params": params.__dict__,
+                "tmp_root": run_root,
+            }
+        ),
         encoding="utf-8",
     )
 
@@ -639,8 +668,69 @@ def test_worker_main_runs_op_and_shuts_down_ray(monkeypatch, tmp_path):
         ]
     )
 
-    assert events == [("save", "gs://b/ckpt"), ("shutdown",)]
+    assert events == [("save", "gs://b/ckpt", run_root), ("shutdown",)]
     assert json.loads(result_file.read_text(encoding="utf-8")) == {"durations": [1.25]}
+
+
+def test_staging_dir_lands_under_tmpdir_off_cpu(monkeypatch, tmp_path):
+    run_dir = tmp_path / "run"
+    ram_dir = tmp_path / "ram"
+    run_dir.mkdir()
+    ram_dir.mkdir()
+    monkeypatch.setattr(accelerator, "device_kind", lambda: "cuda")
+    monkeypatch.setenv("TMPDIR", str(run_dir))
+    monkeypatch.setattr(
+        common, "_ram_staging_root", lambda min_free_gb=50.0: str(ram_dir)
+    )
+
+    staged = common._get_staging_dir("x-")
+    assert staged.startswith(str(run_dir) + os.sep)
+    assert os.path.basename(staged).startswith("x-")
+
+
+def test_staging_dir_keeps_ram_root_on_cpu_main_path(monkeypatch, tmp_path):
+    run_dir = tmp_path / "run"
+    ram_dir = tmp_path / "ram"
+    run_dir.mkdir()
+    ram_dir.mkdir()
+    monkeypatch.setattr(accelerator, "device_kind", lambda: "cpu")
+    monkeypatch.setenv("TMPDIR", str(run_dir))
+    monkeypatch.setattr(
+        common, "_ram_staging_root", lambda min_free_gb=50.0: str(ram_dir)
+    )
+
+    staged = common._get_staging_dir("x-")
+    assert staged.startswith(str(ram_dir) + os.sep)
+    assert os.path.basename(staged).startswith("x-")
+
+
+def test_subprocess_worker_owns_and_removes_run_dir(monkeypatch, tmp_path):
+    monkeypatch.setattr(common, "_ram_staging_root", lambda: str(tmp_path))
+    recorded: dict[str, object] = {}
+
+    def fake_run_subprocess(module, args, *, env=None):
+        spec_file = args[args.index("--spec-file") + 1]
+        with open(spec_file, encoding="utf-8") as f:
+            spec = json.load(f)
+        tmp_root = spec["tmp_root"]
+        recorded["tmp_root"] = tmp_root
+        recorded["env"] = env
+        with open(os.path.join(tmp_root, "leaked.bin"), "wb") as f:
+            f.write(b"stale")
+        raise RuntimeError("Subprocess exited with status -6")
+
+    monkeypatch.setattr(launcher, "run_subprocess", fake_run_subprocess)
+
+    params = _make_params(world_size=2, rounds=1)
+    with pytest.raises(RuntimeError, match="Subprocess exited with status -6"):
+        common.run_subprocess_worker("save", "gs://b/ckpt", params, expect_result=True)
+
+    tmp_root = recorded["tmp_root"]
+    assert isinstance(tmp_root, str)
+    assert os.path.dirname(tmp_root) == str(tmp_path)
+    assert os.path.basename(tmp_root).startswith("ssb-ray-tmp-")
+    assert os.path.exists(tmp_root) is False
+    assert recorded["env"][MODEL_CACHE_DIR_ENV] == cache_root()
 
 
 @pytest.mark.parametrize(
