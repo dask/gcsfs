@@ -165,6 +165,69 @@ def _is_owned_already_exists_409(exc: BaseException) -> bool:
     )
 
 
+def _hns_enabled(body: dict) -> bool:
+    return bool((body.get("hierarchicalNamespace") or {}).get("enabled", False))
+
+
+def _data_locations(body: dict) -> list[str]:
+    locs = (body.get("customPlacementConfig") or {}).get("dataLocations") or []
+    return sorted(str(loc).lower() for loc in locs)
+
+
+def _verify_adoptable(fs, name: str, spec: BucketSpec, exc: BaseException) -> None:
+    """Fail closed unless an existing 409 bucket is safe and matches ``spec``."""
+    if (
+        rapid_cache.is_rapid_cache_bucket_type(spec.bucket_type)
+        or spec.bucket_type in rcu.RCU_BUCKET_TYPES
+    ):
+        raise RuntimeError(
+            f"cannot adopt bucket gs://{name} for cache-enabled bucket_type "
+            f"{spec.bucket_type!r}; use a fresh --bucket-prefix"
+        ) from exc
+
+    resp = fs.call("GET", "b", project=spec.project, prefix=name, json_out=True)
+    items = (resp or {}).get("items") or []
+    actual = next((item for item in items if item.get("name") == name), None)
+    if actual is None:
+        raise exc
+
+    body = bucket_kwargs(spec)
+    checks = (
+        (
+            "location",
+            spec.location.lower(),
+            str(actual.get("location") or "").lower(),
+        ),
+        (
+            "storageClass",
+            str(body.get("storageClass", "STANDARD")).lower(),
+            str(actual.get("storageClass") or "").lower(),
+        ),
+        (
+            "hierarchicalNamespace.enabled",
+            _hns_enabled(body),
+            _hns_enabled(actual),
+        ),
+        (
+            "customPlacementConfig.dataLocations",
+            _data_locations(body),
+            _data_locations(actual),
+        ),
+    )
+    for field, expected, actual_val in checks:
+        if actual_val != expected:
+            raise RuntimeError(
+                f"bucket gs://{name} has {field}={actual_val!r}, expected "
+                f"{expected!r}; use a fresh --bucket-prefix"
+            ) from exc
+
+    if fs.ls(name, detail=False, versions=True, refresh=True):
+        raise RuntimeError(
+            f"bucket gs://{name} from a previous attempt still exists and is "
+            "non-empty (including noncurrent versions); use a fresh --bucket-prefix"
+        ) from exc
+
+
 @contextlib.contextmanager
 def case_bucket(spec, case_id, *, fs=None, deterministic: bool = False):
     """Create this case's bucket, yield its corpus prefix, delete it on the way out."""
@@ -179,11 +242,7 @@ def case_bucket(spec, case_id, *, fs=None, deterministic: bool = False):
     except Exception as exc:
         if not (deterministic and _is_owned_already_exists_409(exc)):
             raise
-        if fs.ls(name, detail=False, refresh=True):
-            raise RuntimeError(
-                f"bucket gs://{name} from a previous attempt still exists and is "
-                "non-empty; use a fresh --bucket-prefix"
-            ) from exc
+        _verify_adoptable(fs, name, spec, exc)
         logging.warning(
             "adopting empty owned deterministic benchmark bucket gs://%s after 409",
             name,

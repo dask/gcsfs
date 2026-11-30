@@ -346,13 +346,8 @@ def test_case_bucket_name_rejects_invalid_prefix(
         bucket.case_bucket_name(bad_prefix, "case1", deterministic=deterministic)
 
 
-def test_case_bucket_adopts_empty_owned_bucket_on_409():
-    spec = _spec()
-    expected_name = bucket.case_bucket_name(
-        spec.prefix, "load-gpt2", deterministic=True
-    )
-    fs = create_autospec(gcsfs.GCSFileSystem, instance=True)
-    fs.mkdir.side_effect = HttpError(
+def _owned_409_error():
+    return HttpError(
         {
             "code": 409,
             "message": (
@@ -361,11 +356,42 @@ def test_case_bucket_adopts_empty_owned_bucket_on_409():
             ),
         }
     )
-    fs.ls.return_value = []
+
+
+def _mock_409_fs(items=None, ls_result=None, *, err=None):
+    fs = create_autospec(gcsfs.GCSFileSystem, instance=True)
+    fs.mkdir.side_effect = err if err is not None else _owned_409_error()
+    if items is not None:
+        fs.call.return_value = {"items": items}
+    if ls_result is not None:
+        fs.ls.return_value = ls_result
+    return fs
+
+
+def test_case_bucket_adopts_empty_owned_bucket_on_409():
+    spec = _spec()
+    expected_name = bucket.case_bucket_name(
+        spec.prefix, "load-gpt2", deterministic=True
+    )
+    fs = _mock_409_fs(
+        items=[
+            {
+                "name": expected_name,
+                "location": "US-CENTRAL1",
+                "storageClass": "STANDARD",
+            }
+        ],
+        ls_result=[],
+    )
 
     with bucket.case_bucket(spec, "load-gpt2", fs=fs, deterministic=True) as prefix:
         assert prefix == f"gs://{expected_name}/data/"
-        fs.ls.assert_called_once_with(expected_name, detail=False, refresh=True)
+        fs.call.assert_called_once_with(
+            "GET", "b", project=spec.project, prefix=expected_name, json_out=True
+        )
+        fs.ls.assert_called_once_with(
+            expected_name, detail=False, versions=True, refresh=True
+        )
         fs.rm.assert_not_called()
         fs.rmdir.assert_not_called()
 
@@ -378,23 +404,239 @@ def test_case_bucket_409_non_empty_raises_actionable():
     expected_name = bucket.case_bucket_name(
         spec.prefix, "load-gpt2", deterministic=True
     )
-    fs = create_autospec(gcsfs.GCSFileSystem, instance=True)
-    fs.mkdir.side_effect = HttpError(
-        {
-            "code": 409,
-            "message": (
-                "Your previous request to create the named bucket succeeded "
-                "and you already own it."
-            ),
-        }
+    fs = _mock_409_fs(
+        items=[
+            {
+                "name": expected_name,
+                "location": "US-CENTRAL1",
+                "storageClass": "STANDARD",
+            }
+        ],
+        ls_result=[f"{expected_name}/data/ckpt.pt"],
     )
-    fs.ls.return_value = [f"{expected_name}/data/ckpt.pt"]
 
     with pytest.raises(RuntimeError, match="use a fresh --bucket-prefix"):
         with bucket.case_bucket(spec, "load-gpt2", fs=fs, deterministic=True):
             pytest.fail("non-empty 409 bucket must not be yielded")
 
-    fs.ls.assert_called_once_with(expected_name, detail=False, refresh=True)
+    fs.ls.assert_called_once_with(
+        expected_name, detail=False, versions=True, refresh=True
+    )
+    fs.rm.assert_not_called()
+    fs.rmdir.assert_not_called()
+
+
+def test_409_adopts_matching_bucket():
+    spec = _spec()
+    expected_name = bucket.case_bucket_name(
+        spec.prefix, "load-gpt2", deterministic=True
+    )
+    fs = _mock_409_fs(
+        items=[
+            {
+                "name": f"{expected_name}-other",
+                "location": "EUROPE-WEST4",
+                "storageClass": "NEARLINE",
+            },
+            {
+                "name": expected_name,
+                "location": "US-CENTRAL1",
+                "storageClass": "STANDARD",
+            },
+        ],
+        ls_result=[],
+    )
+
+    with bucket.case_bucket(spec, "load-gpt2", fs=fs, deterministic=True) as prefix:
+        assert prefix == f"gs://{expected_name}/data/"
+        fs.call.assert_called_once_with(
+            "GET", "b", project=spec.project, prefix=expected_name, json_out=True
+        )
+        fs.ls.assert_called_once_with(
+            expected_name, detail=False, versions=True, refresh=True
+        )
+
+    fs.rm.assert_called_once_with(f"{expected_name}/", recursive=True)
+    fs.rmdir.assert_called_once_with(expected_name)
+
+
+def test_409_adopts_matching_zonal_bucket():
+    spec = _spec(bucket_type="zonal", zone="us-central1-a")
+    expected_name = bucket.case_bucket_name(
+        spec.prefix, "load-gpt2", deterministic=True
+    )
+    fs = _mock_409_fs(
+        items=[
+            {
+                "name": expected_name,
+                "location": "US-CENTRAL1",
+                "storageClass": "RAPID",
+                "hierarchicalNamespace": {"enabled": True},
+                "customPlacementConfig": {"dataLocations": ["US-CENTRAL1-A"]},
+            }
+        ],
+        ls_result=[],
+    )
+
+    with bucket.case_bucket(spec, "load-gpt2", fs=fs, deterministic=True) as prefix:
+        assert prefix == f"gs://{expected_name}/data/"
+
+    fs.rm.assert_called_once_with(f"{expected_name}/", recursive=True)
+    fs.rmdir.assert_called_once_with(expected_name)
+
+
+@pytest.mark.parametrize("bucket_type", ["rapid_cache_warm", "standard_rcu_z"])
+def test_409_rejects_rapid_cache_and_rcu_types(bucket_type):
+    spec = _spec(bucket_type=bucket_type, zone="us-central1-a")
+    fs = _mock_409_fs(items=[], ls_result=[])
+
+    with pytest.raises(RuntimeError, match="use a fresh --bucket-prefix"):
+        with bucket.case_bucket(spec, "load-gpt2", fs=fs, deterministic=True):
+            pytest.fail("cache-enabled 409 bucket must not be adopted")
+
+    fs.call.assert_not_called()
+    fs.ls.assert_not_called()
+    fs.rm.assert_not_called()
+    fs.rmdir.assert_not_called()
+
+
+def test_409_rejects_bucket_outside_project():
+    spec = _spec()
+    err = _owned_409_error()
+    fs = _mock_409_fs(items=[], ls_result=[], err=err)
+
+    with pytest.raises(HttpError) as exc_info:
+        with bucket.case_bucket(spec, "load-gpt2", fs=fs, deterministic=True):
+            pytest.fail("bucket outside project must not be adopted")
+
+    assert exc_info.value is err
+    fs.ls.assert_not_called()
+    fs.rm.assert_not_called()
+    fs.rmdir.assert_not_called()
+
+
+def test_409_rejects_location_mismatch():
+    spec = _spec()
+    expected_name = bucket.case_bucket_name(
+        spec.prefix, "load-gpt2", deterministic=True
+    )
+    fs = _mock_409_fs(
+        items=[
+            {
+                "name": expected_name,
+                "location": "EUROPE-WEST4",
+                "storageClass": "STANDARD",
+            }
+        ],
+        ls_result=[],
+    )
+
+    with pytest.raises(RuntimeError, match="location.*use a fresh --bucket-prefix"):
+        with bucket.case_bucket(spec, "load-gpt2", fs=fs, deterministic=True):
+            pytest.fail("location-mismatched bucket must not be adopted")
+
+    fs.ls.assert_not_called()
+    fs.rm.assert_not_called()
+    fs.rmdir.assert_not_called()
+
+
+def test_409_rejects_layout_mismatch():
+    spec = _spec(bucket_type="hns")
+    expected_name = bucket.case_bucket_name(
+        spec.prefix, "load-gpt2", deterministic=True
+    )
+    fs = _mock_409_fs(
+        items=[
+            {
+                "name": expected_name,
+                "location": "US-CENTRAL1",
+                "storageClass": "STANDARD",
+            }
+        ],
+        ls_result=[],
+    )
+
+    with pytest.raises(
+        RuntimeError, match="hierarchicalNamespace.*use a fresh --bucket-prefix"
+    ):
+        with bucket.case_bucket(spec, "load-gpt2", fs=fs, deterministic=True):
+            pytest.fail("layout-mismatched bucket must not be adopted")
+
+    fs.ls.assert_not_called()
+    fs.rm.assert_not_called()
+    fs.rmdir.assert_not_called()
+
+
+def test_409_rejects_storage_class_and_zone_mismatch():
+    spec = _spec(bucket_type="zonal", zone="us-central1-a")
+    expected_name = bucket.case_bucket_name(
+        spec.prefix, "load-gpt2", deterministic=True
+    )
+    fs_sc = _mock_409_fs(
+        items=[
+            {
+                "name": expected_name,
+                "location": "US-CENTRAL1",
+                "storageClass": "STANDARD",
+                "hierarchicalNamespace": {"enabled": True},
+                "customPlacementConfig": {"dataLocations": ["US-CENTRAL1-A"]},
+            }
+        ],
+        ls_result=[],
+    )
+    with pytest.raises(RuntimeError, match="storageClass.*use a fresh --bucket-prefix"):
+        with bucket.case_bucket(spec, "load-gpt2", fs=fs_sc, deterministic=True):
+            pytest.fail("storageClass-mismatched bucket must not be adopted")
+    fs_sc.ls.assert_not_called()
+    fs_sc.rm.assert_not_called()
+    fs_sc.rmdir.assert_not_called()
+
+    fs_zone = _mock_409_fs(
+        items=[
+            {
+                "name": expected_name,
+                "location": "US-CENTRAL1",
+                "storageClass": "RAPID",
+                "hierarchicalNamespace": {"enabled": True},
+                "customPlacementConfig": {"dataLocations": ["US-CENTRAL1-B"]},
+            }
+        ],
+        ls_result=[],
+    )
+    with pytest.raises(
+        RuntimeError,
+        match=r"customPlacementConfig\.dataLocations.*use a fresh --bucket-prefix",
+    ):
+        with bucket.case_bucket(spec, "load-gpt2", fs=fs_zone, deterministic=True):
+            pytest.fail("zone-mismatched bucket must not be adopted")
+    fs_zone.ls.assert_not_called()
+    fs_zone.rm.assert_not_called()
+    fs_zone.rmdir.assert_not_called()
+
+
+def test_409_rejects_noncurrent_versions():
+    spec = _spec()
+    expected_name = bucket.case_bucket_name(
+        spec.prefix, "load-gpt2", deterministic=True
+    )
+    fs = _mock_409_fs(
+        items=[
+            {
+                "name": expected_name,
+                "location": "US-CENTRAL1",
+                "storageClass": "STANDARD",
+            }
+        ],
+        ls_result=["x#1"],
+    )
+
+    with pytest.raises(RuntimeError, match="use a fresh --bucket-prefix"):
+        with bucket.case_bucket(spec, "load-gpt2", fs=fs, deterministic=True):
+            pytest.fail("bucket with noncurrent versions must not be adopted")
+
+    fs.ls.assert_called_once_with(
+        expected_name, detail=False, versions=True, refresh=True
+    )
     fs.rm.assert_not_called()
     fs.rmdir.assert_not_called()
 
