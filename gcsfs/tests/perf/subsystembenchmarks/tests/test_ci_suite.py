@@ -6,6 +6,7 @@ shrunken configs must keep the lifecycle features those bugs needed.
 
 import importlib
 import itertools
+import json
 import os
 import re
 import subprocess
@@ -536,9 +537,10 @@ def test_cloudbuild_disables_rcu_caches_before_removing_their_bucket(tmp_path, s
 
 
 def test_cloudbuild_run_source_defaults_to_manual_and_rejects_unknown_values(tmp_path):
-    cb = _cloudbuild_yaml()
-    assert '_RUN_SOURCE: "manual"' in cb
-    assert '"_RUN_SOURCE=${_RUN_SOURCE}"' in cb
+    cb = yaml.safe_load(_cloudbuild_yaml())
+    assert cb["substitutions"]["_RUN_SOURCE"] == "manual"
+    (init_step,) = [s for s in cb["steps"] if s["id"] == "init-variables"]
+    assert "_RUN_SOURCE=${_RUN_SOURCE}" in init_step["env"]
 
     exports, err = _init_variables(tmp_path)
     assert exports is not None, err
@@ -597,7 +599,7 @@ def test_upload_results_keeps_ci_and_manual_artifacts_out_of_bigquery_ingestion(
         "subsystembenchmarks_schema.json",
     )
     with open(schema_path) as f:
-        schema_uri = yaml.safe_load(f)["sourceUris"][0].replace("@INFRA_PREFIX@", "b")
+        schema_uri = json.load(f)["sourceUris"][0].replace("@INFRA_PREFIX@", "b")
     glob_re = re.compile("^" + re.escape(schema_uri).replace(r"\*", ".*") + "$")
     sample_csv = f"{dest}20261124-000000/results.csv"
     assert bool(glob_re.match(sample_csv)) is (

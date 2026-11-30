@@ -7,78 +7,26 @@ uploads to the ingested ``branch=<branch>/...`` prefix.
 """
 
 import json
-import os
 import re
 import shutil
-import subprocess
 from pathlib import Path
 
 import pytest
 import yaml
+from metrics.tests.test_rcu_scripts import (  # noqa: F401 (fixtures)
+    REPO,
+    STEPS,
+    _add_build_vars,
+    _build_var,
+    _run_step,
+    env,
+    init_env,
+)
 
-REPO = Path(__file__).resolve().parents[4]
 MACRO_DIR = REPO / "cloudbuild/macrobenchmarks"
 CLOUDBUILD = yaml.safe_load((MACRO_DIR / "macrobenchmarks-cloudbuild.yaml").read_text())
-STEPS = {step["id"]: step for step in CLOUDBUILD["steps"]}
 
 pytestmark = pytest.mark.skipif(shutil.which("bash") is None, reason="needs bash")
-
-
-def _stub(path: Path, body: str) -> None:
-    path.write_text(f"#!/usr/bin/env bash\n{body}\n")
-    path.chmod(0o755)
-
-
-def _run_init_variables(tmp_path: Path, **overrides):
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir(exist_ok=True)
-    _stub(
-        bin_dir / "gcloud",
-        'case "$*" in\n'
-        '  "storage buckets describe"*"value(location)"*) echo "US-CENTRAL1" ;;\n'
-        '  "storage buckets describe"*) echo "{}" ;;\n'
-        "esac\n"
-        "exit 0",
-    )
-    build_vars = tmp_path / "build_vars.env"
-    values = {
-        **CLOUDBUILD["substitutions"],
-        "PROJECT_ID": "test-project",
-        "BUILD_ID": "12345678-aaaa-bbbb-cccc-1234567890ab",
-        "BRANCH_NAME": "main",
-        "_INFRA_PREFIX": "pfx",
-        "_ZONE": "us-central1-a",
-        "_GKE_SERVICE_ACCOUNT": "sa@example.com",
-        "_DATASET_PATH": "gs://src-bucket/parquet",
-        "_REQUIREMENTS": "gcsfs",
-        **overrides,
-    }
-    step = STEPS["init-variables"]
-    run_env = {
-        "PATH": f"{bin_dir}:{os.environ['PATH']}",
-        "WORKSPACE_DIR": str(tmp_path),
-        "FAILED_FILE": str(tmp_path / "FAILED"),
-        "BUILD_VARS_FILE": str(build_vars),
-    }
-    for entry in step["env"]:
-        name, template = entry.split("=", 1)
-        m = re.fullmatch(r"\$\{([A-Z0-9_]+)\}", template)
-        assert m, f"unexpected env template: {entry}"
-        run_env[name] = str(values.get(m.group(1), ""))
-
-    proc = subprocess.run(
-        ["bash", step["args"][0]],
-        cwd=REPO,
-        env=run_env,
-        capture_output=True,
-        text=True,
-    )
-    exports = (
-        dict(re.findall(r"^export (\w+)=(.*)$", build_vars.read_text(), re.M))
-        if build_vars.exists()
-        else {}
-    )
-    return proc, exports
 
 
 def test_cloudbuild_declares_and_wires_run_source_default_manual():
@@ -95,14 +43,14 @@ def test_cloudbuild_declares_and_wires_run_source_default_manual():
         ({"_RUN_SOURCE": "scheduled"}, "scheduled"),
     ],
 )
-def test_init_variables_exports_run_source(tmp_path, override, expected):
-    proc, exports = _run_init_variables(tmp_path, **override)
+def test_init_variables_exports_run_source(init_env, override, expected):  # noqa: F811
+    proc, _ = _run_step("init-variables", init_env, **override)
     assert proc.returncode == 0, proc.stdout + proc.stderr
-    assert exports["RUN_SOURCE"] == expected
+    assert _build_var(init_env, "RUN_SOURCE") == expected
 
 
-def test_init_variables_rejects_unknown_run_source(tmp_path):
-    proc, _ = _run_init_variables(tmp_path, _RUN_SOURCE="bogus")
+def test_init_variables_rejects_unknown_run_source(init_env):  # noqa: F811
+    proc, _ = _run_step("init-variables", init_env, _RUN_SOURCE="bogus")
     assert proc.returncode != 0
     assert "_RUN_SOURCE" in proc.stdout + proc.stderr
 
@@ -116,60 +64,22 @@ def test_init_variables_rejects_unknown_run_source(tmp_path):
     ],
 )
 def test_scrape_metrics_routes_manual_runs_under_manual_prefix(
-    tmp_path, run_source, expected_prefix
+    env, tmp_path, run_source, expected_prefix  # noqa: F811
 ):
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
-    _stub(bin_dir / "python3", "exit 0")
-    _stub(bin_dir / "sleep", "exit 0")
-
+    bin_dir = Path(env["PATH"].split(":", 1)[0])
+    (bin_dir / "python3").write_text("#!/usr/bin/env bash\nexit 0\n")
     (tmp_path / "start_time.txt").write_text("2026-11-24T00:00:00Z")
     (tmp_path / "end_time.txt").write_text("2026-11-24T01:00:00Z")
-    build_vars = tmp_path / "build_vars.env"
-    run_source_line = f"export RUN_SOURCE={run_source}\n" if run_source else ""
-    build_vars.write_text(
-        "export BRANCH_NAME=main\n"
-        "export RUN_ID=buildid-12345678\n"
-        "export CLUSTER_NAME=pfx-gke-12345678\n"
-        "export CHECKPOINT_BUCKET=pfx-macrobench-checkpoint-12345678\n"
-        "export DATASET_BUCKET=pfx-macrobench-dataset-12345678\n"
-        "export RESULTS_BUCKET=pfx-macrobench-results\n"
-        "export REGION=us-central1\n"
-        f"{run_source_line}"
-    )
+    extra = {"BRANCH_NAME": "main"}
+    if run_source:
+        extra["RUN_SOURCE"] = run_source
+    _add_build_vars(env, **extra)
 
-    step = STEPS["scrape-metrics"]
-    values = {
-        **CLOUDBUILD["substitutions"],
-        "PROJECT_ID": "test-project",
-        "_ZONE": "us-central1-a",
-        "_DATASET_PATH": "gs://src-bucket/parquet",
-        "_REQUIREMENTS": "gcsfs",
-    }
-    run_env = {
-        "PATH": f"{bin_dir}:{os.environ['PATH']}",
-        "WORKSPACE_DIR": str(tmp_path),
-        "FAILED_FILE": str(tmp_path / "FAILED"),
-        "BUILD_VARS_FILE": str(build_vars),
-    }
-    for entry in step["env"]:
-        name, template = entry.split("=", 1)
-        m = re.fullmatch(r"\$\{([A-Z0-9_]+)\}", template)
-        assert m, f"unexpected env template: {entry}"
-        run_env[name] = str(values.get(m.group(1), ""))
-
-    proc = subprocess.run(
-        ["bash", step["args"][0]],
-        cwd=REPO,
-        env=run_env,
-        capture_output=True,
-        text=True,
-    )
+    proc, _ = _run_step("scrape-metrics", env, _STEPS="100", _CHECKPOINT_INTERVAL="25")
     assert proc.returncode == 0, proc.stdout + proc.stderr
-    exports = dict(re.findall(r"^export (\w+)=(.*)$", build_vars.read_text(), re.M))
-    summary_uri = exports["SUMMARY_URI"]
+    summary_uri = _build_var(env, "SUMMARY_URI")
     assert re.fullmatch(
-        rf"gs://pfx-macrobench-results/{expected_prefix}branch=main/\d{{8}}/buildid-12345678/\d{{8}}-\d{{6}}\.csv",
+        rf"gs://results-bucket/{expected_prefix}branch=main/\d{{8}}/buildid-test/\d{{8}}-\d{{6}}\.csv",
         summary_uri,
     )
 
