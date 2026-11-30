@@ -922,6 +922,10 @@ time.sleep(60)
 
 
 def _mp_run_managed(cmd: list[str], env: dict[str, str], result_file: str) -> None:
+    # The tests send SIGINT as a Ctrl-C stand-in. A pytest started as a background
+    # job of a non-interactive shell (`pytest &`) has SIGINT ignored, and this spawn
+    # child would inherit SIG_IGN and never see it, so restore Python's default.
+    signal.signal(signal.SIGINT, signal.default_int_handler)
     prev_sigterm = signal.getsignal(signal.SIGTERM)
     outcome = "ok"
     try:
