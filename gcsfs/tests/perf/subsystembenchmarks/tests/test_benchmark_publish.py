@@ -147,3 +147,41 @@ def test_schema_has_nodes_column():
     assert nodes_field["type"] == "INTEGER"
     assert "mode" not in nodes_field
     assert "timed run phase" in nodes_field["description"]
+
+
+def test_accelerator_rows_carry_model_and_image(monkeypatch):
+    monkeypatch.setenv(accelerator.DEVICE_ENV, "tpu")
+    monkeypatch.setenv(accelerator.ACCELERATOR_MODEL_ENV, "tpu7x")
+    monkeypatch.setenv(benchmark_publish.IMAGE_ENV, "example.com/ssb@sha256:abc")
+    monkeypatch.delenv(placement.NODES_ENV, raising=False)
+    bench = types.SimpleNamespace(extra_info={})
+
+    benchmark_publish.publish_environment_metadata(bench, world_size=8)
+
+    assert bench.extra_info["accelerator_model"] == "tpu7x"
+    assert bench.extra_info["ssb_image"] == "example.com/ssb@sha256:abc"
+
+
+def test_cpu_rows_keep_main_columns(monkeypatch):
+    monkeypatch.setenv(accelerator.DEVICE_ENV, "cpu")
+    monkeypatch.setenv(benchmark_publish.IMAGE_ENV, "example.com/ssb@sha256:abc")
+    monkeypatch.delenv(placement.NODES_ENV, raising=False)
+    bench = types.SimpleNamespace(extra_info={})
+
+    benchmark_publish.publish_environment_metadata(bench, world_size=8)
+
+    assert "accelerator_model" not in bench.extra_info
+    assert "ssb_image" not in bench.extra_info
+
+
+def test_schema_has_accelerator_model_and_image_columns():
+    root = pathlib.Path(__file__).resolve().parents[5]
+    schema_path = (
+        root / "cloudbuild" / "subsystembenchmarks" / "subsystembenchmarks_schema.json"
+    )
+    fields = {
+        f["name"]: f for f in json.loads(schema_path.read_text())["schema"]["fields"]
+    }
+    for name in ("accelerator_model", "ssb_image"):
+        assert fields[name]["type"] == "STRING"
+        assert "mode" not in fields[name]

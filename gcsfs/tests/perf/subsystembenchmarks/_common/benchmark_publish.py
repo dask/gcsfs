@@ -87,6 +87,12 @@ def publish_environment_metadata(benchmark, *, world_size=None):
             "config_sweep_axes_requested": sweep_axes,
         }
     )
+    # Accelerator rows (GKE pods) also record the accelerator model and image so
+    # BigQuery can tell them apart; CPU VM rows keep main's columns.
+    if accelerator.device_kind() != "cpu" or placement.job_nodes() is not None:
+        benchmark.extra_info["accelerator_model"] = accelerator.model_name()
+        if os.environ.get(IMAGE_ENV):
+            benchmark.extra_info["ssb_image"] = os.environ[IMAGE_ENV]
 
 
 def _timed_phase_nodes(params) -> int:

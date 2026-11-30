@@ -967,6 +967,11 @@ def _force_kill_pids(pids: Sequence[int]) -> None:
             pass
 
 
+# The managed parent may wait the full SIGTERM grace before SIGKILL, then tear
+# down a spawn interpreter; leave generous headroom for loaded CI hosts.
+_PARENT_EXIT_BUDGET_S = launcher._SHUTDOWN_GRACE_S + 30
+
+
 def _spawn_managed_parent(
     tmp_path: pathlib.Path, mode: str
 ) -> tuple[multiprocessing.Process, pathlib.Path, pathlib.Path]:
@@ -983,7 +988,7 @@ def _spawn_managed_parent(
     return parent, pid_file, result_file
 
 
-@pytest.mark.timeout(60)
+@pytest.mark.timeout(120)
 def test_sigterm_to_parent_kills_process_group(tmp_path):
     parent, pid_file, result_file = _spawn_managed_parent(tmp_path, "normal")
     tracked: list[int] = []
@@ -995,7 +1000,7 @@ def test_sigterm_to_parent_kills_process_group(tmp_path):
 
         assert parent.pid is not None
         os.kill(parent.pid, signal.SIGTERM)
-        deadline = time.monotonic() + 15.0
+        deadline = time.monotonic() + _PARENT_EXIT_BUDGET_S
         parent.join(timeout=max(0.0, deadline - time.monotonic()))
         assert not parent.is_alive()
 
@@ -1014,7 +1019,7 @@ def test_sigterm_to_parent_kills_process_group(tmp_path):
         _force_kill_pids(tracked)
 
 
-@pytest.mark.timeout(60)
+@pytest.mark.timeout(120)
 def test_grandchild_ignoring_sigterm_is_killed(tmp_path):
     parent, pid_file, result_file = _spawn_managed_parent(tmp_path, "gc_ignores_term")
     tracked: list[int] = []
@@ -1026,7 +1031,7 @@ def test_grandchild_ignoring_sigterm_is_killed(tmp_path):
 
         assert parent.pid is not None
         os.kill(parent.pid, signal.SIGINT)
-        parent.join(timeout=15)
+        parent.join(timeout=_PARENT_EXIT_BUDGET_S)
         assert not parent.is_alive()
 
         survivors = _wait_pids_gone([leader_pid, gc_pid], timeout=2.0)
@@ -1041,7 +1046,7 @@ def test_grandchild_ignoring_sigterm_is_killed(tmp_path):
         _force_kill_pids(tracked)
 
 
-@pytest.mark.timeout(60)
+@pytest.mark.timeout(120)
 def test_second_interrupt_during_grace_still_kills(tmp_path):
     parent, pid_file, result_file = _spawn_managed_parent(tmp_path, "both_ignore_term")
     tracked: list[int] = []
@@ -1056,7 +1061,7 @@ def test_second_interrupt_during_grace_still_kills(tmp_path):
         time.sleep(1.0)
         os.kill(parent.pid, signal.SIGINT)
 
-        parent.join(timeout=25)
+        parent.join(timeout=_PARENT_EXIT_BUDGET_S)
         assert not parent.is_alive()
 
         survivors = _wait_pids_gone([leader_pid, gc_pid], timeout=2.0)

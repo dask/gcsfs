@@ -19,6 +19,8 @@
       {"name": "machine_type", "type": "STRING", "description": "GCE machine type of the benchmark VM; empty outside GCE."},
       {"name": "world_size", "type": "INTEGER", "description": "Number of distributed ranks participating in the case; 1 for a single-rank case."},
       {"name": "nodes", "type": "INTEGER", "description": "Nodes used by the case's timed run phase (active nodes), not the job size. Set only when run.py --nodes is given (GKE runs); null for CPU VM runs."},
+      {"name": "accelerator_model", "type": "STRING", "description": "Accelerator model of an accelerator (GKE) row, for example NVIDIA H200 or tpu7x (GCSFS_SUBSYSTEM_ACCELERATOR_MODEL, else the device kind). Null for CPU VM runs."},
+      {"name": "ssb_image", "type": "STRING", "description": "Container image (pinned by digest) of the GKE benchmark pod that produced an accelerator row. Null for CPU VM runs."},
       {"name": "gcs_bucket_name", "type": "STRING", "description": "Isolated GCS bucket created for this benchmark case and used for Cloud Monitoring correlation."},
       {"name": "bucket_type", "type": "STRING", "description": "Storage tier of the case bucket: regional, zonal (RAPID), hns, rapid_cache_cold, rapid_cache_warm, standard_rcu_{z,warm,cold} (flat bucket with Rapid Cache Ultra), or hns_rcu_{z,warm,cold} (HNS bucket with Rapid Cache Ultra). For RCU types the suffix is the cache state reads start from: z reads RAPID objects, warm reads STANDARD objects that were each read once before timing, cold reads STANDARD objects never read before."},
       {"name": "benchmark_source_commit_sha", "type": "STRING", "description": "Cloud Build source revision containing the benchmark harness, configuration, and pipeline."},
