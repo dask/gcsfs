@@ -131,7 +131,9 @@ def test_scrape_metrics_uses_the_adk_parser_and_calculator(env, tmp_path):  # no
     assert all("--workload-name adk-genmedia-pipeline" in c for c in calculate)
     assert all("--require-artifact-metrics" in c for c in calculate)
     assert not any("--resume-run" in c for c in calculate)
-    assert _build_var(env, "SUMMARY_URI").startswith("gs://results-bucket/branch=")
+    assert _build_var(env, "SUMMARY_URI").startswith(
+        "gs://results-bucket/manual/branch="
+    )
     (monitoring,) = [c for c in python_calls if "-m metrics.monitoring" in c]
     assert "--checkpoint-bucket ckpt-bucket" in monitoring
     # No dataset bucket exists for the ADK workload, so none is monitored.
