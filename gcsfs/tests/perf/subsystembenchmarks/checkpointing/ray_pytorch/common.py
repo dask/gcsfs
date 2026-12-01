@@ -232,6 +232,8 @@ def run_ray_workers(
     model_cache = cache_root()
     actor_options = dict(accelerator.ray_resources(world_size))
     _init_isolated_ray(world_size)
+    # An actor Ray cannot place stays pending until setup's get times out.
+    accelerator.check_ray_capacity(ray.cluster_resources(), world_size)
     kind = accelerator.device_kind()
     port = find_free_port()
     if kind == "tpu" and world_size > 1:

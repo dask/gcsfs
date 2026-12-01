@@ -255,6 +255,7 @@ def test_ray_tmpdir_is_per_run_and_removed(monkeypatch, tmp_path, tmp_root_mode)
     monkeypatch.setattr(common, "find_free_port", lambda: 29500)
     monkeypatch.setattr(accelerator, "device_kind", lambda: "cuda")
     monkeypatch.setattr(accelerator, "ray_resources", lambda ws: {"num_gpus": 1})
+    monkeypatch.setattr(common.ray, "cluster_resources", lambda: {"GPU": 8.0})
     monkeypatch.setenv(child_env.CHILD_MARKER_ENV, "1")
 
     seen_tmpdirs: list[str] = []
@@ -426,6 +427,7 @@ def test_tpu_bootstrap_calls_ray_init_before_set_tpu_launch_env_and_forwards_ran
         )
 
     monkeypatch.setattr(common.ray, "init", fake_ray_init)
+    monkeypatch.setattr(common.ray, "cluster_resources", lambda: {"TPU": 8.0})
 
     def fake_find_free_port():
         events.append(("find_free_port",))
@@ -533,6 +535,7 @@ def test_tpu_single_rank_skips_set_tpu_launch_env_and_leaves_world_size_unset(
         )
 
     monkeypatch.setattr(common.ray, "init", fake_ray_init)
+    monkeypatch.setattr(common.ray, "cluster_resources", lambda: {"TPU": 8.0})
 
     actor_envs: list[dict[str, str]] = []
 
@@ -583,6 +586,28 @@ def test_run_ray_workers_rejects_world_size_before_ray_init(monkeypatch, kind):
     )
     with pytest.raises(ValueError, match="exceeds 4"):
         common.run_ray_workers(object(), 8, "gs://b/ckpt", object(), run_method="go")
+
+
+@pytest.mark.parametrize("kind", ["cuda", "tpu"])
+def test_run_ray_workers_fails_fast_when_ray_registers_too_few_devices(
+    monkeypatch, kind
+):
+    """A rank Ray cannot place must raise, not wait out setup's 1800 s get."""
+    name = "TPU" if kind == "tpu" else "GPU"
+    monkeypatch.setattr(accelerator, "device_kind", lambda: kind)
+    monkeypatch.setattr(accelerator, "local_device_count", lambda: 8)
+    monkeypatch.setenv(child_env.CHILD_MARKER_ENV, "1")
+    monkeypatch.setattr(common, "_init_isolated_ray", lambda ws: None)
+    monkeypatch.setattr(
+        common.ray, "cluster_resources", lambda: {"CPU": 224.0, name: 4.0}
+    )
+
+    class _NoActors:
+        def options(self, **kwargs):
+            pytest.fail("no actor may start when Ray cannot place every rank")
+
+    with pytest.raises(accelerator.AcceleratorSetupError, match=f"registered 4 {name}"):
+        common.run_ray_workers(_NoActors(), 8, "gs://b/ckpt", object(), run_method="go")
 
 
 def test_isolated_ray_rejects_invalid_tpu_local_world_size(monkeypatch):

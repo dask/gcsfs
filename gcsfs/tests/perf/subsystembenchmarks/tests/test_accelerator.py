@@ -192,6 +192,32 @@ def test_ray_resources_gives_each_accelerator_task_one_device(monkeypatch):
         accelerator.ray_resources(0)
 
 
+@pytest.mark.parametrize("kind, name", [("cuda", "GPU"), ("tpu", "TPU")])
+def test_check_ray_capacity_fails_fast_when_ray_registers_too_few(
+    monkeypatch, kind, name
+):
+    monkeypatch.setenv(accelerator.DEVICES_PER_NODE_ENV, "8")
+    monkeypatch.setenv(accelerator.DEVICE_ENV, kind)
+
+    accelerator.check_ray_capacity({name: 8.0, "CPU": 224.0}, 8)
+    accelerator.check_ray_capacity({name: 4.0}, 4)
+    # One TPU device node per chip (or failed detection) registers fewer
+    # devices than TensorCore ranks: raise instead of leaving actors pending.
+    with pytest.raises(
+        accelerator.AcceleratorSetupError, match=rf"registered 4 {name} .* 8 ranks"
+    ):
+        accelerator.check_ray_capacity({name: 4.0}, 8)
+    with pytest.raises(
+        accelerator.AcceleratorSetupError, match=rf"registered 0 {name}"
+    ):
+        accelerator.check_ray_capacity({"CPU": 224.0}, 1)
+
+
+def test_check_ray_capacity_is_a_no_op_on_cpu(monkeypatch):
+    monkeypatch.delenv(accelerator.DEVICE_ENV, raising=False)
+    accelerator.check_ray_capacity({}, 16)
+
+
 def test_bind_rank_never_writes_env(monkeypatch):
     monkeypatch.setenv(accelerator.DEVICE_ENV, "tpu")
     monkeypatch.setenv(accelerator.CHILD_MARKER_ENV, "1")
