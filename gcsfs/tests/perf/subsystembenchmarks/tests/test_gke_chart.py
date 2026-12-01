@@ -263,7 +263,11 @@ def test_tpu_two_nodes_placement_policy_is_optional():
 @pytest.mark.parametrize(
     ("release", "args", "message"),
     [
-        ("ssb-save-1n-abcd", ("--set", "accelerator=tpu"), "serviceAccount must be set"),
+        (
+            "ssb-save-1n-abcd",
+            ("--set", "accelerator=tpu"),
+            "serviceAccount must be set",
+        ),
         ("a" * 21, _tpu(), "<= 20 characters"),
         ("ssb-save-1n-abcd", _tpu("--set", "tpu.priority=high"), "tpu.priority"),
         ("ssb-save-1n-abcd", _tpu("--set", "tpu.durationMinutes=0"), "[1, 180]"),
@@ -528,7 +532,10 @@ def test_launcher_has_no_probe_or_fallback_paths():
     assert 'git -C "$dest" fetch origin' not in text
     assert '[[ "$RUN_RC" -eq 0 ]]' not in text
     assert "[[ -f /results/results.csv ]]" in text
-    assert "run_forwarding_signals python3 -m gcsfs.tests.perf.subsystembenchmarks.run" in text
+    assert (
+        "run_forwarding_signals python3 -m gcsfs.tests.perf.subsystembenchmarks.run"
+        in text
+    )
     assert "export COMMIT_SHA\n" in text
     assert "export GCSFS_SUBSYSTEM_REQUIREMENTS_RESOLVED\n" in text
 
@@ -898,9 +905,20 @@ def test_run_gke_expands_short_sha_and_accepts_fetchable_commit(tmp_path):
     args = [a for a in _GPU_ARGS]
     args[args.index("--commit") + 1] = head[:8]
     proc = subprocess.run(
-        ["bash", _RUN_GKE, *args, "--group", "dataloading/webdataset",
-         "--repo", _REPO_ROOT, "--dry-run"],
-        env=env, capture_output=True, text=True, timeout=120,
+        [
+            "bash",
+            _RUN_GKE,
+            *args,
+            "--group",
+            "dataloading/webdataset",
+            "--repo",
+            _REPO_ROOT,
+            "--dry-run",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
     )
     assert proc.returncode == 0, proc.stdout + proc.stderr
     ((_, values),) = _dry_run_releases(proc.stdout)
@@ -917,9 +935,19 @@ def test_run_gke_rejects_commit_not_fetchable_from_repo(tmp_path):
     args = [a for a in _GPU_ARGS]
     args[args.index("--commit") + 1] = head
     proc = subprocess.run(
-        ["bash", _RUN_GKE, *args, "--group", "dataloading/webdataset",
-         "--repo", str(empty)],
-        env=env, capture_output=True, text=True, timeout=120,
+        [
+            "bash",
+            _RUN_GKE,
+            *args,
+            "--group",
+            "dataloading/webdataset",
+            "--repo",
+            str(empty),
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
     )
     assert proc.returncode == 2, proc.stdout + proc.stderr
     assert f"cannot fetch --commit {head}" in proc.stderr
@@ -1301,7 +1329,15 @@ def test_run_gke_clamps_poll_interval_outside_tests(tmp_path):
     args[args.index("--commit") + 1] = _git_out("-C", _REPO_ROOT, "rev-parse", "HEAD")
     started = time.time()
     proc = subprocess.run(
-        ["bash", _RUN_GKE, *args, "--repo", _REPO_ROOT, "--group", "dataloading/webdataset"],
+        [
+            "bash",
+            _RUN_GKE,
+            *args,
+            "--repo",
+            _REPO_ROOT,
+            "--group",
+            "dataloading/webdataset",
+        ],
         env=env,
         capture_output=True,
         text=True,
@@ -1336,7 +1372,9 @@ def _wait_for(tmp_path, predicate, what):
 def _uninstalls_done(tmp_path):
     log = tmp_path / "state" / "uninstalls.log"
     lines = log.read_text().splitlines() if log.exists() else []
-    return sorted(line.split()[1] for line in lines if line.startswith("uninstall-done"))
+    return sorted(
+        line.split()[1] for line in lines if line.startswith("uninstall-done")
+    )
 
 
 @pytest.mark.parametrize(
@@ -1355,7 +1393,11 @@ def test_run_gke_second_signal_during_cleanup_still_uninstalls_everything(
         SSB_POLL_SECONDS="0.2",
         STUB_LOGS_SLEEP="2",
     )
-    send = (lambda: os.killpg(proc.pid, sig)) if to_group else (lambda: proc.send_signal(sig))
+    send = (
+        (lambda: os.killpg(proc.pid, sig))
+        if to_group
+        else (lambda: proc.send_signal(sig))
+    )
     _wait_for(tmp_path, lambda c: any(" get jobset " in x for x in c), "polled")
     send()
     _wait_for(tmp_path, lambda c: any(" logs " in x for x in c), "dumped logs")
@@ -1376,7 +1418,11 @@ def test_run_gke_retries_release_whose_uninstall_was_interrupted(tmp_path):
         STUB_UNINSTALL_SLEEP="2",
     )
     log = tmp_path / "state" / "uninstalls.log"
-    _wait_for(tmp_path, lambda c: log.exists() and "uninstall-start" in log.read_text(), "uninstalled")
+    _wait_for(
+        tmp_path,
+        lambda c: log.exists() and "uninstall-start" in log.read_text(),
+        "uninstalled",
+    )
     os.killpg(proc.pid, signal.SIGINT)
     proc.communicate(timeout=60)
     assert proc.returncode == 130
