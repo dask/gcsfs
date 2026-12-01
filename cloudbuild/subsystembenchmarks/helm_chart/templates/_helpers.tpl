@@ -14,8 +14,8 @@
   {{- if gt (len .Release.Name) 20 -}}
     {{- fail (printf "TPU JobSet release name must be <= 20 characters (got %d: %q)" (len .Release.Name) .Release.Name) -}}
   {{- end -}}
-  {{- if not .Values.tpu.serviceAccount -}}
-    {{- fail "tpu.serviceAccount must be set when accelerator=tpu" -}}
+  {{- if not .Values.serviceAccount -}}
+    {{- fail "serviceAccount must be set when accelerator=tpu" -}}
   {{- end -}}
   {{- $prio := toString .Values.tpu.priority -}}
   {{- if not (has $prio (list "medium" "low" "very-low")) -}}

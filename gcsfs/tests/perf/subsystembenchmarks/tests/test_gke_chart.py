@@ -76,7 +76,7 @@ def _env(docs):
 
 
 def _tpu(*args):
-    return ("--set", "accelerator=tpu", "--set", "tpu.serviceAccount=ssb-ksa", *args)
+    return ("--set", "accelerator=tpu", "--set", "serviceAccount=ssb-ksa", *args)
 
 
 @needs_helm
@@ -88,7 +88,12 @@ def test_helm_lint_passes():
 
 @needs_helm
 @pytest.mark.parametrize("nodes", (1, 2))
-def test_gpu_pod_matches_a3_ultra_gib_prototype(nodes):
+def test_gpu_pod_uses_workload_identity_and_dra_rdma(nodes):
+    """Pod networking keeps Workload Identity; RDMA NICs come from a DRA claim.
+
+    The node's NCCL and the image's gIB plugin are used as-is (live NCCL_DEBUG
+    on A3 Ultra), so the pod needs neither privilege nor a gIB installer.
+    """
     docs = _render_ok(f"ssb-save-{nodes}n-abcd", "--set", f"nodes={nodes}")
     assert set(docs) == {"JobSet", "ConfigMap"}  # JobSet creates its own Service
     job = _job(docs)
@@ -101,9 +106,10 @@ def test_gpu_pod_matches_a3_ultra_gib_prototype(nodes):
         "kubectl.kubernetes.io/default-container": "workload"
     }
     spec = pod["spec"]
-    assert spec["hostNetwork"] is True
-    assert spec["dnsPolicy"] == "ClusterFirstWithHostNet"
     for absent in (
+        "hostNetwork",
+        "dnsPolicy",
+        "initContainers",
         "serviceAccountName",
         "subdomain",
         "affinity",
@@ -111,18 +117,15 @@ def test_gpu_pod_matches_a3_ultra_gib_prototype(nodes):
         "priorityClassName",
     ):
         assert absent not in spec, absent
+    assert spec["resourceClaims"] == [
+        {"name": "rdma", "resourceClaimTemplateName": "default-rdma"}
+    ]
     assert spec["tolerations"] == [
         {"key": "nvidia.com/gpu", "operator": "Exists"},
         {"key": "cloud.google.com/impending-node-termination", "operator": "Exists"},
     ]
-    (init,) = spec["initContainers"]
-    assert init["image"] == _GIB_IMAGE
-    assert "/scripts/container_entry.sh install --install-nccl" in init["args"][0]
-    assert init["volumeMounts"] == [
-        {"name": "gib", "mountPath": "/target/usr/local/gib"}
-    ]
     volumes = {v["name"]: v for v in spec["volumes"]}
-    assert volumes["gib"] == {"name": "gib", "emptyDir": {}}
+    assert "gib" not in volumes
     assert volumes["shared-memory"]["emptyDir"] == {
         "medium": "Memory",
         "sizeLimit": "250Gi",
@@ -130,12 +133,13 @@ def test_gpu_pod_matches_a3_ultra_gib_prototype(nodes):
 
     container = _container(docs)
     assert container["image"] == _GPU_IMAGE
-    assert container["securityContext"] == {"privileged": True}
+    assert "securityContext" not in container
     assert container["resources"] == {
         "requests": {"nvidia.com/gpu": 8},
         "limits": {"nvidia.com/gpu": 8},
+        "claims": [{"name": "rdma"}],
     }
-    assert {"name": "gib", "mountPath": "/usr/local/gib"} in container["volumeMounts"]
+    assert all(m["name"] != "gib" for m in container["volumeMounts"])
     env = _env(docs)
     expected = {
         "GCSFS_SUBSYSTEM_ACCELERATOR": "gpu",
@@ -144,25 +148,40 @@ def test_gpu_pod_matches_a3_ultra_gib_prototype(nodes):
         "GCSFS_SUBSYSTEM_NODES": str(nodes),
         "MACHINE_TYPE": "a3-ultragpu-8g",
         "GLOO_SOCKET_IFNAME": "eth0",
-        "NCCL_PLUGIN_PATH": "/usr/local/gib/lib64:/usr/local/nvidia/lib64",
-        "NCCL_INIT_SCRIPT": "/usr/local/gib/scripts/set_nccl_env.sh",
-        "NCCL_SOCKET_IFNAME": "eth0,eth1",
-        "NCCL_TUNER_CONFIG_PATH": "/usr/local/gib/configs/tuner_config_a3u.txtpb",
         "NCCL_DEBUG": "WARN",
         "SSB_IMAGE": _GPU_IMAGE,
     }
     assert {k: env.get(k) for k in expected} == expected
     for absent in (
+        "NCCL_PLUGIN_PATH",
+        "NCCL_INIT_SCRIPT",
+        "NCCL_SOCKET_IFNAME",
+        "NCCL_TUNER_CONFIG_PATH",
         "NCCL_SOCKET_FAMILY",
         "GCSFS_SUBSYSTEM_RDZV_PORT",
         "SSB_TPU_TOPOLOGY",
-        "SSB_MACHINE_TYPE_DEFAULT",
     ):
         assert absent not in env, absent
     assert env["GCSFS_SUBSYSTEM_LEADER_ADDR"] == (
         f"ssb-save-{nodes}n-abcd-workload-0-0.ssb-save-{nodes}n-abcd."
         "default.svc.cluster.local"
     )
+
+
+@needs_helm
+def test_gpu_service_account_and_rdma_claim_template_are_configurable():
+    docs = _render_ok(
+        "ssb-save-1n-abcd",
+        "--set",
+        "serviceAccount=bench-ksa",
+        "--set",
+        "gpu.rdmaClaimTemplate=team-rdma",
+    )
+    spec = _pod(docs)["spec"]
+    assert spec["serviceAccountName"] == "bench-ksa"
+    assert spec["resourceClaims"] == [
+        {"name": "rdma", "resourceClaimTemplateName": "team-rdma"}
+    ]
 
 
 @needs_helm
@@ -193,7 +212,13 @@ def test_tpu_one_node_pod_spec():
     # Pod priority matches the declared Kueue priority (otherwise the cluster's
     # global default, medium, applies to the pods).
     assert spec["priorityClassName"] == "low"
-    for absent in ("hostNetwork", "dnsPolicy", "initContainers", "affinity"):
+    for absent in (
+        "hostNetwork",
+        "dnsPolicy",
+        "initContainers",
+        "affinity",
+        "resourceClaims",
+    ):
         assert absent not in spec, absent
     assert spec["nodeSelector"] == {
         "cloud.google.com/gke-tpu-accelerator": "tpu7x",
@@ -238,7 +263,7 @@ def test_tpu_two_nodes_placement_policy_is_optional():
 @pytest.mark.parametrize(
     ("release", "args", "message"),
     [
-        ("ssb-save-1n-abcd", ("--set", "accelerator=tpu"), "tpu.serviceAccount"),
+        ("ssb-save-1n-abcd", ("--set", "accelerator=tpu"), "serviceAccount must be set"),
         ("a" * 21, _tpu(), "<= 20 characters"),
         ("ssb-save-1n-abcd", _tpu("--set", "tpu.priority=high"), "tpu.priority"),
         ("ssb-save-1n-abcd", _tpu("--set", "tpu.durationMinutes=0"), "[1, 180]"),
@@ -322,6 +347,8 @@ def test_chart_defaults_to_upstream_gcsfs_repo():
     for knob in ("rdzvPort", "network", "pinZone"):
         assert knob not in values, knob
     assert "coresPerChip" not in values["tpu"]
+    assert "serviceAccount" not in values["tpu"]
+    assert "gibImage" not in values["gpu"]
     assert not os.path.exists(os.path.join(_CHART_DIR, "templates", "service.yaml"))
 
 
@@ -386,30 +413,27 @@ exec "{sys.executable}" "$@"
     assert "tpu_node_rank=1" in proc.stdout
 
 
-def test_launcher_gpu_sources_gib_env_before_python(tmp_path):
+def test_launcher_gpu_leaves_nccl_env_to_node_and_image(tmp_path):
+    """NCCL comes from the node (/usr/local/nvidia) and the image's gcp plugins."""
     seen = tmp_path / "seen.txt"
-    init_script = tmp_path / "set_nccl_env.sh"
-    init_script.write_text('export NCCL_CONF_FILE="/usr/local/gib/scripts/nccl.conf"\n')
     bin_dir = _fake_bin(
         tmp_path,
         "python3",
-        f'echo "LD=$LD_LIBRARY_PATH CONF=$NCCL_CONF_FILE" > "{seen}"\nexit 3\n',
+        f'echo "LD=${{LD_LIBRARY_PATH-unset}} CONF=${{NCCL_CONF_FILE-unset}}" > "{seen}"\nexit 3\n',
     )
     env = dict(
         os.environ,
         PATH=f"{bin_dir}:{os.environ['PATH']}",
         GCSFS_SUBSYSTEM_ACCELERATOR="gpu",
-        NCCL_INIT_SCRIPT=str(init_script),
-        NCCL_PLUGIN_PATH="/usr/local/gib/lib64:/usr/local/nvidia/lib64",
         LD_LIBRARY_PATH="/opt/image/lib",
     )
+    env.pop("NCCL_CONF_FILE", None)
     proc = subprocess.run(["bash", _LAUNCHER], env=env, capture_output=True, text=True)
     assert proc.returncode == 3, proc.stdout + proc.stderr
-    assert seen.read_text().strip() == (
-        "LD=/usr/local/nvidia/lib:/usr/local/nvidia/lib64:/usr/local/gib/lib64:"
-        "/usr/local/nvidia/lib64:/opt/image/lib "
-        "CONF=/usr/local/gib/scripts/nccl.conf"
-    )
+    assert seen.read_text().strip() == "LD=/opt/image/lib CONF=unset"
+    text = open(_LAUNCHER).read()
+    for gone in ("NCCL_INIT_SCRIPT", "NCCL_PLUGIN_PATH", "/usr/local/gib"):
+        assert gone not in text, gone
 
 
 def test_launcher_rejects_unknown_accelerator(tmp_path):
@@ -726,7 +750,7 @@ def test_run_gke_gpu_plans_one_release_per_node_count(tmp_path):
         assert values["accelerator"] == "gpu"
         assert values["buildId"] == "build-1"
         assert values["activeDeadlineSeconds"] == "84600"
-        assert "tpu.serviceAccount" not in values
+        assert "serviceAccount" not in values
     list_args = (tmp_path / "state" / "list_args.txt").read_text().split()
     assert "--list-cases" in list_args
     assert "--list-node-counts" not in list_args
@@ -759,8 +783,25 @@ def test_run_gke_tpu_batches_cases_under_queue_limit(
     assert [v["nodes"] for _, v in releases][-1] == "2"
     for name, values in releases:
         assert len(name) == 20, name
-        assert values["tpu.serviceAccount"] == "ssb-ksa"
+        assert values["serviceAccount"] == "ssb-ksa"
         assert "tpu.multiNodePlacementPolicy" not in values
+
+
+def test_run_gke_forwards_service_account_for_gpu(tmp_path):
+    proc, _ = _run_gke(
+        tmp_path,
+        [
+            *_GPU_ARGS,
+            "--group",
+            "dataloading/webdataset",
+            "--service-account",
+            "bench-ksa",
+            "--dry-run",
+        ],
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    ((_, values),) = _dry_run_releases(proc.stdout)
+    assert values["serviceAccount"] == "bench-ksa"
 
 
 def test_run_gke_tpu_placement_policy_only_on_multi_node(tmp_path):

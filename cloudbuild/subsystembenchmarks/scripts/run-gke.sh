@@ -18,7 +18,8 @@ Required:
   --zone ZONE               GCE zone for zonal/cache buckets and zone pinning
   --group GROUP             Subsystem benchmark group, e.g. checkpointing/pytorch_save
   --results-uri URI         GCS URI prefix for uploaded results
-  --service-account KSA     Kubernetes service account for TPU pods (TPU only)
+  --service-account KSA     Kubernetes service account for the pods (Workload Identity);
+                            required on TPU, GPU defaults to the namespace's default
 
 Optional:
   --namespace NS            Kubernetes namespace (default: default)
@@ -349,9 +350,11 @@ build_helm_cmd() {
     --set-string "gcsfsRepo=$(helm_escape "${GCSFS_REPO}")"
     --set-string "gcsfsCommit=$(helm_escape "${GCSFS_COMMIT}")"
   )
+  if [[ -n "$SERVICE_ACCOUNT" ]]; then
+    HELM_CMD+=(--set-string "serviceAccount=$(helm_escape "${SERVICE_ACCOUNT}")")
+  fi
   if [[ "$ACCELERATOR" == "tpu" ]]; then
     HELM_CMD+=(
-      --set-string "tpu.serviceAccount=$(helm_escape "${SERVICE_ACCOUNT}")"
       --set-string "tpu.priority=$(helm_escape "${TPU_PRIORITY}")"
       --set "tpu.durationMinutes=${TPU_DURATION}"
     )

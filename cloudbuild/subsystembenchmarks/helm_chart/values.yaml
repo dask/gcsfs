@@ -23,6 +23,9 @@ gcsfsRepo: "https://github.com/fsspec/gcsfs.git"
 gcsfsCommit: "main"
 # Optional Kueue LocalQueue (kueue.x-k8s.io/queue-name).
 kueueQueue: ""
+# Kubernetes service account the pods run as (Workload Identity). Required on
+# TPU; on GPU an empty value uses the namespace's default service account.
+serviceAccount: ""
 # Job activeDeadlineSeconds; run-gke.sh passes the remaining build deadline.
 activeDeadlineSeconds: 14400
 
@@ -34,11 +37,11 @@ gpu:
   acceleratorModel: "NVIDIA H200"
   machineType: "a3-ultragpu-8g"
   shmSize: "250Gi"
-  gibImage: "us-docker.pkg.dev/gce-ai-infra/gpudirect-gib/nccl-plugin-gib:v1.1.1@sha256:cbfa66be797501a877e7e5a0222a8a778b5a297ef85ebda3ab3be15f1fbc06df"
+  # DRA ResourceClaimTemplate that grants the node's RDMA NICs (GKE creates
+  # default-rdma for accelerator network profile auto).
+  rdmaClaimTemplate: "default-rdma"
 
 tpu:
-  # Kubernetes service account for TPU pods (Workload Identity); required.
-  serviceAccount: ""
   accelerator: "tpu7x"
   machineType: "tpu7x-standard-4t"
   chipsPerNode: 4

@@ -139,18 +139,6 @@ case "${GCSFS_SUBSYSTEM_ACCELERATOR:-}" in
     ;;
 esac
 
-if [[ "$DEVICE_FLAG" == "cuda" ]]; then
-  # A3 Ultra gIB setup, as in the public gpu-recipes a3ultra launcher. Must run
-  # before any process loads NCCL: set_nccl_env.sh selects NCCL_NET=gIB, which
-  # needs the plugin's libnccl ahead of the image's on LD_LIBRARY_PATH.
-  # shellcheck source=/dev/null
-  source "${NCCL_INIT_SCRIPT}"
-  if [[ -f /usr/local/gib/configs/guest_config.txtpb ]]; then
-    export NCCL_SHIMNET_GUEST_CONFIG_CHECKER_CONFIG_FILE=/usr/local/gib/configs/guest_config.txtpb
-  fi
-  export LD_LIBRARY_PATH="/usr/local/nvidia/lib:/usr/local/nvidia/lib64:${NCCL_PLUGIN_PATH}${LD_LIBRARY_PATH:+:${LD_LIBRARY_PATH}}"
-fi
-
 if [[ -n "${SSB_RESULTS_URI:-}" ]] && [[ -z "${SSB_RESULTS_BRANCH:-}" || -z "${SSB_RUN_ID:-}" ]]; then
   echo "ERROR: SSB_RESULTS_BRANCH and SSB_RUN_ID must be set when SSB_RESULTS_URI is set" >&2
   exit 1
