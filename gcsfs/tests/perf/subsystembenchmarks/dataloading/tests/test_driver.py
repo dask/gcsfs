@@ -1,3 +1,4 @@
+import datetime
 import math
 import sys
 import types
@@ -290,22 +291,52 @@ def test_worker_main_single_rank_runs_the_entry(tmp_path, entry_calls):
     assert read_result(str(result_file)) == ([1.5], [20], 0.25, 0.5)
 
 
-def test_worker_main_distributed_uses_gloo_barrier_and_gather(
-    tmp_path, monkeypatch, entry_calls
+@pytest.mark.parametrize("distributed", [False, True], ids=["single", "torchrun"])
+def test_worker_main_spawns_dataloader_workers(
+    tmp_path, monkeypatch, entry_calls, distributed
 ):
+    """A rank process holds gloo threads or CUDA/libtpu state, so the loaders its
+    entry builds must not fork() it, even when cpu_only pins it to CPU."""
+    import multiprocessing
+
     from gcsfs.tests.perf.subsystembenchmarks.dataloading import _worker
 
-    events = []
-    rank1_result = ([(1.0, 4.0, 5)], 0.9, 2.0)
+    if distributed:
+        _install_fake_dist(monkeypatch, [])
+    start_methods = []
+    record = _worker_entries.record
+
+    def record_start_method(*args):
+        start_methods.append(multiprocessing.get_start_method())
+        return record(*args)
+
+    monkeypatch.setattr(_worker_entries, "record", record_start_method)
+    previous = multiprocessing.get_start_method()
+    multiprocessing.set_start_method("fork", force=True)
+    try:
+        args, _ = _worker_args(
+            tmp_path,
+            RecordParams(world_size=2 if distributed else 1),
+            distributed=distributed,
+        )
+        _worker.main(args)
+    finally:
+        multiprocessing.set_start_method(previous, force=True)
+
+    assert start_methods == ["spawn"]
+
+
+def _install_fake_dist(monkeypatch, events, rank1_result=None, *, rank=0):
+    """Stand-in ``torch.distributed`` for a 2-rank worker."""
     fake_dist = types.SimpleNamespace(
-        init_process_group=lambda **kw: events.append(("init", kw["backend"])),
-        get_rank=lambda: 0,
+        init_process_group=lambda **kw: events.append(("init", kw)),
+        get_rank=lambda: rank,
         get_world_size=lambda: 2,
         barrier=lambda: events.append(("barrier",)),
         gather_object=lambda obj, out, dst=0: (
             events.append(("gather", dst)),
-            out.__setitem__(0, obj),
-            out.__setitem__(1, rank1_result),
+            out.__setitem__(0, obj) if out is not None else None,
+            out.__setitem__(1, rank1_result or obj) if out is not None else None,
         ),
         destroy_process_group=lambda: events.append(("destroy",)),
     )
@@ -313,12 +344,90 @@ def test_worker_main_distributed_uses_gloo_barrier_and_gather(
         sys.modules, "torch", types.SimpleNamespace(distributed=fake_dist)
     )
     monkeypatch.setitem(sys.modules, "torch.distributed", fake_dist)
+
+
+def test_worker_main_distributed_uses_gloo_barrier_and_gather(
+    tmp_path, monkeypatch, entry_calls
+):
+    from gcsfs.tests.perf.subsystembenchmarks.dataloading import _worker
+
+    events = []
+    rank1_result = ([(1.0, 4.0, 5)], 0.9, 2.0)
+    _install_fake_dist(monkeypatch, events, rank1_result)
     params = RecordParams(world_size=2, rounds=1, batch_size=10)
     args, result_file = _worker_args(tmp_path, params, distributed=True)
 
     _worker.main(args)
 
     assert [call[:2] for call in entry_calls] == [(0, 2)]
-    assert events == [("init", "gloo"), ("barrier",), ("gather", 0), ("destroy",)]
+    init_kwargs = {
+        "backend": "gloo",
+        "timeout": datetime.timedelta(seconds=driver.ROUND_BARRIER_TIMEOUT_SECONDS),
+    }
+    assert events == [
+        ("init", init_kwargs),
+        ("barrier",),
+        ("gather", 0),
+        ("destroy",),
+    ]
     # Rank 0 spans 10.0-11.5 with first batch at 10.25; rank 1 spans 1.0-4.0.
     assert read_result(str(result_file)) == ([10.5], [15], 9.25, 2.0)
+
+
+def test_read_worker_spec_rejects_dataclass_instance(tmp_path):
+    import json
+
+    spec_file = tmp_path / "spec.json"
+    spec_file.write_text(
+        json.dumps(
+            {
+                "prefix": "file:///data",
+                "params_cls": (f"{_worker_entries.__name__}:RECORD_PARAMS_INSTANCE"),
+                "params": {},
+                "extra": {},
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    with pytest.raises(TypeError, match="is not a dataclass"):
+        driver.read_worker_spec(str(spec_file))
+
+
+def test_worker_main_distributed_non_zero_rank_skips_result_file(
+    tmp_path, monkeypatch, entry_calls
+):
+    from gcsfs.tests.perf.subsystembenchmarks.dataloading import _worker
+
+    events = []
+    _install_fake_dist(monkeypatch, events, rank=1)
+    args, result_file = _worker_args(
+        tmp_path, RecordParams(world_size=2, rounds=1, batch_size=10), distributed=True
+    )
+
+    _worker.main(args)
+
+    assert [call[:2] for call in entry_calls] == [(1, 2)]
+    assert not result_file.exists()
+    assert events[-2:] == [("gather", 0), ("destroy",)]
+
+
+def test_worker_main_distributed_destroys_group_on_entry_error(tmp_path, monkeypatch):
+    from gcsfs.tests.perf.subsystembenchmarks.dataloading import _worker
+
+    events = []
+    _install_fake_dist(monkeypatch, events, rank=0)
+
+    def boom(*_args):
+        raise RuntimeError("rank failed")
+
+    monkeypatch.setattr(_worker_entries, "record", boom)
+    args, result_file = _worker_args(
+        tmp_path, RecordParams(world_size=2, rounds=1, batch_size=10), distributed=True
+    )
+
+    with pytest.raises(RuntimeError, match="rank failed"):
+        _worker.main(args)
+
+    assert not result_file.exists()
+    assert events[-1] == ("destroy",)

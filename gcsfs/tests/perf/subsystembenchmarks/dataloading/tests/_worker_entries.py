@@ -23,6 +23,9 @@ class RecordParams:
         return self.rounds * self.batch_size
 
 
+RECORD_PARAMS_INSTANCE = RecordParams()
+
+
 def record(rank, world_size, prefix, params, barrier, extra):
     """Record the call, wait at the round barrier, and return fixed rank metrics."""
     calls.append((rank, world_size, prefix, params, barrier, extra))

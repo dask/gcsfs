@@ -39,20 +39,12 @@ def on_cpu(monkeypatch):
 
 @pytest.fixture
 def on_gpu(monkeypatch):
-    def configure(device_count):
-        monkeypatch.setattr(accelerator, "device_kind", lambda: "cuda")
-        monkeypatch.setattr(accelerator, "local_device_count", lambda: device_count)
-
-    return configure
+    monkeypatch.setattr(accelerator, "device_kind", lambda: "cuda")
 
 
 @pytest.fixture
 def on_tpu(monkeypatch):
-    def configure(device_count):
-        monkeypatch.setattr(accelerator, "device_kind", lambda: "tpu")
-        monkeypatch.setattr(accelerator, "local_device_count", lambda: device_count)
-
-    return configure
+    monkeypatch.setattr(accelerator, "device_kind", lambda: "tpu")
 
 
 def test_rank_device_is_none_on_cpu(on_cpu):
@@ -131,7 +123,6 @@ def test_feed_returns_loader_unchanged_on_cpu(on_cpu):
 
 
 def test_feed_moves_batches_and_synchronizes_once_per_pass(on_gpu, sync_calls):
-    on_gpu(8)
     feed = device_lib.feed([{"label": torch.tensor([1])}] * 3, FAKE_GPU)
 
     first = list(feed)
@@ -142,7 +133,6 @@ def test_feed_moves_batches_and_synchronizes_once_per_pass(on_gpu, sync_calls):
 
 
 def test_feed_wraps_with_loader_worker_env_and_syncs_on_tpu(on_tpu, sync_calls):
-    on_tpu(8)
     env_inside = []
 
     class _Loader:
@@ -160,7 +150,6 @@ def test_feed_wraps_with_loader_worker_env_and_syncs_on_tpu(on_tpu, sync_calls):
 
 
 def test_feed_sets_worker_env_on_tpu_even_without_device(on_tpu, sync_calls):
-    on_tpu(8)
     env_inside = []
 
     class _Loader:
@@ -176,13 +165,11 @@ def test_feed_sets_worker_env_on_tpu_even_without_device(on_tpu, sync_calls):
 
 
 def test_feed_synchronizes_when_a_pass_yields_no_batches(on_gpu, sync_calls):
-    on_gpu(8)
     assert list(device_lib.feed([], FAKE_GPU)) == []
     assert sync_calls == [FAKE_GPU]
 
 
 def test_feed_synchronizes_when_iterator_is_closed_early(on_gpu, sync_calls):
-    on_gpu(8)
     iterator = iter(device_lib.feed([{"label": torch.tensor([1])}] * 3, FAKE_GPU))
 
     next(iterator)
@@ -197,7 +184,6 @@ def test_rounds_stopped_at_a_target_synchronize_before_their_end_timestamp(
 ):
     """measure_epochs breaks at the target; the feed must sync before the end
     timestamp (CPython closes the abandoned generator at the break)."""
-    on_gpu(8)
     clock = itertools.count()
     synced_at = []
     monkeypatch.setattr(dl_driver, "timestamp", lambda: next(clock))
@@ -216,7 +202,10 @@ def test_rounds_stopped_at_a_target_synchronize_before_their_end_timestamp(
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a CUDA GPU")
 def test_feed_delivers_tensors_to_a_real_gpu(monkeypatch):
+    # The device is explicit (run.py --device); nothing probes the host.
+    monkeypatch.setenv(accelerator.DEVICE_ENV, "cuda")
     monkeypatch.setenv(accelerator.CHILD_MARKER_ENV, "1")
     device = device_lib.rank_device(0)
+    assert device is not None and device.type == "cuda"
     batches = list(device_lib.feed([{"label": torch.arange(4)}], device))
     assert batches[0]["label"].device == device

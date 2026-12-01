@@ -1,4 +1,4 @@
-"""WebDataset read driver wiring for CPU/GPU delivery."""
+"""WebDataset read driver wiring for CPU/GPU/TPU delivery."""
 
 import json
 import os
@@ -177,7 +177,8 @@ def test_run_rank_epochs_on_cpu_neither_pins_nor_synchronizes(
 
 @pytest.mark.parametrize("kind", ["cuda", "tpu"])
 @pytest.mark.parametrize("decode", [False, True])
-def test_split_run_launches_undecoded_ranks_on_cpu(prefix, monkeypatch, decode, kind):
+def test_split_run_launches_undecoded_ranks_on_cpu(monkeypatch, decode, kind):
+    prefix = "file:///unused/"
     monkeypatch.setattr(accelerator, "device_kind", lambda: kind)
     seen = []
 
@@ -202,10 +203,16 @@ def test_split_run_launches_undecoded_ranks_on_cpu(prefix, monkeypatch, decode, 
 
 
 @pytest.mark.parametrize("kind", ["cuda", "tpu"])
+@pytest.mark.parametrize(
+    "split_by_node, world_size",
+    [(False, 4), (True, 1)],
+    ids=["nosplit-ws4", "split-ws1"],
+)
 def test_accelerator_single_rank_decoded_isolates_in_subprocess(
-    prefix, monkeypatch, kind
+    monkeypatch, kind, split_by_node, world_size
 ):
-    """Single-rank decoded on CUDA or TPU must isolate outside pytest parent."""
+    """Single-rank decoded on CUDA or TPU isolates outside parent without torchrun."""
+    prefix = "file:///unused/"
     monkeypatch.setattr(accelerator, "device_kind", lambda: kind)
     parent_binds = []
     monkeypatch.setattr(
@@ -216,6 +223,11 @@ def test_accelerator_single_rank_decoded_isolates_in_subprocess(
         "run_rank_epochs",
         lambda *a, **kw: pytest.fail(f"{kind} single-rank must not run in-process"),
     )
+    monkeypatch.setattr(
+        driver,
+        "run_rank_epochs_distributed",
+        lambda *a, **kw: pytest.fail("single-rank must not launch torchrun"),
+    )
     isolated = []
 
     def fake_isolated(entry, pfx, params, *, extra=None, cpu_only=False):
@@ -225,7 +237,9 @@ def test_accelerator_single_rank_decoded_isolates_in_subprocess(
         return ([0.1], [_FILES * _ROWS], 0.05, 0.01)
 
     monkeypatch.setattr(driver, "run_single_rank_isolated", fake_isolated)
-    params = _params(split_by_node=False, world_size=4, decode=True, rounds=1)
+    params = _params(
+        split_by_node=split_by_node, world_size=world_size, decode=True, rounds=1
+    )
     assert params.host_only() is False
     res = driver.WebDatasetReadDriver().run_read(
         prefix, params, {"sample_count": _FILES * _ROWS}
@@ -237,7 +251,7 @@ def test_accelerator_single_rank_decoded_isolates_in_subprocess(
             driver.worker_entry,
             prefix,
             1,
-            False,
+            split_by_node,
             {"cache_root": None, "sample_count": _FILES * _ROWS},
             False,
         )
@@ -341,7 +355,9 @@ def test_wds_host_only_launches_cpu_only(prefix, monkeypatch):
 
 
 def test_wds_host_only_listed_on_4_chip_tpu():
-    """B6: decode=False ws=8 cases need 0 TPU chips and appear on a 4-chip TPU host."""
+    """decode=False ws=8 cases need 0 TPU chips and appear on a 4-chip TPU host."""
+    from gcsfs.tests.perf.subsystembenchmarks._common import placement
+
     repo_root = Path(__file__).resolve().parents[8]
     run_script = (
         repo_root / "gcsfs" / "tests" / "perf" / "subsystembenchmarks" / "run.py"
@@ -361,6 +377,7 @@ def test_wds_host_only_listed_on_4_chip_tpu():
         "GCSFS_SUBSYSTEM_SWEEP_AXES",
         "GCSFS_SUBSYSTEM_CONFIG",
         "GCSFS_BENCHMARK_FILTER",
+        "GCSFS_SUBSYSTEM_BUCKET_TYPE",
     ):
         env.pop(key, None)
 
@@ -382,8 +399,13 @@ def test_wds_host_only_listed_on_4_chip_tpu():
     )
     assert proc.returncode == 0, proc.stdout + proc.stderr
     cases = json.loads(proc.stdout)
-    assert isinstance(cases, list) and len(cases) > 0
-    assert all(isinstance(entry["id"], str) and entry["nodes"] == 1 for entry in cases)
+    enabled = configs.WebDatasetReadConfigurator(configs.__file__).generate_cases()
+    assert enabled and all(c.host_only() and c.world_size == 8 for c in enabled)
+    assert {entry["id"] for entry in cases} == {c.name for c in enabled}
+    assert all(entry["nodes"] == 1 for entry in cases)
+    # Contrast: a decoded ws=8 case cannot fit on a 4-device TPU host.
+    decoded_ws8 = _params(decode=True, split_by_node=True, world_size=8)
+    assert isinstance(placement.plan(decoded_ws8, "tpu", 4, None), placement.Skip)
 
 
 def test_wds_driver_consults_device_pin_memory(
@@ -438,20 +460,6 @@ def test_worker_runs_the_entry_with_rebuilt_params(
     assert sync_calls == [FAKE_GPU]
     assert "RANK" not in os.environ
     assert "WORLD_SIZE" not in os.environ
-
-
-@pytest.mark.parametrize(
-    "kind, start", [("cpu", None), ("cuda", "spawn"), ("tpu", "spawn")]
-)
-def test_build_loader_spawns_workers_only_off_cpu(prefix, monkeypatch, kind, start):
-    """CPU keeps main's default worker start method; accelerators spawn."""
-    monkeypatch.setattr(accelerator, "device_kind", lambda: kind)
-    params = _params()
-    dataset = driver.build_dataset(prefix, params, split_by_node=False)
-    assert driver.build_loader(dataset, params).multiprocessing_context is None
-    params.num_workers = 1
-    context = driver.build_loader(dataset, params).multiprocessing_context
-    assert (context and context.get_start_method()) == start
 
 
 @pytest.mark.parametrize("decode", [False, True])

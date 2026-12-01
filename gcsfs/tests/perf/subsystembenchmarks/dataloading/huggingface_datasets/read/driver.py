@@ -66,7 +66,6 @@ def _build_loader(ds, *, batch_size, num_workers, prefetch_factor, pin_memory=Fa
     if num_workers > 0:
         kwargs["prefetch_factor"] = prefetch_factor
         kwargs["persistent_workers"] = True
-        kwargs.update(device_lib.loader_worker_kwargs())
     return DataLoader(ds, **kwargs)
 
 

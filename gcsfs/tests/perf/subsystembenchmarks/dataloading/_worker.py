@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import multiprocessing
 from collections.abc import Sequence
 
 from gcsfs.tests.perf.subsystembenchmarks.dataloading import driver
@@ -44,6 +45,10 @@ def _parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 
 def main(argv: Sequence[str] | None = None) -> None:
     args = _parse_args(argv)
+    # A rank process may hold CUDA/libtpu state or gloo threads, so its
+    # DataLoader workers spawn rather than fork it. This is the pytest
+    # parent's rule (subsystembenchmarks/conftest.py) for this new interpreter.
+    multiprocessing.set_start_method("spawn", force=True)
     entry = driver.resolve_qualified_name(args.entry)
     prefix, params, extra = driver.read_worker_spec(args.spec_file)
 

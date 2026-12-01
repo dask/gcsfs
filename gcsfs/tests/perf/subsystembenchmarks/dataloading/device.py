@@ -28,17 +28,6 @@ def pin_memory(device) -> bool:
     return device is not None
 
 
-def loader_worker_kwargs() -> dict:
-    """DataLoader kwargs for its worker processes: main's defaults on CPU.
-
-    Accelerator rank processes may already hold CUDA/libtpu state, so their
-    workers start with ``spawn`` instead of being forked.
-    """
-    if accelerator.device_kind() == "cpu":
-        return {}
-    return {"multiprocessing_context": "spawn"}
-
-
 def _to_device(obj, device, tensor_cls):
     # Tensor.to returns the tensor itself when it is already on ``device``.
     if isinstance(obj, tensor_cls):

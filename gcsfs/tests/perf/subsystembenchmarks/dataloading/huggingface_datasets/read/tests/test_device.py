@@ -1,7 +1,7 @@
-"""Hugging Face read driver wiring for CPU/GPU delivery.
+"""Hugging Face read driver wiring for CPU/GPU/TPU delivery.
 
 Helper behavior is covered in dataloading/tests/test_device.py; these tests
-check the driver binds the right rank, pins on GPU, and feeds batches.
+check the driver binds the right rank, pins off CPU, and feeds batches.
 """
 
 import dataclasses
@@ -98,21 +98,6 @@ def test_build_loader_pins_memory_only_when_requested():
     assert _hf_read._build_loader([1, 2], pin_memory=True, **kwargs).pin_memory
 
 
-@pytest.mark.parametrize(
-    "kind, start", [("cpu", None), ("cuda", "spawn"), ("tpu", "spawn")]
-)
-def test_build_loader_spawns_workers_only_off_cpu(monkeypatch, kind, start):
-    """CPU keeps main's default worker start method; accelerators spawn."""
-    monkeypatch.setattr(accelerator, "device_kind", lambda: kind)
-    kwargs = dict(batch_size=2, prefetch_factor=2)
-    in_process = _hf_read._build_loader([1, 2], num_workers=0, **kwargs)
-    assert in_process.multiprocessing_context is None
-    context = _hf_read._build_loader(
-        [1, 2], num_workers=2, **kwargs
-    ).multiprocessing_context
-    assert (context and context.get_start_method()) == start
-
-
 def test_run_epochs_feeds_rank0_device_with_pinned_loader(
     tmp_path, sync_calls, ranks_on_fake_gpu, loader_kwargs
 ):
@@ -170,9 +155,12 @@ def test_run_rank_epochs_feeds_its_own_rank_device(
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a CUDA GPU")
 def test_run_epochs_delivers_batches_on_real_gpu(tmp_path, monkeypatch):
+    # The device is explicit (run.py --device); nothing probes the host.
+    monkeypatch.setenv(accelerator.DEVICE_ENV, "cuda")
     monkeypatch.setenv(accelerator.CHILD_MARKER_ENV, "1")
     prefix, manifest = _ingest(tmp_path)
     device = _hf_read.device_lib.rank_device(0)
+    assert device is not None and device.type == "cuda"
     loader = _hf_read._build_loader(
         _hf_read._build_dataset(prefix, "pretok_parquet", "sequential", 0).with_format(
             "torch"
@@ -190,13 +178,14 @@ def test_run_epochs_delivers_batches_on_real_gpu(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("kind", ["cuda", "tpu"])
-def test_hf_driver_split_by_node_uses_distributed_runner(tmp_path, monkeypatch, kind):
-    prefix, manifest = _ingest(tmp_path)
+def test_hf_driver_split_by_node_uses_distributed_runner(monkeypatch, kind):
+    prefix = "file:///unused/"
+    manifest = {"file_count": 4, "rows_per_file": 20, "sample_count": 80}
     monkeypatch.setattr(accelerator, "device_kind", lambda: kind)
     calls = []
 
-    def fake_distributed(kind, pfx, params, **kwargs):
-        calls.append((kind, pfx, params, kwargs))
+    def fake_distributed(entry, pfx, params, **kwargs):
+        calls.append((entry, pfx, params, kwargs))
         return ([0.1, 0.2], [manifest["sample_count"]] * 2, 0.05, 0.01)
 
     monkeypatch.setattr(_hf_read, "run_rank_epochs_distributed", fake_distributed)
@@ -210,85 +199,55 @@ def test_hf_driver_split_by_node_uses_distributed_runner(tmp_path, monkeypatch, 
     assert result.rows_per_epoch == [manifest["sample_count"]] * 2
 
 
-def test_tpu_single_rank_isolates_in_subprocess(tmp_path, monkeypatch):
-    """split_by_node=False on TPU must not bind TPU in pytest parent."""
-    prefix, manifest = _ingest(tmp_path)
-    monkeypatch.setattr(accelerator, "device_kind", lambda: "tpu")
-    parent_binds = []
-    monkeypatch.setattr(
-        _hf_read.device_lib, "rank_device", lambda r: parent_binds.append(r)
-    )
-    isolated = []
-
-    def fake_isolated(kind, pfx, params, *, extra=None):
-        isolated.append((kind, pfx, params.world_size, params.split_by_node, extra))
-        return ([0.1, 0.2], [manifest["sample_count"]] * 2, 0.05, 0.01)
-
-    monkeypatch.setattr(_hf_read, "run_single_rank_isolated", fake_isolated)
-    params = _params(manifest, split_by_node=False, world_size=4)
-    result = _hf_read.HFReadDriver().run_read(prefix, params, manifest)
-
-    assert parent_binds == []
-    assert isolated == [(_hf_read.worker_entry, prefix, 1, False, {"split": False})]
-    assert result.rows_per_epoch == [manifest["sample_count"]] * 2
-
-
-def test_hf_single_rank_cuda_runs_isolated(tmp_path, monkeypatch):
-    """Single-rank CUDA must run in an isolated subprocess, never in-process."""
-    prefix, manifest = _ingest(tmp_path)
-    monkeypatch.setattr(accelerator, "device_kind", lambda: "cuda")
+@pytest.mark.parametrize(
+    "kind, split_by_node, world_size",
+    [("tpu", False, 4), ("cuda", False, 1), ("cuda", True, 1), ("tpu", True, 1)],
+    ids=["tpu-nosplit-ws4", "cuda-nosplit-ws1", "cuda-split-ws1", "tpu-split-ws1"],
+)
+def test_hf_single_rank_on_accelerator_runs_isolated(
+    monkeypatch, kind, split_by_node, world_size
+):
+    """Single-rank accelerator cases isolate outside pytest parent and skip torchrun."""
+    prefix = "file:///unused/"
+    manifest = {"file_count": 4, "rows_per_file": 20, "sample_count": 80}
+    monkeypatch.setattr(accelerator, "device_kind", lambda: kind)
     monkeypatch.setattr(
         _hf_read,
         "run_epochs",
-        lambda *a, **kw: pytest.fail("CUDA single-rank must not call run_epochs"),
+        lambda *a, **kw: pytest.fail(f"{kind} single-rank must not call run_epochs"),
     )
     monkeypatch.setattr(
         _hf_read,
         "run_rank_epochs",
-        lambda *a, **kw: pytest.fail("CUDA single-rank must not call run_rank_epochs"),
+        lambda *a, **kw: pytest.fail(
+            f"{kind} single-rank must not call run_rank_epochs"
+        ),
+    )
+    monkeypatch.setattr(
+        _hf_read,
+        "run_rank_epochs_distributed",
+        lambda *a, **kw: pytest.fail("single-rank must not launch torchrun"),
     )
     monkeypatch.setattr(
         _hf_read.device_lib,
         "rank_device",
-        lambda *a, **kw: pytest.fail("CUDA single-rank must not bind in parent"),
+        lambda *a, **kw: pytest.fail(f"{kind} single-rank must not bind in parent"),
     )
     isolated = []
 
     def fake_isolated(entry, pfx, params, *, extra=None):
         isolated.append((entry, pfx, params.world_size, params.split_by_node, extra))
-        return ([0.1, 0.2], [manifest["sample_count"]] * 2, 0.05, 0.01)
-
-    monkeypatch.setattr(_hf_read, "run_single_rank_isolated", fake_isolated)
-    params = _params(manifest, split_by_node=False, world_size=1)
-    result = _hf_read.HFReadDriver().run_read(prefix, params, manifest)
-
-    assert isolated == [(_hf_read.worker_entry, prefix, 1, False, {"split": False})]
-    assert result.rows_per_epoch == [manifest["sample_count"]] * 2
-
-
-@pytest.mark.parametrize("kind", ["cuda", "tpu"])
-def test_hf_split_world_size_one_on_accelerator_runs_isolated(
-    tmp_path, monkeypatch, kind
-):
-    """split_by_node=True with world_size=1 isolates without torchrun WORLD_SIZE=1."""
-    prefix, manifest = _ingest(tmp_path)
-    monkeypatch.setattr(accelerator, "device_kind", lambda: kind)
-    monkeypatch.setattr(
-        _hf_read,
-        "run_rank_epochs_distributed",
-        lambda *a, **kw: pytest.fail("world_size=1 must not launch torchrun"),
-    )
-    isolated = []
-
-    def fake_isolated(entry, pfx, params, *, extra=None):
-        isolated.append((entry, pfx, params.world_size, extra))
         return ([0.1], [manifest["sample_count"]], 0.05, 0.01)
 
     monkeypatch.setattr(_hf_read, "run_single_rank_isolated", fake_isolated)
-    params = _params(manifest, split_by_node=True, world_size=1, rounds=1)
+    params = _params(
+        manifest, split_by_node=split_by_node, world_size=world_size, rounds=1
+    )
     result = _hf_read.HFReadDriver().run_read(prefix, params, manifest)
 
-    assert isolated == [(_hf_read.worker_entry, prefix, 1, {"split": False})]
+    assert isolated == [
+        (_hf_read.worker_entry, prefix, 1, split_by_node, {"split": False})
+    ]
     assert result.rows_per_epoch == [manifest["sample_count"]]
 
 
@@ -369,6 +328,25 @@ def test_worker_entry_forwards_split_extra(
     )
 
     assert [rows for _, _, rows in per_epoch] == [manifest["sample_count"]]
+
+
+@pytest.mark.parametrize("extra", [None, {}], ids=["none", "empty"])
+def test_worker_entry_splits_by_node_by_default(
+    tmp_path, sync_calls, ranks_on_fake_gpu, loader_kwargs, extra
+):
+    """Multi-rank accelerator runs pass no ``split``; each rank reads its share."""
+    prefix, manifest = _ingest(tmp_path)
+
+    per_epoch, _, _ = _hf_read.worker_entry(
+        1,
+        2,
+        prefix,
+        _params(manifest, rounds=1, split_by_node=True, world_size=2),
+        None,
+        extra,
+    )
+
+    assert [rows for _, _, rows in per_epoch] == [manifest["sample_count"] // 2]
 
 
 @pytest.fixture

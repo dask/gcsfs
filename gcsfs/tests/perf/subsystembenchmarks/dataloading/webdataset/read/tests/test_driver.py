@@ -425,7 +425,8 @@ def test_run_split_epochs_live_e2e(tmp_path, monkeypatch, kind, torchrun_calls):
     params.world_size = 2
     params.rounds = 2
     params.batch_size = 4
-    params.num_workers = 0
+    # Real DataLoader workers, so each rank (under gloo on accelerators) starts them.
+    params.num_workers = 1
     params.decode = False
     params.cache_dir_enabled = False
 

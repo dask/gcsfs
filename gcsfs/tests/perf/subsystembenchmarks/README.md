@@ -32,11 +32,13 @@ accelerator (except WebDataset with `decode: false` and Ray Data cases with
 feature columns, where there is nothing to copy), and passing `--device=cpu`
 keeps them on CPU.
 On CPU, data-loading ranks run as `mp.spawn` processes and Ray runs inside the
-benchmark process; on `cuda` or `tpu`, ranks run in isolated subprocesses
-(`torchrun` for multi-rank cases) so the benchmark process never initializes a
-device. Off CPU, Ray Data consumers are rank-pinned actors that bind their
-device before timing, so actor start-up and device initialization stay out of
-the timed rounds. Multi-rank Ray Data cases split the dataset once per case, so shuffled
+benchmark process. On `cuda` or `tpu`, the benchmark process never initializes
+a device: Hugging Face and WebDataset ranks run in isolated subprocesses
+(`torchrun` for multi-rank cases), and Ray Data runs the whole read in one
+isolated subprocess on a private local Ray cluster. There, Ray Data consumers
+are rank-pinned actors that bind their device before timing, so actor start-up
+and device initialization stay out of the timed rounds (feature-column cases
+use host tasks). Multi-rank Ray Data cases split the dataset once per case, so shuffled
 files come in a new order every round (re-splitting every round repeated round
 1's order).
 Checkpointing groups run on the `--device` device (`gloo` on CPU,

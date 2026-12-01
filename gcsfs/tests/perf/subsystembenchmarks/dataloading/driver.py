@@ -168,7 +168,7 @@ def read_worker_spec(path: str) -> tuple[str, object, dict]:
     with open(path, encoding="utf-8") as f:
         spec = json.load(f)
     params_cls = resolve_qualified_name(spec["params_cls"])
-    if not dataclasses.is_dataclass(params_cls):
+    if not (isinstance(params_cls, type) and dataclasses.is_dataclass(params_cls)):
         raise TypeError(f"{spec['params_cls']} is not a dataclass")
     return spec["prefix"], params_cls(**spec["params"]), spec["extra"]
 

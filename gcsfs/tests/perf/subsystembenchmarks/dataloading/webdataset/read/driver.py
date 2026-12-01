@@ -123,7 +123,6 @@ def build_loader(dataset, params, pin_memory=False):
     if params.num_workers > 0:
         kwargs["prefetch_factor"] = params.prefetch_factor
         kwargs["persistent_workers"] = True
-        kwargs.update(device_lib.loader_worker_kwargs())
         # Register gcsfs opener inside spawned worker processes.
         kwargs["worker_init_fn"] = gcsfs_opener.worker_init
     return DataLoader(dataset, **kwargs)

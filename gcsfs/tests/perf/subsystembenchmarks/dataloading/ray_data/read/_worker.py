@@ -19,6 +19,10 @@ from gcsfs.tests.perf.subsystembenchmarks._common import accelerator, child_env,
 from gcsfs.tests.perf.subsystembenchmarks.dataloading import driver as dl_driver
 from gcsfs.tests.perf.subsystembenchmarks.dataloading.ray_data.read import driver
 
+# Ray otherwise masks each TPU actor to whole chips via TPU_VISIBLE_CHIPS, while
+# TorchTPU binds one process per TensorCore and must see the host's full slice.
+# TODO: Drop once Ray supports per-TensorCore TPU visibility natively without
+# this experimental env override (see ray._private.accelerators.tpu).
 _RAY_NOSET_TPU_ENV = "RAY_EXPERIMENTAL_NOSET_TPU_VISIBLE_CHIPS"
 
 
@@ -40,10 +44,13 @@ def _apply_env(target_env: Mapping[str, str]) -> None:
     os.environ.update(target_env)
 
 
-def _prepare_worker_env(kind: str, world_size: int, *, uses_tpu_actors: bool) -> None:
-    """Validate TPU capacity and scrub inherited rank/TPU env before Ray starts."""
+def _prepare_worker_env(kind: str, world_size: int, *, uses_actors: bool) -> None:
+    """Validate device capacity and scrub inherited rank/TPU env before Ray starts."""
+    uses_tpu_actors = kind == "tpu" and uses_actors
     if uses_tpu_actors:
-        # Fails fast, before Ray starts, when world_size exceeds the host's TPUs.
+        accelerator.check_tpu_local_world_size(world_size)
+    if uses_actors:
+        # Fails fast, before Ray starts, when world_size exceeds local devices.
         accelerator.ray_resources(world_size)
     spec = child_env.LaunchSpec(
         kind=kind,
@@ -68,8 +75,8 @@ def _configure_post_ray_tpu_env(world_size: int) -> None:
         active_nodes=1,
         master_port=master_port,
     )
+    # child_env keeps _RAY_NOSET_TPU_ENV, set before Ray started.
     _apply_env(child_env.child_env(spec))
-    os.environ[_RAY_NOSET_TPU_ENV] = "1"
 
     from torch.tpu import distributed as tpu_distributed
 
@@ -81,17 +88,23 @@ def main(argv: Sequence[str] | None = None) -> None:
     prefix, params, _ = dl_driver.read_worker_spec(args.spec_file)
 
     kind = accelerator.device_kind()
-    uses_tpu_actors = kind == "tpu" and driver._uses_actors(params)
+    uses_actors = driver._uses_actors(params)
+    uses_tpu_actors = kind == "tpu" and uses_actors
     multi_rank = params.split_by_node and params.world_size > 1
     world_size = params.world_size if multi_rank else 1
 
-    _prepare_worker_env(kind, world_size, uses_tpu_actors=uses_tpu_actors)
+    _prepare_worker_env(kind, world_size, uses_actors=uses_actors)
 
     try:
-        driver.ensure_ray_initialized()
+        # This process is the isolated accelerator child even when cpu_only pins
+        # its device to CPU (host-only cases), so it always runs a private local
+        # cluster and bounds every consumer get.
+        driver.ensure_ray_initialized(isolated=True)
         if uses_tpu_actors and world_size > 1:
             _configure_post_ray_tpu_env(world_size)
-        result = driver._run_read_in_process(prefix, params)
+        result = driver._run_read_in_process(
+            prefix, params, get_timeout=driver.RAY_GET_TIMEOUT_SECONDS
+        )
     finally:
         driver.shutdown_ray()
 

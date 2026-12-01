@@ -72,22 +72,23 @@ def _kill_actors(actors) -> None:
             logger.debug("ray.kill(%r) failed: %s", actor, exc)
 
 
-# Bounds each blocking ray.get on consumer work (one round, or an actor's device
-# init), so a wedged consumer fails the case instead of hanging it.
+# The isolated accelerator child bounds each blocking ray.get on consumer work
+# (one round, or an actor's device init) so a wedged consumer fails the case
+# instead of hanging it.
 RAY_GET_TIMEOUT_SECONDS = dl_driver.ROUND_BARRIER_TIMEOUT_SECONDS
 
 
-def _ray_get(refs, *, cancel_tasks=False):
-    """``ray.get`` bounded by ``RAY_GET_TIMEOUT_SECONDS`` off CPU.
+def _ray_get(refs, *, timeout=None, cancel_tasks=False):
+    """``ray.get`` that raises ``TimeoutError`` after ``timeout`` seconds.
 
-    CPU waits unbounded as on main. ``cancel_tasks`` force-cancels task refs on
-    timeout so their workers stop; callers holding actors kill them in
-    ``finally`` instead.
+    ``timeout=None`` waits unbounded, as main does in-process on CPU.
+    ``cancel_tasks`` force-cancels task refs on timeout so their workers stop;
+    callers holding actors kill them in ``finally`` instead.
     """
-    if accelerator.device_kind() == "cpu":
+    if timeout is None:
         return ray.get(refs)
     try:
-        return ray.get(refs, timeout=RAY_GET_TIMEOUT_SECONDS)
+        return ray.get(refs, timeout=timeout)
     except ray.exceptions.GetTimeoutError as exc:
         if cancel_tasks:
             for ref in refs if isinstance(refs, list) else [refs]:
@@ -95,9 +96,7 @@ def _ray_get(refs, *, cancel_tasks=False):
                     ray.cancel(ref, force=True)
                 except Exception as cancel_exc:
                     logger.debug("ray.cancel(%r) failed: %s", ref, cancel_exc)
-        raise TimeoutError(
-            f"Ray consumers did not finish within {RAY_GET_TIMEOUT_SECONDS}s"
-        ) from exc
+        raise TimeoutError(f"Ray consumers did not finish within {timeout}s") from exc
 
 
 def _actor_rank_env(kind: str, world_size: int, rank: int) -> dict[str, str]:
@@ -125,12 +124,15 @@ def _actor_rank_env(kind: str, world_size: int, rank: int) -> dict[str, str]:
     return env
 
 
-def ensure_ray_initialized():
-    """Initializes local Ray cluster if not already running."""
+def ensure_ray_initialized(*, isolated=False):
+    """Initializes local Ray cluster if not already running.
+
+    ``isolated`` is the accelerator child (``_worker``), which must never attach
+    to an inherited ``RAY_ADDRESS`` cluster; the in-process CPU path keeps main's
+    arguments.
+    """
     if not ray.is_initialized():
-        # Off CPU the read runs in an isolated child that must never attach to an
-        # inherited RAY_ADDRESS cluster; CPU keeps main's arguments.
-        extra = {} if accelerator.device_kind() == "cpu" else {"address": "local"}
+        extra = {"address": "local"} if isolated else {}
         ray.init(
             **extra,
             include_dashboard=False,
@@ -293,12 +295,10 @@ class _ShardConsumer:
     def __init__(
         self,
         rank: int,
-        world_size: int,
         params,
         source,
         rank_env: dict[str, str],
     ):
-        del world_size
         os.environ.update(rank_env)
         self._params = params
         self._source = source
@@ -316,8 +316,11 @@ class _ShardConsumer:
         )
 
 
-def run_single_rank(dataset, params):
-    """Iterates dataset on single consumer rank across rounds."""
+def run_single_rank(dataset, params, *, get_timeout=None):
+    """Iterates dataset on single consumer rank across rounds.
+
+    ``get_timeout`` bounds each blocking ``ray.get`` (see ``_ray_get``).
+    """
     collate_fn = _TextParquetCollateFn() if params.fmt == "text_parquet" else None
     per_epoch = []
     ttfb = None
@@ -327,14 +330,15 @@ def run_single_rank(dataset, params):
         actor = None
         try:
             actor = _ShardConsumer.options(**resources).remote(
-                0, 1, params, dataset, actor_env
+                0, params, dataset, actor_env
             )
-            _ray_get(actor.ready.remote())
+            _ray_get(actor.ready.remote(), timeout=get_timeout)
             for epoch in range(params.rounds):
                 shuffle_seed = _epoch_shuffle_seed(params, epoch)
                 begin = timestamp()
                 first_batch, end, rows = _ray_get(
-                    actor.consume.remote(shuffle_seed, collate_fn)
+                    actor.consume.remote(shuffle_seed, collate_fn),
+                    timeout=get_timeout,
                 )
                 if epoch == 0 and first_batch is not None:
                     ttfb = first_batch - begin
@@ -362,14 +366,17 @@ def run_single_rank(dataset, params):
 @ray.remote(num_cpus=1)
 def _consume_shard(shard, params, shuffle_seed, collate_fn):
     """Consumes one streaming split, returning (first_batch, end, rows) timestamps."""
-    # Ray sets CUDA_VISIBLE_DEVICES from num_gpus, so rank 0 is this task's GPU.
-    # Feature-column batches stay on the host, so those cases take no GPU.
+    # Tasks serve CPU runs and host-only feature-column cases (accelerator
+    # consumers are _ShardConsumer actors); rank_device is None on CPU.
     device = None if params.has_features else device_lib.rank_device(0)
     return _consume_batches(shard, params, shuffle_seed, collate_fn, device)
 
 
-def run_multi_rank(dataset, params):
-    """Iterates dataset split equally across world_size consumer ranks concurrently."""
+def run_multi_rank(dataset, params, *, get_timeout=None):
+    """Iterates dataset split equally across world_size consumer ranks concurrently.
+
+    ``get_timeout`` bounds each blocking ``ray.get`` (see ``_ray_get``).
+    """
     world_size = params.world_size
     epoch_records = []
     collate_fn = _TextParquetCollateFn() if params.fmt == "text_parquet" else None
@@ -389,10 +396,10 @@ def run_multi_rank(dataset, params):
                 actor_env = _actor_rank_env(kind, world_size, rank)
                 actors.append(
                     _ShardConsumer.options(**resources).remote(
-                        rank, world_size, params, splits[rank], actor_env
+                        rank, params, splits[rank], actor_env
                     )
                 )
-            _ray_get([actor.ready.remote() for actor in actors])
+            _ray_get([actor.ready.remote() for actor in actors], timeout=get_timeout)
         for epoch in range(params.rounds):
             shuffle_seed = _epoch_shuffle_seed(params, epoch)
             # Start the clock before dispatch so the time Ray spends scheduling the
@@ -422,7 +429,7 @@ def run_multi_rank(dataset, params):
                         ),
                     )
                     for first_batch, end, rows in _ray_get(
-                        futures, cancel_tasks=not actors
+                        futures, timeout=get_timeout, cancel_tasks=not actors
                     )
                 ]
             )
@@ -441,7 +448,7 @@ def run_multi_rank(dataset, params):
     return reduce_split(results, params.rounds)
 
 
-def _run_read_in_process(prefix, params) -> ReadResult:
+def _run_read_in_process(prefix, params, *, get_timeout=None) -> ReadResult:
     """Build dataset and execute read rounds in the current Ray driver process."""
     build_start = time.perf_counter()
     arrow_fs, paths = resolve_parquet_source(
@@ -451,9 +458,13 @@ def _run_read_in_process(prefix, params) -> ReadResult:
     build_seconds = time.perf_counter() - build_start
 
     if params.split_by_node and params.world_size > 1:
-        durations, rows_list, ttfb = run_multi_rank(dataset, params)
+        durations, rows_list, ttfb = run_multi_rank(
+            dataset, params, get_timeout=get_timeout
+        )
     else:
-        durations, rows_list, ttfb = run_single_rank(dataset, params)
+        durations, rows_list, ttfb = run_single_rank(
+            dataset, params, get_timeout=get_timeout
+        )
 
     return ReadResult(durations, rows_list, ttfb, build_seconds)
 

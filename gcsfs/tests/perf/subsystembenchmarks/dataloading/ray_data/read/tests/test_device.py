@@ -109,10 +109,8 @@ def test_cpu_ray_init_keeps_mains_arguments(monkeypatch):
     calls = []
     monkeypatch.setattr(driver.ray, "is_initialized", lambda: False)
     monkeypatch.setattr(driver.ray, "init", lambda **kw: calls.append(kw))
-    monkeypatch.setattr(accelerator, "device_kind", lambda: "cpu")
     driver.ensure_ray_initialized()
-    monkeypatch.setattr(accelerator, "device_kind", lambda: "cuda")
-    driver.ensure_ray_initialized()
+    driver.ensure_ray_initialized(isolated=True)
 
     main_kwargs = dict(
         include_dashboard=False,
@@ -125,10 +123,8 @@ def test_cpu_ray_init_keeps_mains_arguments(monkeypatch):
 def test_cpu_ray_get_waits_like_main(monkeypatch):
     seen = []
     monkeypatch.setattr(driver.ray, "get", lambda refs, **kw: seen.append(kw) or refs)
-    monkeypatch.setattr(accelerator, "device_kind", lambda: "cpu")
     assert driver._ray_get(["r"]) == ["r"]
-    monkeypatch.setattr(accelerator, "device_kind", lambda: "cuda")
-    driver._ray_get(["r"])
+    driver._ray_get(["r"], timeout=driver.RAY_GET_TIMEOUT_SECONDS)
     assert seen == [{}, {"timeout": driver.RAY_GET_TIMEOUT_SECONDS}]
 
 
@@ -139,10 +135,30 @@ def test_cuda_shard_consumer_binds_the_gpu_ray_assigned(monkeypatch):
     monkeypatch.setattr(
         driver.device_lib, "rank_device", lambda idx: bound.append(idx) or FAKE_GPU
     )
-    driver._ShardConsumer.__ray_actor_class__(3, 8, _params(), "src", {})
+    driver._ShardConsumer.__ray_actor_class__(3, _params(), "src", {})
     monkeypatch.setattr(accelerator, "device_kind", lambda: "tpu")
-    driver._ShardConsumer.__ray_actor_class__(3, 8, _params(), "src", {})
+    driver._ShardConsumer.__ray_actor_class__(3, _params(), "src", {})
     assert bound == [0, 3]
+
+
+def test_shard_consumer_consume_delivers_batches_and_synchronizes(
+    ray_cluster, tmp_path, monkeypatch, sync_calls, cpu_batches_from_ray
+):
+    """_ShardConsumer.consume passes self._device into _consume_batches."""
+    monkeypatch.setattr(accelerator, "device_kind", lambda: "cuda")
+    monkeypatch.setattr(driver.device_lib, "rank_device", lambda idx: FAKE_GPU)
+    params = _params()
+    arrow_fs, paths = driver.resolve_parquet_source(
+        _write_shards(tmp_path, "pretok_parquet")
+    )
+    dataset = driver.build_dataset(arrow_fs, paths, params)
+
+    consumer = driver._ShardConsumer.__ray_actor_class__(0, params, dataset, {})
+    first_batch, end, rows = consumer.consume(None, None)
+
+    assert first_batch is not None and end >= first_batch
+    assert rows == 20
+    assert sync_calls == [FAKE_GPU]
 
 
 def test_torch_batch_kwargs_on_cpu_match_todays_arguments():
@@ -214,7 +230,7 @@ def test_single_rank_binds_rank0_and_synchronizes_each_round(
 def test_consume_shard_binds_its_gpu_and_synchronizes(
     ray_cluster, tmp_path, monkeypatch, sync_calls, cpu_batches_from_ray
 ):
-    """The task body, run locally: Ray's num_gpus scoping makes rank 0 its GPU."""
+    """The task body, run locally: delivers batches and synchronizes the bound device."""
     ranks = []
     monkeypatch.setattr(
         driver.device_lib, "rank_device", lambda rank: ranks.append(rank) or FAKE_GPU
@@ -244,7 +260,7 @@ def test_cuda_multi_rank_uses_one_rank_pinned_actor_per_gpu(
     _, rows, _ = driver.run_multi_rank(dataset, params)
 
     assert dataset.split_calls == 1
-    assert [init[3] for init in fake_tpu_actors["inits"]] == [{"num_gpus": 1}] * 4
+    assert [init[2] for init in fake_tpu_actors["inits"]] == [{"num_gpus": 1}] * 4
     assert fake_tpu_actors["ready"] == [0, 1, 2, 3]
     assert len(fake_tpu_actors["consume"]) == 12
     assert rows == [20, 20, 20]
@@ -278,13 +294,11 @@ def test_feature_columns_skip_the_accelerator(
 
 
 class _FakeActor:
-    def __init__(
-        self, log, rank, world_size, source, opts, rank_env, fail_consume=False
-    ):
+    def __init__(self, log, rank, source, opts, rank_env, fail_consume=False):
         self.log = log
         self.rank = rank
         self.fail_consume = fail_consume
-        log["inits"].append((rank, world_size, source, opts))
+        log["inits"].append((rank, source, opts))
         log["rank_envs"].append(dict(rank_env))
 
     class _Method:
@@ -325,11 +339,10 @@ def fake_tpu_actors(monkeypatch):
     class _ConsumerCls:
         def options(self, **opts):
             class _Bound:
-                def remote(self, rank, world_size, params, source, rank_env):
+                def remote(self, rank, params, source, rank_env):
                     return _FakeActor(
                         log,
                         rank,
-                        world_size,
                         source,
                         opts,
                         rank_env,
@@ -343,7 +356,7 @@ def fake_tpu_actors(monkeypatch):
     monkeypatch.setattr(driver, "_ShardConsumer", _ConsumerCls())
     monkeypatch.setattr(driver, "timestamp", itertools.count(0.0).__next__)
 
-    def fake_get(refs, *, timeout):
+    def fake_get(refs, *, timeout=None):
         log["get_timeouts"].append(timeout)
         return list(refs) if isinstance(refs, list) else refs
 
@@ -379,11 +392,13 @@ def test_tpu_multi_rank_gives_each_actor_its_split_once(fake_tpu_actors, monkeyp
     dataset = _CountingDataset()
     params = _params(split_by_node=True, world_size=4, rounds=2)
 
-    durations, rows, _ = driver.run_multi_rank(dataset, params)
+    durations, rows, _ = driver.run_multi_rank(
+        dataset, params, get_timeout=driver.RAY_GET_TIMEOUT_SECONDS
+    )
 
     assert dataset.split_calls == 1
     assert fake_tpu_actors["inits"] == [
-        (r, 4, f"split-{r}", {"resources": {"TPU": 1.0}}) for r in range(4)
+        (r, f"split-{r}", {"resources": {"TPU": 1.0}}) for r in range(4)
     ]
     assert fake_tpu_actors["rank_envs"] == [
         {
@@ -425,7 +440,7 @@ def test_tpu_actor_get_timeout_fails_fast_and_kills_actors(
     source = _CountingDataset() if multi else "fake-ds"
 
     with pytest.raises(TimeoutError, match="did not finish within"):
-        run(source, params)
+        run(source, params, get_timeout=driver.RAY_GET_TIMEOUT_SECONDS)
 
     assert fake_tpu_actors["consume"] == []
     killed = [(0, True), (1, True)] if multi else [(0, True)]
@@ -434,9 +449,40 @@ def test_tpu_actor_get_timeout_fails_fast_and_kills_actors(
     assert cancelled == []
 
 
+def test_actor_consume_timeout_kills_actors_without_cancelling_tasks(
+    fake_tpu_actors, monkeypatch
+):
+    real_get = driver.ray.get
+    calls = 0
+
+    def timeout_on_consume(refs, *, timeout=None):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return real_get(refs, timeout=timeout)
+        raise driver.ray.exceptions.GetTimeoutError(f"timed out after {timeout}s")
+
+    monkeypatch.setattr(driver.ray, "get", timeout_on_consume)
+    cancelled = []
+    monkeypatch.setattr(
+        driver.ray, "cancel", lambda ref, force: cancelled.append((ref, force))
+    )
+    params = _params(split_by_node=True, world_size=2)
+
+    with pytest.raises(TimeoutError, match="did not finish within"):
+        driver.run_multi_rank(
+            _CountingDataset(), params, get_timeout=driver.RAY_GET_TIMEOUT_SECONDS
+        )
+
+    assert fake_tpu_actors["ready"] == [0, 1]
+    assert fake_tpu_actors["killed"] == [(0, True), (1, True)]
+    assert cancelled == []
+
+
 def test_host_task_get_timeout_cancels_tasks_and_fails_fast(monkeypatch):
-    # Feature-column cases on an accelerator host use bounded host tasks.
-    monkeypatch.setattr(accelerator, "device_kind", lambda: "cuda")
+    # Feature-column cases on an accelerator host run in a cpu_only child,
+    # whose device is CPU, but whose gets are still bounded.
+    monkeypatch.setenv(accelerator.DEVICE_ENV, "cpu")
     refs = []
 
     class _Task:
@@ -457,7 +503,9 @@ def test_host_task_get_timeout_cancels_tasks_and_fails_fast(monkeypatch):
     params = _params(split_by_node=True, world_size=2, **_FEATURES)
 
     with pytest.raises(TimeoutError, match="did not finish within"):
-        driver.run_multi_rank(_CountingDataset(), params)
+        driver.run_multi_rank(
+            _CountingDataset(), params, get_timeout=driver.RAY_GET_TIMEOUT_SECONDS
+        )
 
     assert refs == ["ref-split-0", "ref-split-1"]
     assert cancelled == [("ref-split-0", True), ("ref-split-1", True)]
@@ -490,7 +538,7 @@ def test_tpu_single_rank_gives_the_actor_its_dataset_once(fake_tpu_actors, monke
     durations, rows, _ = driver.run_single_rank("fake-ds", params)
 
     assert parent_binds == []
-    assert fake_tpu_actors["inits"] == [(0, 1, "fake-ds", {"resources": {"TPU": 1.0}})]
+    assert fake_tpu_actors["inits"] == [(0, "fake-ds", {"resources": {"TPU": 1.0}})]
     assert fake_tpu_actors["rank_envs"] == [{child_env.CHILD_MARKER_ENV: "1"}]
     assert "WORLD_SIZE" not in fake_tpu_actors["rank_envs"][0]
     assert fake_tpu_actors["consume"] == [(0, None), (0, None)]
@@ -521,12 +569,11 @@ def test_shard_consumer_assigns_rank_env_over_inherited(monkeypatch):
         return FAKE_GPU
 
     monkeypatch.setattr(driver.device_lib, "rank_device", fake_rank_device)
-    consumer_cls = driver._ShardConsumer.__ray_metadata__.modified_class
+    consumer_cls = driver._ShardConsumer.__ray_actor_class__
     params = _params(split_by_node=True, world_size=2)
 
     consumer = consumer_cls(
         1,
-        2,
         params,
         "split-1",
         rank_env={
@@ -832,7 +879,7 @@ def test_worker_multi_rank_tpu_sets_launch_env_after_ray_init_and_shuts_down(
         driver.ray.data.DataContext, "get_current", staticmethod(_FakeDataContext)
     )
 
-    def fake_run_in_process(prefix, params):
+    def fake_run_in_process(prefix, params, **kw):
         assert isinstance(params, RayDataReadParameters)
         assert params.has_features is False
         events.append(
@@ -882,8 +929,8 @@ def test_worker_multi_rank_tpu_sets_launch_env_after_ray_init_and_shuts_down(
 
 @pytest.mark.parametrize(
     "split_by_node, world_size",
-    [(True, 4), (False, 1)],
-    ids=["tpu-multi", "tpu-single"],
+    [(True, 4), (False, 1), (False, 4)],
+    ids=["tpu-multi", "tpu-single", "tpu-nosplit-ws4"],
 )
 def test_isolated_worker_sets_master_for_multi_rank_tpu(
     tmp_path, monkeypatch, split_by_node, world_size
@@ -892,11 +939,12 @@ def test_isolated_worker_sets_master_for_multi_rank_tpu(
 
     monkeypatch.setattr(accelerator, "device_kind", lambda: "tpu")
     monkeypatch.setattr(accelerator, "local_device_count", lambda: 8)
-    # Seed dirty inherited rank/TPU vars to prove child_env scrubs them.
+    # Seed dirty inherited rank/TPU vars (and NOSET_TPU) to prove scrubbing.
     monkeypatch.setenv("RANK", "0")
     monkeypatch.setenv("LOCAL_RANK", "0")
     monkeypatch.setenv("WORLD_SIZE", "1")
     monkeypatch.setenv("TORCH_TPU_TOPOLOGY", "stale")
+    monkeypatch.setenv("RAY_EXPERIMENTAL_NOSET_TPU_VISIBLE_CHIPS", "1")
     monkeypatch.delenv("MASTER_ADDR", raising=False)
     monkeypatch.delenv("MASTER_PORT", raising=False)
     monkeypatch.delenv("GCSFS_SUBSYSTEM_PORT_BASE", raising=False)
@@ -908,12 +956,12 @@ def test_isolated_worker_sets_master_for_multi_rank_tpu(
         os.environ["TORCH_TPU_TOPOLOGY"] = "2x2"
 
     _install_fake_tpu_distributed(monkeypatch, fake_set_tpu_launch_env)
-    monkeypatch.setattr(driver, "ensure_ray_initialized", lambda: None)
+    monkeypatch.setattr(driver, "ensure_ray_initialized", lambda **kw: None)
     monkeypatch.setattr(driver, "shutdown_ray", lambda: None)
 
     env_at_run = {}
 
-    def fake_run(prefix, params):
+    def fake_run(prefix, params, **kw):
         env_at_run.update(os.environ)
         return ReadResult([0.5], [20], 0.1, 0.2)
 
@@ -934,7 +982,7 @@ def test_isolated_worker_sets_master_for_multi_rank_tpu(
     assert "RANK" not in env_at_run
     assert "LOCAL_RANK" not in env_at_run
     assert env_at_run.get(child_env.CHILD_MARKER_ENV) == "1"
-    if world_size > 1:
+    if split_by_node and world_size > 1:
         assert env_at_run.get("MASTER_ADDR") == "localhost"
         port = int(env_at_run["MASTER_PORT"])
         assert 1 <= port <= 65535
@@ -950,20 +998,22 @@ def test_isolated_worker_sets_master_for_multi_rank_tpu(
 
 
 def test_ray_tpu_master_port_comes_from_port_block(tmp_path, monkeypatch):
+    from gcsfs.tests.perf.subsystembenchmarks._common import ports
     from gcsfs.tests.perf.subsystembenchmarks.dataloading.ray_data.read import _worker
 
     monkeypatch.setattr(accelerator, "device_kind", lambda: "tpu")
     monkeypatch.setattr(accelerator, "local_device_count", lambda: 8)
     monkeypatch.setenv("GCSFS_SUBSYSTEM_PORT_BASE", "21000")
+    monkeypatch.setattr(ports, "_port_is_free", lambda port: port >= 21002)
     monkeypatch.delenv("MASTER_PORT", raising=False)
 
     _install_fake_tpu_distributed(monkeypatch, lambda **kwargs: None)
-    monkeypatch.setattr(driver, "ensure_ray_initialized", lambda: None)
+    monkeypatch.setattr(driver, "ensure_ray_initialized", lambda **kw: None)
     monkeypatch.setattr(driver, "shutdown_ray", lambda: None)
 
     env_at_run = {}
 
-    def fake_run(prefix, params):
+    def fake_run(prefix, params, **kw):
         env_at_run.update(os.environ)
         return ReadResult([0.5], [20], 0.1, 0.2)
 
@@ -978,56 +1028,24 @@ def test_ray_tpu_master_port_comes_from_port_block(tmp_path, monkeypatch):
     _worker.main(["--spec-file", str(spec_file), "--result-file", str(result_file)])
 
     assert env_at_run.get("MASTER_ADDR") == "localhost"
-    assert 21000 <= int(env_at_run["MASTER_PORT"]) < 21016
+    assert int(env_at_run["MASTER_PORT"]) == 21002
 
 
-def test_worker_single_rank_tpu_skips_set_tpu_launch_env(tmp_path, monkeypatch):
+@pytest.mark.parametrize("kind", ["tpu", "cuda"])
+def test_worker_rejects_world_size_above_host_devices(tmp_path, monkeypatch, kind):
     from gcsfs.tests.perf.subsystembenchmarks.dataloading.ray_data.read import _worker
 
-    monkeypatch.setattr(accelerator, "device_kind", lambda: "tpu")
-    monkeypatch.setattr(accelerator, "local_device_count", lambda: 8)
-    monkeypatch.setenv("RAY_EXPERIMENTAL_NOSET_TPU_VISIBLE_CHIPS", "1")
-
-    tpu_env_calls = []
-    fake_tpu_dist = types.ModuleType("torch.tpu.distributed")
-    fake_tpu_dist.set_tpu_launch_env = lambda **kw: tpu_env_calls.append(kw)
-    fake_tpu = types.ModuleType("torch.tpu")
-    fake_tpu.distributed = fake_tpu_dist
-    monkeypatch.setitem(sys.modules, "torch.tpu", fake_tpu)
-    monkeypatch.setitem(sys.modules, "torch.tpu.distributed", fake_tpu_dist)
-    monkeypatch.setattr(torch, "tpu", fake_tpu, raising=False)
-
-    events = []
-    monkeypatch.setattr(driver, "ensure_ray_initialized", lambda: events.append("init"))
-    monkeypatch.setattr(driver, "shutdown_ray", lambda: events.append("shutdown"))
+    monkeypatch.setattr(accelerator, "device_kind", lambda: kind)
+    monkeypatch.setattr(accelerator, "local_device_count", lambda: 4)
+    inits = []
+    monkeypatch.setattr(
+        driver, "ensure_ray_initialized", lambda **kw: inits.append(True)
+    )
     monkeypatch.setattr(
         driver,
         "_run_read_in_process",
-        lambda prefix, params: events.append("run")
-        or ReadResult([0.5], [20], 0.1, 0.2),
+        lambda *a, **kw: pytest.fail("must fail before running read"),
     )
-
-    spec_file = tmp_path / "spec.json"
-    result_file = tmp_path / "result.json"
-    write_spec(
-        str(spec_file), "gs://b/p/", _params(split_by_node=False, world_size=1), None
-    )
-
-    _worker.main(["--spec-file", str(spec_file), "--result-file", str(result_file)])
-
-    assert tpu_env_calls == []
-    assert "RAY_EXPERIMENTAL_NOSET_TPU_VISIBLE_CHIPS" not in os.environ
-    assert events == ["init", "run", "shutdown"]
-    assert json.loads(result_file.read_text())["rows"] == [20]
-
-
-def test_worker_tpu_rejects_world_size_above_host_tpus(tmp_path, monkeypatch):
-    from gcsfs.tests.perf.subsystembenchmarks.dataloading.ray_data.read import _worker
-
-    monkeypatch.setattr(accelerator, "device_kind", lambda: "tpu")
-    monkeypatch.setattr(accelerator, "local_device_count", lambda: 4)
-    inits = []
-    monkeypatch.setattr(driver, "ensure_ray_initialized", lambda: inits.append(True))
 
     spec_file = tmp_path / "spec.json"
     result_file = tmp_path / "result.json"
@@ -1035,10 +1053,86 @@ def test_worker_tpu_rejects_world_size_above_host_tpus(tmp_path, monkeypatch):
         str(spec_file), "gs://b/p/", _params(split_by_node=True, world_size=8), None
     )
 
-    with pytest.raises(ValueError, match="exceeds 4"):
+    with pytest.raises(ValueError, match=f"exceeds 4 {kind}"):
         _worker.main(["--spec-file", str(spec_file), "--result-file", str(result_file)])
 
     assert inits == []
+
+
+def test_worker_tpu_rejects_unsupported_local_world_size_before_ray_init(
+    tmp_path, monkeypatch
+):
+    from gcsfs.tests.perf.subsystembenchmarks.dataloading.ray_data.read import _worker
+
+    monkeypatch.setattr(accelerator, "device_kind", lambda: "tpu")
+    monkeypatch.setattr(accelerator, "local_device_count", lambda: 8)
+    inits = []
+    monkeypatch.setattr(
+        driver, "ensure_ray_initialized", lambda **kw: inits.append(True)
+    )
+    monkeypatch.setattr(
+        driver,
+        "_run_read_in_process",
+        lambda *a, **kw: pytest.fail("must fail before running read"),
+    )
+
+    spec_file = tmp_path / "spec.json"
+    result_file = tmp_path / "result.json"
+    write_spec(
+        str(spec_file), "gs://b/p/", _params(split_by_node=True, world_size=3), None
+    )
+
+    with pytest.raises(accelerator.AcceleratorSetupError, match="1, 2, 4, 8"):
+        _worker.main(["--spec-file", str(spec_file), "--result-file", str(result_file)])
+
+    assert inits == []
+
+
+def test_host_only_worker_still_isolates_and_bounds_ray(tmp_path, monkeypatch):
+    """A host-only child runs with GCSFS_SUBSYSTEM_DEVICE=cpu (cpu_only), yet it
+    is still the isolated accelerator child: private cluster and bounded gets."""
+    from gcsfs.tests.perf.subsystembenchmarks.dataloading.ray_data.read import _worker
+
+    monkeypatch.setenv(accelerator.DEVICE_ENV, "cpu")
+    calls = []
+    monkeypatch.setattr(
+        driver, "ensure_ray_initialized", lambda **kw: calls.append(("init", kw))
+    )
+    monkeypatch.setattr(driver, "shutdown_ray", lambda: None)
+
+    def fake_run(prefix, params, **kw):
+        calls.append(("run", kw))
+        return ReadResult([0.5], [20], 0.1, 0.2)
+
+    monkeypatch.setattr(driver, "_run_read_in_process", fake_run)
+    spec_file = tmp_path / "spec.json"
+    result_file = tmp_path / "result.json"
+    params = _params(split_by_node=True, world_size=2, **_FEATURES)
+    write_spec(str(spec_file), "gs://b/p/", params, None)
+
+    _worker.main(["--spec-file", str(spec_file), "--result-file", str(result_file)])
+
+    assert calls == [
+        ("init", {"isolated": True}),
+        ("run", {"get_timeout": driver.RAY_GET_TIMEOUT_SECONDS}),
+    ]
+
+
+def test_host_only_accelerator_read_ignores_inherited_ray_address(
+    tmp_path, monkeypatch
+):
+    """End to end through the real isolated child: a host-only (feature-column)
+    case on an accelerator host must start its own local cluster."""
+    monkeypatch.setenv(accelerator.DEVICE_ENV, "cuda")
+    # An unusable address: attaching to it fails fast instead of hanging.
+    monkeypatch.setenv("RAY_ADDRESS", "not-an-address")
+    params = _params(split_by_node=True, world_size=2, rounds=1, **_FEATURES)
+    prefix = f"{tmp_path}/features/"
+    manifest = params.ingest(prefix)
+
+    result = driver.RayDataReadDriver().run_read(prefix, params, manifest)
+
+    assert result.rows_per_epoch == [manifest["sample_count"]]
 
 
 def test_worker_shuts_down_ray_on_run_error(tmp_path, monkeypatch):
@@ -1047,10 +1141,10 @@ def test_worker_shuts_down_ray_on_run_error(tmp_path, monkeypatch):
     monkeypatch.setattr(accelerator, "device_kind", lambda: "tpu")
     monkeypatch.setattr(accelerator, "local_device_count", lambda: 8)
     shutdowns = []
-    monkeypatch.setattr(driver, "ensure_ray_initialized", lambda: None)
+    monkeypatch.setattr(driver, "ensure_ray_initialized", lambda **kw: None)
     monkeypatch.setattr(driver, "shutdown_ray", lambda: shutdowns.append(True))
 
-    def boom(prefix, params):
+    def boom(prefix, params, **kw):
         raise RuntimeError("worker boom")
 
     monkeypatch.setattr(driver, "_run_read_in_process", boom)
