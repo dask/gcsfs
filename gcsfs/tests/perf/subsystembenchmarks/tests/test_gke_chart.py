@@ -280,6 +280,16 @@ def test_chart_rejects_invalid_values(release, args, message):
 
 
 @needs_helm
+@pytest.mark.parametrize("acc_args", [(), _tpu()])
+def test_pod_hands_sigterm_to_launcher_with_time_to_clean_up(acc_args):
+    """PID 1 must be the launcher (not a wrapper shell) so SIGTERM reaches it."""
+    docs = _render_ok("ssb-save-1n-abcd", *acc_args)
+    assert _pod(docs)["spec"]["terminationGracePeriodSeconds"] == 120
+    script = _container(docs)["command"][-1]
+    assert script.strip().splitlines()[-1] == "exec bash /etc/ssb-launcher/launcher.sh"
+
+
+@needs_helm
 @pytest.mark.parametrize(
     ("bucket_type", "pinned"),
     [
@@ -436,6 +446,69 @@ def test_launcher_gpu_leaves_nccl_env_to_node_and_image(tmp_path):
         assert gone not in text, gone
 
 
+def test_launcher_run_forwarding_signals_returns_child_rc():
+    proc = subprocess.run(
+        [
+            "bash",
+            "-c",
+            f'source "{_LAUNCHER}" && rc=0 && '
+            "run_forwarding_signals python3 -c 'import sys; sys.exit(3)' || rc=$? ; "
+            'echo "RC=$rc"',
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert proc.stdout.strip() == "RC=3"
+    assert proc.stderr == ""
+
+
+def test_launcher_forwards_sigterm_as_sigint_to_benchmark_group(tmp_path):
+    """Pod deletion must reach run.py *and* its pytest child (bucket teardown)."""
+    ready, child_mark, grand_mark = (tmp_path / n for n in ("ready", "child", "grand"))
+    grandchild = (
+        "import signal, time, pathlib\n"
+        "try:\n"
+        f"    pathlib.Path({str(ready)!r}).write_text('ready')\n"
+        "    time.sleep(60)\n"
+        "except KeyboardInterrupt:\n"
+        f"    pathlib.Path({str(grand_mark)!r}).write_text('SIGINT')\n"
+    )
+    child = tmp_path / "child.py"
+    child.write_text(
+        "import pathlib, subprocess, sys\n"
+        f"g = subprocess.Popen([sys.executable, '-c', {grandchild!r}])\n"
+        "try:\n"
+        "    g.wait()\n"
+        "except KeyboardInterrupt:\n"
+        "    g.wait()\n"
+        f"    pathlib.Path({str(child_mark)!r}).write_text('SIGINT')\n"
+        "    sys.exit(130)\n"
+    )
+    proc = subprocess.Popen(
+        [
+            "bash",
+            "-c",
+            f'source "{_LAUNCHER}" && run_forwarding_signals python3 "{child}"; '
+            "echo AFTER",
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    deadline = time.time() + 30
+    while not ready.exists():
+        assert time.time() < deadline, "child never started"
+        time.sleep(0.05)
+    proc.send_signal(signal.SIGTERM)  # kubelet signals PID 1 only
+    out, _ = proc.communicate(timeout=30)
+    assert proc.returncode == 143
+    assert child_mark.read_text() == "SIGINT"
+    assert grand_mark.read_text() == "SIGINT"
+    assert "AFTER" not in out
+
+
 def test_launcher_rejects_unknown_accelerator(tmp_path):
     bin_dir = _fake_bin(tmp_path, "python3", "exit 0\n")
     env = dict(
@@ -455,6 +528,7 @@ def test_launcher_has_no_probe_or_fallback_paths():
     assert 'git -C "$dest" fetch origin' not in text
     assert '[[ "$RUN_RC" -eq 0 ]]' not in text
     assert "[[ -f /results/results.csv ]]" in text
+    assert "run_forwarding_signals python3 -m gcsfs.tests.perf.subsystembenchmarks.run" in text
     assert "export COMMIT_SHA\n" in text
     assert "export GCSFS_SUBSYSTEM_REQUIREMENTS_RESOLVED\n" in text
 

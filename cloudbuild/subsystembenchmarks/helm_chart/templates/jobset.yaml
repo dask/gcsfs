@@ -75,6 +75,9 @@ spec:
               resourceClaimTemplateName: {{ .Values.gpu.rdmaClaimTemplate | quote }}
             {{- end }}
             restartPolicy: Never
+            # Room for run.py's interrupt grace (cli.INTERRUPT_GRACE_SECONDS)
+            # to delete the case bucket after SIGTERM.
+            terminationGracePeriodSeconds: 120
             {{- if or (eq $acc "tpu") (and $pinZone .Values.zone) }}
             nodeSelector:
               {{- if eq $acc "tpu" }}
@@ -200,7 +203,7 @@ spec:
               - -c
               - |
                 trap "" SIGCONT
-                bash /etc/ssb-launcher/launcher.sh
+                exec bash /etc/ssb-launcher/launcher.sh
               resources:
                 {{- if eq $acc "tpu" }}
                 requests:

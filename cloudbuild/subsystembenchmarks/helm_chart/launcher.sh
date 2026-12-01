@@ -115,6 +115,28 @@ install_requirements_override() {
   export GCSFS_SUBSYSTEM_REQUIREMENTS_OVERRIDE="${specs[*]}"
 }
 
+# Runs "$@" in its own process group and returns its exit code. The launcher
+# is the pod's PID 1, which the kernel shields from SIGTERM unless it traps it,
+# so pod deletion, Kueue preemption and activeDeadlineSeconds would otherwise
+# SIGKILL the benchmark after the grace period without bucket cleanup. On
+# SIGTERM or SIGINT this sends SIGINT to the whole group (run.py and its
+# pytest child tear down their case buckets), waits, and exits 143 without
+# uploading partial results.
+run_forwarding_signals() {
+  local pid rc=0
+  # Monitor mode gives the job its own process group and keeps SIGINT at its
+  # default disposition (non-interactive shells ignore it in background jobs).
+  set -m
+  "$@" &
+  pid=$!
+  set +m
+  # shellcheck disable=SC2064  # expand pid now
+  trap "kill -INT -- -${pid} 2>/dev/null || true; wait ${pid} 2>/dev/null || true; exit 143" TERM INT
+  wait "$pid" || rc=$?
+  trap - TERM INT
+  return "$rc"
+}
+
 if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then
   return 0
 fi
@@ -240,7 +262,7 @@ if [[ "${SSB_REQUIRE_AMPLIFICATION:-0}" == "1" ]]; then
 fi
 
 RUN_RC=0
-python3 -m gcsfs.tests.perf.subsystembenchmarks.run "${RUN_ARGS[@]}" || RUN_RC=$?
+run_forwarding_signals python3 -m gcsfs.tests.perf.subsystembenchmarks.run "${RUN_ARGS[@]}" || RUN_RC=$?
 
 if [[ "${GCSFS_SUBSYSTEM_NODE_RANK}" == "0" ]] && [[ -n "${SSB_RESULTS_URI:-}" ]] && [[ -f /results/results.csv ]]; then
   RUN_DATE=$(date -u +%Y%m%d)
