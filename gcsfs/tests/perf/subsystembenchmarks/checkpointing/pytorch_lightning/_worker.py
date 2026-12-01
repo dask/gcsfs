@@ -119,7 +119,8 @@ def _setup_read_trainer(prefix, params, world_size=1, strategy=None):
 
 
 def _load_step(trainer, ckpt_path) -> None:
-    ck = trainer.strategy.load_checkpoint(ckpt_path)
+    # FSDP/ModelParallel otherwise torch.load(weights_only=False) the GCS objects.
+    ck = trainer.strategy.load_checkpoint(ckpt_path, weights_only=True)
     trainer.strategy.load_model_state_dict(ck)
     trainer.strategy.load_optimizer_state_dict(ck)
 

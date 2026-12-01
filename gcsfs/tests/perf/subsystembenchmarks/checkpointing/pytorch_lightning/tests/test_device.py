@@ -381,12 +381,25 @@ def test_cpu_distributed_save_and_load_use_main_mp_spawn(monkeypatch):
 def test_cpu_load_step_matches_main(monkeypatch):
     events = []
     strategy = SimpleNamespace(
-        load_checkpoint=lambda p: events.append(("load", p)) or {"state": 1},
+        load_checkpoint=lambda p, **kw: events.append(("load", p, kw)) or {"state": 1},
         load_model_state_dict=lambda ck: events.append("model"),
         load_optimizer_state_dict=lambda ck: events.append("optim"),
     )
     read_driver._load_step(SimpleNamespace(strategy=strategy), "ckpt")
-    assert events == [("load", "ckpt")]
+    # Main's timed step (no restore), but never unpickling GCS objects (FSDP and
+    # ModelParallel default to torch.load(weights_only=False)).
+    assert events == [("load", "ckpt", {"weights_only": True})]
+
+
+def test_accelerator_load_step_restricts_unpickling_to_weights():
+    events = []
+    strategy = SimpleNamespace(
+        load_checkpoint=lambda p, **kw: events.append(("load", p, kw)) or {"state": 1},
+        load_model_state_dict=lambda ck: events.append("model"),
+        load_optimizer_state_dict=lambda ck: events.append("optim"),
+    )
+    _worker._load_step(SimpleNamespace(strategy=strategy), "ckpt")
+    assert events == [("load", "ckpt", {"weights_only": True}), "model", "optim"]
 
 
 @pytest.mark.timeout(300)
