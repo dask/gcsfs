@@ -131,6 +131,49 @@ def test_env_isolation_skips_real_benchmark_runs(tmp_path):
     assert benchmark.returncode == 0, benchmark.stdout + benchmark.stderr
 
 
+def test_env_guard_tolerates_fixtureless_tests_skipped_in_setup(tmp_path):
+    """A skipif test with no fixtures (e.g. the CUDA-only tests on CPU CI) must
+    skip cleanly, not error from registering the guard after a failed setup."""
+    (tmp_path / "conftest.py").write_text(
+        "def pytest_addoption(parser):\n"
+        "    parser.addoption('--run-benchmarks', action='store_true', default=False)\n"
+    )
+    (tmp_path / "test_probe.py").write_text(
+        "import os\n"
+        "import pytest\n"
+        "@pytest.mark.skipif(True, reason='skipped in setup')\n"
+        "def test_a_skipped():\n"
+        "    pass\n"
+        "def test_b_leaks_env():\n"
+        "    os.environ['SSB_SKIP_GUARD_PROBE'] = '1'\n"
+        "def test_c_sees_no_leak():\n"
+        "    assert 'SSB_SKIP_GUARD_PROBE' not in os.environ\n"
+    )
+    env = {k: v for k, v in os.environ.items() if k != "SSB_SKIP_GUARD_PROBE"}
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-p",
+            "gcsfs.tests.perf.conftest",
+            "-p",
+            "no:cacheprovider",
+            "-q",
+            "-W",
+            "error::pluggy.PluggyTeardownRaisedWarning",
+            str(tmp_path),
+        ],
+        cwd=Path(__file__).resolve().parents[5],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "2 passed, 1 skipped" in proc.stdout, proc.stdout
+
+
 def _run_checkpointing_conftest_probe(tmp_path, test_source, env, *extra_args):
     (tmp_path / "conftest.py").write_text(
         "def pytest_addoption(parser):\n"

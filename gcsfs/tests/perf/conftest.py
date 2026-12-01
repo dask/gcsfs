@@ -43,7 +43,13 @@ def pytest_fixture_setup(fixturedef, request):
 
 @pytest.hookimpl(hookwrapper=True)
 def pytest_runtest_setup(item):
-    """Fallback env guard for tests that use no function-scoped fixtures."""
-    yield
-    if not item.config.getoption("--run-benchmarks", default=False):
+    """Fallback env guard for tests that use no function-scoped fixtures.
+
+    Only after a successful setup: a test skipped (or failed) in setup is no
+    longer on the setup stack, so it cannot take a finalizer, and never ran.
+    """
+    outcome = yield
+    if outcome.excinfo is None and not item.config.getoption(
+        "--run-benchmarks", default=False
+    ):
         _install_env_guard(item)
