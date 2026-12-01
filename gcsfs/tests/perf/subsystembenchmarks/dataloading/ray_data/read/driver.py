@@ -99,6 +99,17 @@ def _ray_get(refs, *, timeout=None, cancel_tasks=False):
         raise TimeoutError(f"Ray consumers did not finish within {timeout}s") from exc
 
 
+def _actor_resources(world_size: int) -> dict:
+    """Return one consumer actor's Ray resources once Ray can place every rank.
+
+    An actor Ray cannot place stays pending, and its ``ready()`` would wait out
+    ``RAY_GET_TIMEOUT_SECONDS``; fail fast instead.
+    """
+    resources = accelerator.ray_resources(world_size)
+    accelerator.check_ray_capacity(ray.cluster_resources(), world_size)
+    return resources
+
+
 def _actor_rank_env(kind: str, world_size: int, rank: int) -> dict[str, str]:
     """Build the explicit environment dict applied inside a Ray consumer actor.
 
@@ -325,7 +336,7 @@ def run_single_rank(dataset, params, *, get_timeout=None):
     per_epoch = []
     ttfb = None
     if _uses_actors(params):
-        resources = accelerator.ray_resources(1)
+        resources = _actor_resources(1)
         actor_env = _actor_rank_env(accelerator.device_kind(), 1, 0)
         actor = None
         try:
@@ -381,7 +392,12 @@ def run_multi_rank(dataset, params, *, get_timeout=None):
     epoch_records = []
     collate_fn = _TextParquetCollateFn() if params.fmt == "text_parquet" else None
     # Feature-column batches stay on the host, so those tasks take no accelerator.
-    resources = {} if params.has_features else accelerator.ray_resources(world_size)
+    if params.has_features:
+        resources = {}
+    elif _uses_actors(params):
+        resources = _actor_resources(world_size)
+    else:
+        resources = accelerator.ray_resources(world_size)
     actors = []
     try:
         # Split once per case, on every device, including CPU. This is a disclosed

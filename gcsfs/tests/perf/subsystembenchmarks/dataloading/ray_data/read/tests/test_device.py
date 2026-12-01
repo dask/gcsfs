@@ -361,6 +361,12 @@ def fake_tpu_actors(monkeypatch):
         return list(refs) if isinstance(refs, list) else refs
 
     monkeypatch.setattr(driver.ray, "get", fake_get)
+    # Ray registers one device per rank, as on the live tpu7x-4t (TPU: 8) and
+    # a2-ultragpu-8g (GPU: 8) hosts.
+    log["cluster_resources"] = {"CPU": 224.0, "TPU": 8.0, "GPU": 8.0}
+    monkeypatch.setattr(
+        driver.ray, "cluster_resources", lambda: dict(log["cluster_resources"])
+    )
     monkeypatch.setattr(
         driver.ray,
         "kill",
@@ -447,6 +453,31 @@ def test_tpu_actor_get_timeout_fails_fast_and_kills_actors(
     assert fake_tpu_actors["killed"] == killed
     # Actor tasks cannot be force-cancelled; killing the actors stops them.
     assert cancelled == []
+
+
+@pytest.mark.parametrize("kind", ["tpu", "cuda"])
+@pytest.mark.parametrize("multi", [True, False], ids=["multi", "single"])
+def test_actors_fail_fast_when_ray_registers_too_few_devices(
+    fake_tpu_actors, monkeypatch, kind, multi
+):
+    """A rank Ray cannot place must raise, not wait out ready()'s 3600 s timeout."""
+    monkeypatch.setattr(accelerator, "device_kind", lambda: kind)
+    name = "TPU" if kind == "tpu" else "GPU"
+    # e.g. one TPU device node per two-TensorCore chip, or failed detection.
+    fake_tpu_actors["cluster_resources"] = {"CPU": 224.0, name: 4.0 if multi else 0.0}
+    params = _params(split_by_node=multi, world_size=8 if multi else 1)
+    run = driver.run_multi_rank if multi else driver.run_single_rank
+    source = _CountingDataset() if multi else "fake-ds"
+
+    with pytest.raises(
+        accelerator.AcceleratorSetupError, match=f"registered .* {name}"
+    ):
+        run(source, params, get_timeout=driver.RAY_GET_TIMEOUT_SECONDS)
+
+    assert fake_tpu_actors["inits"] == []
+    assert fake_tpu_actors["get_timeouts"] == []
+    if multi:
+        assert source.split_calls == 0
 
 
 def test_actor_consume_timeout_kills_actors_without_cancelling_tasks(
@@ -697,6 +728,7 @@ def test_shuffled_rounds_read_files_in_a_new_order(
         # The TPU actor path, scheduled on this CPU-only test cluster.
         monkeypatch.setattr(accelerator, "device_kind", lambda: "tpu")
         monkeypatch.setattr(accelerator, "ray_resources", lambda ws: {})
+        monkeypatch.setattr(accelerator, "check_ray_capacity", lambda res, ws: None)
     shards = tmp_path / "shards"
     shards.mkdir()
     log_dir = tmp_path / "log"
