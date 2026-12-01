@@ -1982,6 +1982,7 @@ async def test_async_grpc_client_init_quota_project(
     "token, endpoint_url, env_updates, expected_endpoint",
     [
         ("anon", None, {}, "storage.googleapis.com"),
+        ("anon", None, {"GOOGLE_CLOUD_UNIVERSE_DOMAIN": ""}, "storage.googleapis.com"),
         (
             "anon",
             None,
@@ -2021,6 +2022,7 @@ async def test_anon_grpc_client_uses_secure_channel_on_non_http(
 ):
     """Anonymous gRPC clients must use TLS for https:// and scheme-less endpoints."""
     import grpc
+    from google.cloud import _storage_v2 as storage_v2
     from google.cloud.storage.asyncio.async_grpc_client import AsyncGrpcClient
 
     monkeypatch.delenv("STORAGE_EMULATOR_HOST", raising=False)
@@ -2045,16 +2047,28 @@ async def test_anon_grpc_client_uses_secure_channel_on_non_http(
     if endpoint_url is not None:
         fs_kwargs["endpoint_url"] = endpoint_url
 
-    mock_ssl_creds = object()
     mock_channel = mock.MagicMock(spec=grpc.aio.Channel)
     mock_channel.close = mock.AsyncMock()
     mock_channel._unary_unary_interceptors = []
+    transport_cls = storage_v2.StorageAsyncClient.get_transport_class("grpc_asyncio")
+    captured_ssl_creds = []
+    orig_ssl_channel_credentials = grpc.ssl_channel_credentials
+
+    def _capture_ssl_creds(*args, **kwargs):
+        creds = orig_ssl_channel_credentials(*args, **kwargs)
+        captured_ssl_creds.append(creds)
+        return creds
 
     with (
         mock.patch(
             "gcsfs.extended_gcsfs.grpc.ssl_channel_credentials",
-            return_value=mock_ssl_creds,
+            side_effect=_capture_ssl_creds,
         ) as ssl_creds_fn,
+        mock.patch.object(
+            transport_cls,
+            "create_channel",
+            wraps=transport_cls.create_channel,
+        ) as create_channel_fn,
         mock.patch(
             "gcsfs.extended_gcsfs.grpc.aio.secure_channel",
             return_value=mock_channel,
@@ -2065,7 +2079,7 @@ async def test_anon_grpc_client_uses_secure_channel_on_non_http(
         ),
         mock.patch.object(
             AsyncGrpcClient,
-            "__init__",
+            "_create_anonymous_client",
             side_effect=AssertionError("AsyncGrpcClient insecure path must not run"),
         ),
     ):
@@ -2074,14 +2088,36 @@ async def test_anon_grpc_client_uses_secure_channel_on_non_http(
 
         assert isinstance(client, AsyncGrpcClient)
         ssl_creds_fn.assert_called_once_with()
+        create_channel_fn.assert_called_once()
+        create_kwargs = create_channel_fn.call_args.kwargs
+        assert create_kwargs["host"] == expected_endpoint
+        assert create_kwargs["quota_project_id"] is None
+        assert create_kwargs["attempt_direct_path"] is False
+        assert isinstance(
+            create_kwargs["credentials"],
+            gcsfs.extended_gcsfs.AnonymousCredentials,
+        )
+        assert create_kwargs["ssl_credentials"] is captured_ssl_creds[0]
+
         secure_channel_fn.assert_called_once()
         args, kwargs = secure_channel_fn.call_args
-        assert args == (expected_endpoint, mock_ssl_creds)
+        assert args[0] == expected_endpoint
+        assert isinstance(args[1], grpc.ChannelCredentials)
         options = dict(kwargs["options"])
         assert "python-gcsfs/" in options["grpc.primary_user_agent"]
         assert options["grpc.max_send_message_length"] == -1
         assert options["grpc.max_receive_message_length"] == -1
+        assert options["grpc.keepalive_time_ms"] == 30000
+        assert options["grpc.keepalive_timeout_ms"] == 20000
+        assert options["grpc.http2.ping_timeout_ms"] == 20000
         assert client.grpc_client.transport.grpc_channel is mock_channel
+
+        expected_universe = (
+            env_updates.get("GOOGLE_CLOUD_UNIVERSE_DOMAIN") or "googleapis.com"
+        )
+        assert client.grpc_client.universe_domain == expected_universe
+        if hasattr(AsyncGrpcClient, "universe_domain"):
+            assert client.universe_domain == expected_universe
 
         await fs._close_resources()
         mock_channel.close.assert_awaited_once()
@@ -2130,14 +2166,30 @@ async def test_anon_grpc_client_uses_emulator_path_on_http(
 
 @pytest.mark.asyncio
 async def test_anon_grpc_client_empty_endpoint_raises(monkeypatch):
+    from google.api_core.client_options import ClientOptions
+    from google.cloud.storage.asyncio.async_grpc_client import AsyncGrpcClient
+
     fs = ExtendedGcsFileSystem(token="anon", skip_instance_cache=True)
     monkeypatch.setattr(
         ExtendedGcsFileSystem,
         "_grpc_location",
         property(lambda self: ""),
     )
-    with pytest.raises(ValueError, match="without an endpoint"):
+    with pytest.raises(ValueError, match="api_endpoint|without an endpoint"):
         await fs._get_grpc_client()
+
+    with pytest.raises(ValueError, match="without an endpoint"):
+        gcsfs.extended_gcsfs._SecureAnonymousAsyncGrpcClient(
+            credentials=gcsfs.extended_gcsfs.AnonymousCredentials(),
+            client_options=ClientOptions(api_endpoint=""),
+        )
+
+    with mock.patch.object(AsyncGrpcClient, "__init__", lambda self, *a, **k: None):
+        with pytest.raises(RuntimeError, match="refusing potential plaintext"):
+            gcsfs.extended_gcsfs._SecureAnonymousAsyncGrpcClient(
+                credentials=gcsfs.extended_gcsfs.AnonymousCredentials(),
+                client_options=ClientOptions(api_endpoint="storage.googleapis.com"),
+            )
 
 
 @pytest.mark.asyncio

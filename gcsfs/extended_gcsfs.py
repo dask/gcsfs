@@ -65,16 +65,16 @@ logger = logging.getLogger("gcsfs")
 USER_AGENT = "python-gcsfs"
 STORAGE_CONTROL_RPC_TIMEOUT = 30.0
 _LAYOUT_FALLBACK_TTL = 300.0
-# Detect a storage control connection that dies silently in the middle of a
-# call (no FIN/RST), so the call reconnects instead of failing every later call
-# until the kernel gives up on the socket. GCS frontends answer 10 s pings with
+# Detect a gRPC connection that dies silently in the middle of a call (no
+# FIN/RST), so the call reconnects instead of failing every later call until
+# the kernel gives up on the socket. GCS frontends answer 10 s pings with
 # GOAWAY too_many_pings, so pings go out every 30 s. On grpc >= 1.60,
 # grpc.http2.ping_timeout_ms (an undocumented grpc-core arg) is required so
 # grpc-python does not wait its 60 s default for the ping ACK;
 # grpc.keepalive_timeout_ms is still needed for TCP_USER_TIMEOUT and older
 # grpc. keepalive_permit_without_calls stays unset: GCS frontends close idle
 # connections after about 4 min (GOAWAY session_timed_out), pinged or not.
-_CONTROL_PLANE_KEEPALIVE_OPTIONS = (
+_GRPC_KEEPALIVE_OPTIONS = (
     ("grpc.keepalive_time_ms", 30000),
     ("grpc.keepalive_timeout_ms", 20000),
     ("grpc.http2.ping_timeout_ms", 20000),
@@ -316,46 +316,77 @@ async def _close_pool(pool):
 
 
 class _SecureAnonymousAsyncGrpcClient(AsyncGrpcClient):
-    """Anonymous AsyncGrpcClient backed by a pre-built TLS StorageAsyncClient."""
+    """Anonymous AsyncGrpcClient backed by a TLS-encrypted gRPC channel.
 
-    def __init__(self, grpc_client):
-        self._grpc_client = grpc_client
+    ``AsyncGrpcClient`` opens ``grpc.aio.insecure_channel`` whenever
+    ``AnonymousCredentials`` are provided. For non-``http://`` endpoints we
+    override ``_create_anonymous_client`` so ``super().__init__`` retains SDK
+    validation and instance initialization while building the transport via
+    ``transport_cls.create_channel`` over TLS.
+    """
+
+    def __init__(
+        self,
+        credentials=None,
+        client_info=None,
+        client_options=None,
+        *,
+        attempt_direct_path=False,
+    ):
+        self._gcsfs_client_info = client_info
+        self._used_secure_anonymous_client = False
+        super().__init__(
+            credentials=credentials,
+            client_info=client_info,
+            client_options=client_options,
+            attempt_direct_path=attempt_direct_path,
+        )
+        if (
+            isinstance(credentials, AnonymousCredentials)
+            and not self._used_secure_anonymous_client
+        ):
+            raise RuntimeError(
+                "AsyncGrpcClient did not invoke _create_anonymous_client; "
+                "refusing potential plaintext anonymous gRPC channel"
+            )
+
+    def _create_anonymous_client(self, client_options, credentials):
+        self._used_secure_anonymous_client = True
+        endpoint = getattr(client_options, "api_endpoint", None) or ""
+        if not endpoint:
+            raise ValueError(
+                "Cannot initialize anonymous gRPC client without an endpoint"
+            )
+        client_info = self._gcsfs_client_info or ClientInfo(
+            user_agent=f"{USER_AGENT}/{version}"
+        )
+        transport_cls = storage_v2.StorageAsyncClient.get_transport_class(
+            "grpc_asyncio"
+        )
+        channel = transport_cls.create_channel(
+            host=endpoint,
+            quota_project_id=getattr(client_options, "quota_project_id", None),
+            credentials=credentials,
+            ssl_credentials=grpc.ssl_channel_credentials(),
+            attempt_direct_path=False,
+            options=(
+                ("grpc.primary_user_agent", client_info.to_user_agent()),
+                ("grpc.max_send_message_length", -1),
+                ("grpc.max_receive_message_length", -1),
+                *_GRPC_KEEPALIVE_OPTIONS,
+            ),
+        )
+        transport = transport_cls(channel=channel, host=endpoint)
+        return storage_v2.StorageAsyncClient(
+            transport=transport,
+            client_info=client_info,
+            client_options=client_options,
+        )
 
 
 def _extract_grpc_endpoint(location):
     """Extract ``host[:port]`` from a location string without scheme or path."""
     return location.split("://", 1)[-1].split("/")[0] if location else ""
-
-
-def _create_secure_anonymous_grpc_client(endpoint, client_info, client_options):
-    """Build an anonymous AsyncGrpcClient over a TLS-encrypted gRPC channel.
-
-    ``AsyncGrpcClient`` opens ``grpc.aio.insecure_channel`` whenever
-    ``AnonymousCredentials`` are provided. For non-``http://`` endpoints we
-    construct a ``grpc.aio.secure_channel`` instead so server certificates are
-    verified and traffic is encrypted.
-    """
-    if not endpoint:
-        raise ValueError("Cannot initialize anonymous gRPC client without an endpoint")
-    channel = grpc.aio.secure_channel(
-        endpoint,
-        grpc.ssl_channel_credentials(),
-        options=(
-            ("grpc.primary_user_agent", client_info.to_user_agent()),
-            ("grpc.max_send_message_length", -1),
-            ("grpc.max_receive_message_length", -1),
-        ),
-    )
-    transport = storage_v2.services.storage.transports.StorageGrpcAsyncIOTransport(
-        channel=channel,
-        host=endpoint,
-    )
-    storage_client = storage_v2.StorageAsyncClient(
-        transport=transport,
-        client_info=client_info,
-        client_options=client_options,
-    )
-    return _SecureAnonymousAsyncGrpcClient(storage_client)
 
 
 def _parse_bool_flag(value, name):
@@ -592,18 +623,17 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
                 # client_options expects only the host:port, without any protocol or path components.
                 client_options.api_endpoint = endpoint
             client_info = ClientInfo(user_agent=f"{USER_AGENT}/{version}")
-            if isinstance(
-                self.credential, AnonymousCredentials
-            ) and not location.lower().startswith("http://"):
-                self._grpc_client = _create_secure_anonymous_grpc_client(
-                    endpoint, client_info, client_options
-                )
-            else:
-                self._grpc_client = AsyncGrpcClient(
-                    credentials=self.credential,
-                    client_info=client_info,
-                    client_options=client_options,
-                )
+            client_cls = (
+                _SecureAnonymousAsyncGrpcClient
+                if isinstance(self.credential, AnonymousCredentials)
+                and not location.lower().startswith("http://")
+                else AsyncGrpcClient
+            )
+            self._grpc_client = client_cls(
+                credentials=self.credential,
+                client_info=client_info,
+                client_options=client_options,
+            )
         return self._grpc_client
 
     async def _get_control_plane_client(self):
@@ -620,7 +650,7 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
                 "credentials": self.credential,
                 "options": [
                     ("grpc.primary_user_agent", f"{USER_AGENT}/{version}"),
-                    *_CONTROL_PLANE_KEEPALIVE_OPTIONS,
+                    *_GRPC_KEEPALIVE_OPTIONS,
                 ],
                 "quota_project_id": self._user_project,
                 # Prepend before transport_cls(channel=...) appends its logging interceptor.
