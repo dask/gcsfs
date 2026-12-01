@@ -13,6 +13,8 @@ import tempfile
 import threading
 from collections.abc import Callable, Iterator, Mapping, Sequence
 
+import psutil
+
 from gcsfs.tests.perf.subsystembenchmarks._common import (
     accelerator,
     child_env,
@@ -105,14 +107,38 @@ def _killpg_quiet(pgid: int, sig: signal.Signals) -> None:
         pass
 
 
+def _signal_session(sid: int, sig: signal.Signals) -> None:
+    """Send ``sig`` to every live process in session ``sid`` (excluding self)."""
+    self_pid = os.getpid()
+    for proc in psutil.process_iter():
+        if proc.pid == self_pid:
+            continue
+        try:
+            if os.getsid(proc.pid) != sid:
+                continue
+            proc.send_signal(sig)
+        except (
+            psutil.NoSuchProcess,
+            psutil.AccessDenied,
+            ProcessLookupError,
+            PermissionError,
+        ):
+            continue
+
+
 def _terminate_process_group(proc: subprocess.Popen[bytes], pgid: int) -> None:
+    # Child processes start with start_new_session=True, so pgid == sid.
+    # Sweep the whole session after killpg so grandchildren that moved into
+    # their own process group (e.g. Ray workers) are also torn down.
     _killpg_quiet(pgid, signal.SIGTERM)
+    _signal_session(pgid, signal.SIGTERM)
     try:
         proc.wait(timeout=_SHUTDOWN_GRACE_S)
     except subprocess.TimeoutExpired:
         pass
     finally:
         _killpg_quiet(pgid, signal.SIGKILL)
+        _signal_session(pgid, signal.SIGKILL)
         proc.wait()
 
 

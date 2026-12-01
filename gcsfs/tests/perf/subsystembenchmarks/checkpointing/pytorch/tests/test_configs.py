@@ -71,13 +71,13 @@ def _clean_env(monkeypatch):
         "GCSFS_SUBSYSTEM_SWEEP_AXES",
         "GCSFS_BENCHMARK_FILTER",
         "GCSFS_SUBSYSTEM_CONFIG",
-        "GCSFS_SUBSYSTEM_DEVICE",
         placement.NODES_ENV,
         placement.DEVICES_PER_NODE_ENV,
         placement.COLLECTED_CASES_FILE_ENV,
         placement.GROUP_ENV,
     ):
         monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv(accelerator.DEVICE_ENV, "cpu")
     yield
 
 
@@ -158,10 +158,9 @@ def test_ws16_rows_skip_on_8_gpu_host(monkeypatch):
 
 
 def test_placement_select_default_host_follows_cuda_device_count(monkeypatch):
-    from gcsfs.tests.perf.subsystembenchmarks.checkpointing._dist import MAX_RANKS
 
     monkeypatch.setenv("GCSFS_SUBSYSTEM_DEVICE", "cpu")
-    assert placement.devices_per_node() == MAX_RANKS
+    assert placement.devices_per_node() == accelerator.CPU_MAX_RANKS
 
     monkeypatch.setenv("GCSFS_SUBSYSTEM_DEVICE", "cuda")
     fake_device(monkeypatch, "cuda", 8)

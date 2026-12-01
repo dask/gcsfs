@@ -33,3 +33,25 @@ python -c 'import lightning.pytorch as pl; pl.Trainer(accelerator="cpu", strateg
 Because Lightning only targets `torch_xla` for TPUs (which is outside the
 TorchTPU stack used by these benchmarks), `checkpointing/pytorch_lightning`
 does not run on TPU.
+
+<a id="ray-sharded-torch-tpu-0.2"></a>
+## ray-sharded-torch-tpu-0.2
+
+- **Group:** `checkpointing/ray_pytorch` (`fsdp_*` and `model_parallel_*` strategies)
+- **Accelerator:** `tpu` (TorchTPU)
+- **Status:** Needs `torch_tpu>=0.3.0`. The GKE image (`torch-tpu:0.3.0-rc1`)
+  ships 0.3.0, and `pip install torch_tpu` resolves to 0.3.0. These cases fail on
+  `torch_tpu==0.2.0`.
+
+These strategies load the Hugging Face model on CPU and let FSDP2 `fully_shard`
+move each rank's shard to the TPU (`tensor.data = tensor.to(device)`).
+`torch_tpu==0.2.0` rejects that CPU-to-TPU `.data` swap. `single`/`ddp` move the
+whole model first, and `checkpointing/pytorch_{save,load,reshard}` build the model
+on the meta device, so those cases are unaffected.
+
+Minimal repro (TPU host, `torch_tpu==0.2.0`):
+
+```bash
+python -c 'import torch; p = torch.nn.Parameter(torch.zeros(2)); p.data = p.to("tpu")'
+# RuntimeError: Attempted to call `variable.set_data(tensor)`, but `variable` and `tensor` have incompatible tensor type.
+```

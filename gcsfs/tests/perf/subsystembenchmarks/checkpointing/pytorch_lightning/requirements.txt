@@ -1,5 +1,8 @@
 google-cloud-monitoring==2.32.0
-lightning>=2.6.6
+# TODO: switch to lightning==2.7.0 once released. 2.6.6 turns gs:// FSDP/ModelParallel checkpoint paths (sharded and
+# full-state, save and load) into a local ./gs:/ directory (fixed by Lightning-AI/pytorch-lightning#21775 and #21821)
+# and cannot run FSDP on CPU.
+lightning @ git+https://github.com/Lightning-AI/pytorch-lightning@422bfa2b4fe7409c91f4d1ae79f8e923761bebb2
 numpy==2.5.4
 prettytable==3.18.0
 psutil==7.2.2

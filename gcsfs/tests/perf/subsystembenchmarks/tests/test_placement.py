@@ -110,6 +110,36 @@ def test_plan_tpu_partial_slice_skipped(ws, dpn, num_nodes):
     )
 
 
+def test_plan_checks_every_phase_world_size():
+    """A reshard whose 8-rank source phase needs a partial TPU slice must skip at
+    selection, not crash in setup() after creating the bucket and staging the model."""
+    case = _case(ws=16, multi_node=True)
+    case.phase_world_sizes = lambda: (16, 8)
+    partial = placement.Skip(
+        "8-rank phase: partial multi-host TPU slices are unsupported by TorchTPU"
+    )
+    assert placement.plan(case, "tpu", 4, nodes=4) == partial
+    # --list-cases (nodes unset) sizes phases on the job's node count too.
+    assert placement.plan(case, "tpu", 4, nodes=None) == partial
+    # The 8-rank phase fits one 8-TensorCore host of a 2-host slice.
+    assert placement.plan(case, "tpu", 8, nodes=2) == placement.Placement(2, 8, 8)
+    # GPU phases may use a subset of the job's nodes.
+    assert placement.plan(case, "gpu", 4, nodes=4) == placement.Placement(4, 4, 4)
+
+
+def test_list_cases_drops_reshard_whose_source_needs_partial_tpu_slice(monkeypatch):
+    pytest.importorskip("torch")
+    monkeypatch.setenv(accelerator.DEVICE_ENV, "tpu")
+    reshard_dir = os.path.join(
+        os.path.dirname(os.path.dirname(__file__)), "checkpointing", "pytorch_reshard"
+    )
+    target = "load-llama_3_1_8b-hsdp-tp-dpr2dp4tp2-ws16-from-hsdp-tp-dpr2dp2tp2-ws8-reg"
+    monkeypatch.setenv(placement.DEVICES_PER_NODE_ENV, "8")
+    assert {"id": target, "nodes": 2} in cli.collect_cases(reshard_dir)
+    monkeypatch.setenv(placement.DEVICES_PER_NODE_ENV, "4")
+    assert target not in {c["id"] for c in cli.collect_cases(reshard_dir)}
+
+
 def test_plan_never_reads_local_device_count():
     case = _case(ws=8, multi_node=True)
     with mock.patch.object(

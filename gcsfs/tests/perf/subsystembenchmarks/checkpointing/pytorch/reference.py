@@ -1,97 +1,272 @@
 from __future__ import annotations
 
-import glob
 import hashlib
-import json
 import os
-import shutil
 import tempfile
+from collections.abc import Iterator, Mapping, Sequence
 
 import torch
+from safetensors.torch import safe_open, save_file
 from torch.distributed.tensor import DTensor
 from torch.distributed.tensor._utils import compute_local_shape_and_global_offset
 from transformers import AutoModelForCausalLM
 
-import gcsfs
 from gcsfs.tests.perf.subsystembenchmarks.checkpointing._dist import (
     _ensure_open_file_limit,
 )
+from gcsfs.tests.perf.subsystembenchmarks.checkpointing.model_staging import (
+    cache_root,
+    local_cache_key,
+    model_dir,
+    safetensors_files,
+)
+
+CANONICAL_FILENAME = ".canonical.safetensors"
 
 
-def model_dir(model_id: str) -> str:
+def canonical_path(model_id: str) -> str:
+    """Where the bf16 canonical copy of ``model_id``'s weights lives.
+
+    Inside the staged directory for ``gs://`` models (a private cache entry); under
+    ``cache_root()`` for local paths, so a user's (possibly read-only) model
+    directory is never written to.
+    """
     if model_id.startswith("gs://"):
-        name = os.path.basename(model_id.removeprefix("gs://").rstrip("/"))
-        if not name or name in {".", ".."}:
-            raise ValueError(f"Invalid GCS model_id {model_id!r}")
-        return os.path.join("/tmp", name)
-    return model_id
+        return os.path.join(model_dir(model_id), CANONICAL_FILENAME)
+    return os.path.join(cache_root(), local_cache_key(model_id) + CANONICAL_FILENAME)
 
 
-def _has_safetensors(path: str) -> bool:
-    if not os.path.isfile(os.path.join(path, "config.json")):
-        return False
-    index_file = os.path.join(path, "model.safetensors.index.json")
-    if os.path.exists(index_file):
-        try:
-            with open(index_file) as f:
-                weight_map = json.load(f)["weight_map"]
-        except Exception:
-            return False
-        shards = set(weight_map.values())
-        return bool(shards) and all(
-            os.path.isfile(os.path.join(path, s)) for s in shards
-        )
-    files = [
-        os.path.basename(p) for p in glob.glob(os.path.join(path, "*.safetensors"))
-    ]
-    return bool(files) and not any("-of-" in f for f in files)
+def _source_safetensors(staged_dir: str) -> list[str]:
+    paths = safetensors_files(staged_dir)
+    if not paths:
+        raise FileNotFoundError(f"no safetensors in {staged_dir}")
+    return paths
 
 
-def stage_model(model_id: str) -> str:
-    target_dir = model_dir(model_id)
-    if _has_safetensors(target_dir):
-        return target_dir
-    if not model_id.startswith("gs://"):
-        raise FileNotFoundError(f"no safetensors in {target_dir}")
-
-    fs = gcsfs.GCSFileSystem()
-    prefix = model_id.removeprefix("gs://").rstrip("/")
-    entries = [
-        e
-        for e in fs.ls(prefix, detail=True)
-        if e.get("type") != "directory" and not e["name"].endswith("/")
-    ]
-    parent = os.path.dirname(target_dir)
-    basename = os.path.basename(target_dir)
-    tmp_dir = tempfile.mkdtemp(prefix=f".{basename}.", dir=parent)
+def _safetensors_match_params(
+    paths: Sequence[str], param_shapes: Mapping[str, tuple[int, ...]]
+) -> bool:
+    seen: set[str] = set()
     try:
-        if entries:
-            real_tmp = os.path.realpath(tmp_dir)
-            rpaths = []
-            lpaths = []
-            for e in entries:
-                fname = os.path.basename(e["name"])
-                if not fname or fname in {".", ".."}:
-                    raise ValueError(f"Invalid remote object key {e['name']!r}")
-                lpath = os.path.join(tmp_dir, fname)
-                if os.path.commonpath([real_tmp, os.path.realpath(lpath)]) != real_tmp:
-                    raise ValueError(
-                        f"Refusing to write outside {tmp_dir}: {e['name']!r}"
-                    )
-                rpaths.append(e["name"])
-                lpaths.append(lpath)
-            fs.get(rpaths, lpaths)
-        if not _has_safetensors(tmp_dir):
-            raise FileNotFoundError(f"no safetensors in {target_dir}")
-        shutil.rmtree(target_dir, ignore_errors=True)
-        os.replace(tmp_dir, target_dir)
-    except BaseException:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
-        raise
-    return target_dir
+        for path in paths:
+            with safe_open(path, framework="pt", device="cpu") as sf:
+                for key in sf.keys():
+                    if key not in param_shapes or key in seen:
+                        return False
+                    sl = sf.get_slice(key)
+                    if (
+                        tuple(sl.get_shape()) != param_shapes[key]
+                        or sl.get_dtype() != "BF16"
+                    ):
+                        return False
+                    seen.add(key)
+    except Exception:
+        return False
+    return len(seen) == len(param_shapes)
 
 
-def load_weights(model_id: str) -> dict[str, torch.Tensor]:
+class MmapWeightStore(Mapping[str, torch.Tensor]):
+    """Read-only mmap-backed safetensors weight store shared via the OS page cache."""
+
+    def __init__(self, paths: Sequence[str]) -> None:
+        self._paths: tuple[str, ...] = tuple(paths)
+        self._handles: list | None = None
+        self._closed: bool = False
+        self._key_to_idx: dict[str, int] = {}
+        self._open_handles()
+        assert self._handles is not None
+        for idx, handle in enumerate(self._handles):
+            for key in handle.keys():
+                self._key_to_idx[key] = idx
+
+    def _open_handles(self) -> None:
+        handles = []
+        try:
+            for path in self._paths:
+                handle = safe_open(path, framework="pt", device="cpu")
+                handle.__enter__()
+                handles.append(handle)
+        except BaseException:
+            for handle in handles:
+                try:
+                    handle.__exit__(None, None, None)
+                except Exception:
+                    pass
+            raise
+        self._handles = handles
+
+    def _handle_for(self, key: str):
+        if self._closed:
+            raise ValueError("MmapWeightStore is closed")
+        idx = self._key_to_idx[key]
+        if self._handles is None:
+            self._open_handles()
+        assert self._handles is not None
+        return self._handles[idx]
+
+    def get_shape(self, key: str) -> tuple[int, ...]:
+        return tuple(self._handle_for(key).get_slice(key).get_shape())
+
+    def get_slice(self, key: str, slices: tuple[slice, ...]) -> torch.Tensor:
+        tensor = self._handle_for(key).get_slice(key)[slices]
+        return (
+            tensor
+            if tensor.dtype == torch.bfloat16
+            else tensor.to(dtype=torch.bfloat16)
+        )
+
+    def __getitem__(self, key: str) -> torch.Tensor:
+        tensor = self._handle_for(key).get_tensor(key)
+        return (
+            tensor
+            if tensor.dtype == torch.bfloat16
+            else tensor.to(dtype=torch.bfloat16)
+        )
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._key_to_idx)
+
+    def __len__(self) -> int:
+        return len(self._key_to_idx)
+
+    def __contains__(self, key: object) -> bool:
+        return key in self._key_to_idx
+
+    def close(self) -> None:
+        handles = getattr(self, "_handles", None)
+        if handles is not None:
+            for handle in handles:
+                try:
+                    handle.__exit__(None, None, None)
+                except Exception:
+                    pass
+            self._handles = None
+        key_to_idx = getattr(self, "_key_to_idx", None)
+        if key_to_idx is not None:
+            key_to_idx.clear()
+        self._closed = True
+
+    clear = close
+
+    def __enter__(self) -> MmapWeightStore:
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
+    def __getstate__(self) -> dict:
+        return {
+            "paths": self._paths,
+            "key_to_idx": self._key_to_idx,
+            "closed": self._closed,
+        }
+
+    def __setstate__(self, state: dict) -> None:
+        self._paths = state["paths"]
+        self._key_to_idx = state["key_to_idx"]
+        self._closed = state["closed"]
+        self._handles = None
+
+
+def ensure_canonical_weights(model_id: str) -> str:
+    """Ensure staged weights match ``build_model`` FQNs/shapes/bf16.
+
+    Writes a canonical copy at ``canonical_path(model_id)`` when they do not.
+    """
+    from gcsfs.tests.perf.subsystembenchmarks.checkpointing.pytorch.model import (
+        build_model,
+    )
+
+    staged_dir = model_dir(model_id)
+    meta_model = build_model(model_id)
+    param_shapes = {name: tuple(p.shape) for name, p in meta_model.named_parameters()}
+    del meta_model
+
+    source_shards = _source_safetensors(staged_dir)
+    canonical = canonical_path(model_id)
+
+    if _safetensors_match_params(source_shards, param_shapes):
+        if os.path.exists(canonical):
+            try:
+                os.unlink(canonical)
+            except FileNotFoundError:
+                pass
+        return staged_dir
+
+    if os.path.isfile(canonical):
+        max_source_mtime = max(os.path.getmtime(p) for p in source_shards)
+        if os.path.getmtime(
+            canonical
+        ) >= max_source_mtime and _safetensors_match_params([canonical], param_shapes):
+            return staged_dir
+
+    model = AutoModelForCausalLM.from_pretrained(
+        staged_dir, dtype=torch.bfloat16, local_files_only=True
+    )
+    state = model.state_dict()
+    del model
+
+    missing = [key for key in param_shapes if key not in state]
+    if missing:
+        raise KeyError(
+            f"Canonicalizing {model_id}: missing expected parameters in state_dict: {missing}"
+        )
+
+    seen_storage_ptrs: set[int] = set()
+    tensors: dict[str, torch.Tensor] = {}
+    for key in param_shapes:
+        t = state[key].detach().to(device="cpu", dtype=torch.bfloat16)
+        storage_ptr = t.untyped_storage().data_ptr()
+        if not t.is_contiguous() or storage_ptr in seen_storage_ptrs:
+            t = t.clone().contiguous()
+            storage_ptr = t.untyped_storage().data_ptr()
+        seen_storage_ptrs.add(storage_ptr)
+        tensors[key] = t
+    del state
+
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            dir=os.path.dirname(canonical),
+            prefix=".canonical.",
+            suffix=".tmp",
+            delete=False,
+        ) as tmp:
+            tmp_path = tmp.name
+        save_file(tensors, tmp_path)
+        os.replace(tmp_path, canonical)
+        tmp_path = None
+    finally:
+        if tmp_path is not None and os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+    return staged_dir
+
+
+def load_weights(model_id: str) -> MmapWeightStore:
+    """Open the staged weights read-only, preferring the canonical copy.
+
+    Ranks only open files: the launching process runs ``ensure_canonical_weights``
+    once (``DCPDriver.prepare``) before launching them.
+    """
+    staged_dir = model_dir(model_id)
+    canonical = canonical_path(model_id)
+    if os.path.isfile(canonical):
+        return MmapWeightStore([canonical])
+    return MmapWeightStore(_source_safetensors(staged_dir))
+
+
+def load_shared_weights(model_id: str) -> dict[str, torch.Tensor]:
+    """Main's CPU loader: the full state dict in shared memory for ``mp.spawn`` ranks."""
     _ensure_open_file_limit()
     model = AutoModelForCausalLM.from_pretrained(
         model_dir(model_id), dtype=torch.bfloat16, local_files_only=True

@@ -217,7 +217,14 @@ def test_run_ci_gives_each_case_its_own_port_block():
 
 
 def test_run_ci_is_valid_bash():
-    subprocess.run(["bash", "-n", _RUN_CI], check=True)
+    subprocess.run(["bash", "-n", _RUN_CI], check=True, timeout=30)
+
+
+def test_setup_sh_is_valid_bash():
+    setup_path = os.path.join(
+        _REPO_ROOT, "cloudbuild", "subsystembenchmarks", "scripts", "setup.sh"
+    )
+    subprocess.run(["bash", "-n", setup_path], check=True, timeout=30)
 
 
 _CLOUDBUILD = os.path.join(
@@ -262,12 +269,17 @@ def test_cloudbuild_passes_the_ci_model_id_to_run_ci():
     assert 'CI_MODEL_ID="${CI_MODEL_ID:-gs://huggingface-model-weights/gpt2}"' in text
 
 
-def test_run_ci_stages_the_model_under_its_own_basename():
-    # checkpointing/*/common.py loads a gs:// model id from /tmp/<basename>.
+def test_run_ci_stages_the_model_under_its_own_basename(monkeypatch):
+    # CPU checkpoint cases load a gs:// model id from /tmp/<basename>.
+    from gcsfs.tests.perf.subsystembenchmarks._common import accelerator
+    from gcsfs.tests.perf.subsystembenchmarks.checkpointing import model_staging
+
     text = _run_ci_text()
     assert 'MODEL_DIR=$(basename "${CI_MODEL_ID%/}")' in text
     assert 'mv "$HOME/$MODEL_DIR" "/tmp/$MODEL_DIR"' in text
     assert '"$HOME/gpt2"' not in text
+    monkeypatch.setenv(accelerator.DEVICE_ENV, "cpu")
+    assert model_staging.model_dir("gs://bucket/models/gpt2/") == "/tmp/gpt2"
 
 
 def test_upload_results_works_without_nightly_venv():
