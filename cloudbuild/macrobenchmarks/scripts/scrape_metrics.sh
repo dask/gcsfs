@@ -86,6 +86,7 @@ run_calculate() {
       --training-strategy "${_TRAINING_STRATEGY}" \
       --tensor-parallel-size "${_TENSOR_PARALLEL_SIZE}" \
       --data-parallel-size "${_DATA_PARALLEL_SIZE}" \
+      --parallel-upload "${_PARALLEL_UPLOAD:-}" \
       --simulated-step-compute-seconds "${_SIMULATED_STEP_COMPUTE_SECONDS}" \
       --per-device-batch "${_PER_DEVICE_BATCH}" --grad-accum "${_GRAD_ACCUM}" \
       --dataloader-workers "${_DATALOADER_WORKERS}" \

@@ -1149,6 +1149,7 @@ def main(argv=None) -> None:
     parser.add_argument("--shuffle-max-buffer-input-shards", type=int)
     parser.add_argument("--dataloader-prefetch-factor", type=int)
     parser.add_argument("--image")
+    parser.add_argument("--parallel-upload", choices=("", "true", "false"), default="")
     args = parser.parse_args(argv)
 
     tables = raw_store.read_raw_metrics(args.in_dir, run_type=args.run_type)
@@ -1276,6 +1277,9 @@ def main(argv=None) -> None:
     if model_parallel:
         dimensions["tensor_parallel_size"] = args.tensor_parallel_size
         dimensions["data_parallel_size"] = args.data_parallel_size
+    # Set only when the run sets _PARALLEL_UPLOAD; N/A otherwise.
+    if args.parallel_upload:
+        dimensions["parallel_upload"] = args.parallel_upload == "true"
     row = build_summary_row(
         run_id=args.run_id,
         workload_name=args.workload_name,

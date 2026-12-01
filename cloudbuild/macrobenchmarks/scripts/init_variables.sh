@@ -63,6 +63,21 @@ case "${_TRAINING_STRATEGY:-ddp}" in
   model_parallel_sharded|model_parallel_full) ;;
   *) echo "ERROR: _TRAINING_STRATEGY must be ddp, fsdp_sharded, fsdp_full, or a model_parallel_* value (got '${_TRAINING_STRATEGY}')."; exit 1 ;;
 esac
+case "${_PARALLEL_UPLOAD:-}" in
+  "") ;;
+  true|false)
+    if [ "${_WORKLOAD}" != "hf-datasets-pytorch-lightning" ]; then
+      echo "ERROR: _PARALLEL_UPLOAD needs _WORKLOAD=hf-datasets-pytorch-lightning (got '${_WORKLOAD}')."; exit 1
+    fi
+    if [ "${_PARALLEL_UPLOAD}" = "true" ]; then
+      case "${_TRAINING_STRATEGY:-ddp}" in
+        ddp|fsdp_full|model_parallel_full) ;;
+        *) echo "ERROR: _PARALLEL_UPLOAD=true needs _TRAINING_STRATEGY ddp, fsdp_full or model_parallel_full (got '${_TRAINING_STRATEGY}')."; exit 1 ;;
+      esac
+    fi
+    ;;
+  *) echo "ERROR: _PARALLEL_UPLOAD must be true, false or empty (got '${_PARALLEL_UPLOAD}')."; exit 1 ;;
+esac
 # Reject an unknown seed-checkpoint toggle before provisioning anything.
 case "${_SEED_CHECKPOINT:-true}" in
   true|false) ;;
