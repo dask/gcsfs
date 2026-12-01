@@ -39,6 +39,19 @@ def test_preflight_reports_bucket_create_failure():
         )
 
 
+@pytest.mark.parametrize("rmdir_error", [None, FileNotFoundError("404")])
+def test_preflight_deletes_bucket_when_interrupted_during_create(rmdir_error):
+    """Pod termination (SIGINT) can land after GCS created the bucket."""
+    fake_fs = MagicMock()
+    fake_fs.mkdir.side_effect = KeyboardInterrupt
+    fake_fs.rmdir.side_effect = rmdir_error
+
+    with pytest.raises(KeyboardInterrupt):
+        preflight.check("my-project", "us-central1", "ssb-pf", set(), fs=fake_fs)
+    created_name = fake_fs.mkdir.call_args.args[0]
+    fake_fs.rmdir.assert_called_once_with(created_name)
+
+
 def _model_listing(*entries):
     return [{"name": name, "type": kind} for name, kind in entries]
 

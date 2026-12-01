@@ -448,7 +448,8 @@ uninstall_release() {
 release_is_ours() {
   local rel="$1" owner
   owner=$(helm get values "$rel" --kube-context "$KUBE_CONTEXT" --namespace "$NAMESPACE" -o json \
-    | python3 -c 'import json, sys; print((json.load(sys.stdin) or {}).get("buildId", ""))') || return 1
+    | python3 -c 'import json, sys; print((json.loads(sys.stdin.read() or "{}") or {}).get("buildId", ""))') \
+    || return 1
   [[ "$owner" == "$BUILD_ID" ]]
 }
 

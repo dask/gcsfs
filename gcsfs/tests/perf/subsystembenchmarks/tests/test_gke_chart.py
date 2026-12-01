@@ -755,7 +755,13 @@ case "$1" in
       exit "$STUB_INSTALL_RC"
     fi
     ;;
-  get) printf '{"buildId": "%s"}\n' "${STUB_OWNER:-}" ;;
+  get)
+    if [[ "${STUB_GET_RC:-0}" != 0 ]]; then
+      echo "Error: release: not found" >&2
+      exit "$STUB_GET_RC"
+    fi
+    printf '{"buildId": "%s"}\n' "${STUB_OWNER:-}"
+    ;;
   uninstall)
     echo "uninstall-start $2" >> "$STUB_STATE/uninstalls.log"
     sleep "${STUB_UNINSTALL_SLEEP:-0}"
@@ -1308,6 +1314,19 @@ def test_run_gke_failed_install_only_uninstalls_own_release(
     )
     assert proc.returncode == 1
     assert bool(_helm(calls, "uninstall")) is uninstalled
+
+
+def test_run_gke_failed_install_without_release_is_not_a_traceback(tmp_path):
+    """A rejected install leaves no release; that is not a Python crash."""
+    proc, calls = _run_gke(
+        tmp_path,
+        [*_GPU_ARGS, "--group", "dataloading/webdataset"],
+        STUB_INSTALL_RC="1",
+        STUB_GET_RC="1",
+    )
+    assert proc.returncode == 1
+    assert "Traceback" not in proc.stderr
+    assert not _helm(calls, "uninstall")
 
 
 def test_run_gke_logs_uninstall_failures(tmp_path):
