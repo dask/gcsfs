@@ -549,7 +549,7 @@ hours, so its build timeout is Cloud Build's maximum (24 h):
 | `_GKE_CLUSTER_LOCATION` | empty | Region or zone of `_GKE_CLUSTER` for `get-credentials` (required). |
 | `_GKE_NAMESPACE` | `default` | Target Kubernetes namespace for Helm releases and pods. |
 | `_GKE_QUEUE` | empty | Kueue LocalQueue label (`kueue.x-k8s.io/queue-name`); required for `gpu`, optional for `tpu`. |
-| `_GKE_SERVICE_ACCOUNT` | empty | Kubernetes service account TPU pods run as (Workload Identity); required for `tpu`. GPU pods use the node service account. |
+| `_GKE_SERVICE_ACCOUNT` | empty | Kubernetes service account the pods run as (Workload Identity); required for `tpu`. Empty on `gpu` uses the namespace's `default` service account. |
 | `_TPU_PRIORITY` | `low` | TPU Kueue priority class and pod priority class (`medium`, `low`, or `very-low`). |
 | `_TPU_DURATION` | `180` | TPU `declared-duration-minutes` (1-180); set it no higher than the namespace's own time limit. |
 | `_TPU_PLACEMENT_POLICY` | empty | Optional `cloud.google.com/placement-policy-name` for multi-node TPU releases (leave empty when the cluster injects one). |
@@ -561,8 +561,8 @@ hours, so its build timeout is Cloud Build's maximum (24 h):
   - Trigger service account: permission to create JobSets, ConfigMaps and
     Secrets in `_GKE_NAMESPACE` and `container.clusters.connect` for the DNS
     endpoint, granted the way each shared cluster's admins require.
-  - Pod identities (the GPU node pool's service account, and the Google
-    service account that `_GKE_SERVICE_ACCOUNT` maps to for TPU):
+  - Pod identity (the Workload Identity principal of `_GKE_SERVICE_ACCOUNT`,
+    or of the namespace's `default` service account on GPU when it is empty):
     `roles/storage.admin` conditioned on `<_INFRA_PREFIX>-*` buckets in
     `<build-project>`, object write on `gs://<_INFRA_PREFIX>-run-results`,
     `roles/monitoring.viewer` in `<build-project>`, and
