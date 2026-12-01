@@ -812,17 +812,68 @@ def test_collect_cases_raises_on_unmatched_filter():
         run.cli.collect_cases(suite_dir, filter_expr="no_such_case_xyz")
 
 
-def _fake_pytest_run(monkeypatch, *, rc=0, write_json=False):
-    """Stub the pytest subprocess in cli.run_suite."""
+class _FakePytest:
+    """Stand-in for the pytest ``subprocess.Popen`` in ``cli.run_suite``."""
 
-    def fake_run(cmd, env=None, text=None):
+    def __init__(self, cmd, rc=0, write_json=False, waits=()):
+        self.cmd = cmd
+        self.rc = rc
+        self.waits = list(waits)  # exceptions raised by successive wait() calls
+        self.wait_timeouts = []
+        self.killed = False
         if write_json:
             json_arg = next(a for a in cmd if a.startswith("--benchmark-json="))
             with open(json_arg.split("=", 1)[1], "w") as f:
                 json.dump({"benchmarks": [{"name": "c", "stats": {}}]}, f)
-        return subprocess.CompletedProcess(cmd, rc)
 
-    monkeypatch.setattr(run.cli.subprocess, "run", fake_run)
+    def wait(self, timeout=None):
+        self.wait_timeouts.append(timeout)
+        if self.waits:
+            raise self.waits.pop(0)
+        return self.rc
+
+    def kill(self):
+        self.killed = True
+
+
+def _fake_pytest_run(monkeypatch, *, rc=0, write_json=False, waits=()):
+    """Stub the pytest subprocess in cli.run_suite; return the started fakes."""
+    started = []
+
+    def fake_popen(cmd, env=None, text=None):
+        started.append(_FakePytest(cmd, rc, write_json, waits))
+        return started[-1]
+
+    monkeypatch.setattr(run.cli.subprocess, "Popen", fake_popen)
+    return started
+
+
+def test_run_suite_lets_pytest_tear_down_after_ctrl_c(monkeypatch, tmp_path):
+    """Ctrl-C reaches pytest too; killing it at once (subprocess.run) would orphan
+    launched worker sessions (own process groups) and leak the case bucket."""
+    from gcsfs.tests.perf.subsystembenchmarks._common import placement
+
+    monkeypatch.delenv(placement.NODES_ENV, raising=False)
+    started = _fake_pytest_run(monkeypatch, waits=[KeyboardInterrupt()])
+    with pytest.raises(KeyboardInterrupt):
+        run.cli.run_suite("suite", str(tmp_path))
+    assert started[0].wait_timeouts == [None, run.cli.INTERRUPT_GRACE_SECONDS]
+    assert not started[0].killed
+
+
+@pytest.mark.parametrize(
+    "second", [subprocess.TimeoutExpired("pytest", 1), KeyboardInterrupt()]
+)
+def test_run_suite_kills_pytest_after_grace_or_second_ctrl_c(
+    monkeypatch, tmp_path, second
+):
+    from gcsfs.tests.perf.subsystembenchmarks._common import placement
+
+    monkeypatch.delenv(placement.NODES_ENV, raising=False)
+    started = _fake_pytest_run(monkeypatch, waits=[KeyboardInterrupt(), second])
+    with pytest.raises(KeyboardInterrupt):
+        run.cli.run_suite("suite", str(tmp_path))
+    assert started[0].killed
 
 
 @pytest.mark.parametrize("rc", [0, 1, 5])
@@ -893,22 +944,12 @@ def test_run_suite_passes_exitfirst_only_on_multi_node(
     for key, val in env_vars.items():
         monkeypatch.setenv(key, val)
 
-    seen_cmds = []
-
-    def fake_run(cmd, env=None, text=None):
-        seen_cmds.append(cmd)
-        if not expect_benchmark_disable:
-            json_arg = next(a for a in cmd if a.startswith("--benchmark-json="))
-            with open(json_arg.split("=", 1)[1], "w") as f:
-                json.dump({"benchmarks": [{"name": "c", "stats": {}}]}, f)
-        return subprocess.CompletedProcess(cmd, 0)
-
-    monkeypatch.setattr(run.cli.subprocess, "run", fake_run)
+    started = _fake_pytest_run(monkeypatch, write_json=not expect_benchmark_disable)
     rc, _ = run.cli.run_suite("suite", str(tmp_path))
     assert rc == 0
-    assert len(seen_cmds) == 1
-    assert ("-x" in seen_cmds[0]) is expect_exitfirst
-    assert ("--benchmark-disable" in seen_cmds[0]) is expect_benchmark_disable
+    assert len(started) == 1
+    assert ("-x" in started[0].cmd) is expect_exitfirst
+    assert ("--benchmark-disable" in started[0].cmd) is expect_benchmark_disable
 
 
 def test_run_suite_follower_without_rows_is_not_a_failure(monkeypatch, tmp_path):

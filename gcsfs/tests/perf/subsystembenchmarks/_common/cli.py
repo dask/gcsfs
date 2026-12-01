@@ -8,6 +8,8 @@ from gcsfs.tests.perf.subsystembenchmarks._common import nodes, placement
 
 # Per-case timeout (in seconds) overriding pyproject.toml's 1800s default.
 CASE_TIMEOUT_SECONDS = 7200
+# How long run.py lets an interrupted pytest clean up (workers, case bucket).
+INTERRUPT_GRACE_SECONDS = 120
 
 
 def tests_globs(suite_dir):
@@ -100,10 +102,31 @@ def run_suite(suite_dir, results_dir, filter_expr=None):
         disable_benchmark=is_follower,
         exitfirst=(node_group is not None),
     )
-    rc = subprocess.run(cmd, env=os.environ.copy(), text=True).returncode
+    rc = _run_pytest(cmd, os.environ.copy())
     csv_path = (
         generate_csv(json_path, results_dir)
         if not is_follower and os.path.exists(json_path)
         else None
     )
     return rc, csv_path
+
+
+def _run_pytest(cmd, env) -> int:
+    """Run the pytest child and return its exit code.
+
+    Ctrl-C reaches pytest too (same process group). Unlike ``subprocess.run``, which
+    kills the child 0.25 s after ``KeyboardInterrupt``, this waits up to
+    ``INTERRUPT_GRACE_SECONDS`` so pytest can tear down launched worker sessions
+    (their own process groups) and delete the case bucket; a second Ctrl-C or the
+    timeout kills it.
+    """
+    proc = subprocess.Popen(cmd, env=env, text=True)
+    try:
+        return proc.wait()
+    except KeyboardInterrupt:
+        try:
+            proc.wait(timeout=INTERRUPT_GRACE_SECONDS)
+        except (subprocess.TimeoutExpired, KeyboardInterrupt):
+            proc.kill()
+            proc.wait()
+        raise
