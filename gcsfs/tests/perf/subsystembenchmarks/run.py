@@ -33,6 +33,10 @@ from gcsfs.tests.perf.subsystembenchmarks.dataloading.rcu import (
     rcu_state,
 )
 
+# Groups with a checkpoint save that uses parallel upload: Lightning's
+# single-file saves write with fs.pipe().
+PARALLEL_UPLOAD_GROUPS = ("checkpointing/pytorch_lightning",)
+
 
 def discover_groups():
     """Return runnable ``<subsystem>/<engine>`` benchmark groups."""
@@ -60,6 +64,18 @@ def _setup_environment(args):
     else:
         os.environ.pop(placement.CASES_ENV, None)
     os.environ["GCSFS_SUBSYSTEM_BUCKET_TYPE"] = args.bucket_type
+    # Lightning creates its own filesystems, so the switch reaches them through
+    # FSSPEC_GCS_PARALLEL_UPLOAD. Harness decisions read the subsystem-only var
+    # so a shell-level gcsfs env var cannot alter unit tests or direct pytest runs.
+    if args.parallel_upload:
+        os.environ["GCSFS_SUBSYSTEM_PARALLEL_UPLOAD"] = args.parallel_upload
+        os.environ["FSSPEC_GCS_PARALLEL_UPLOAD"] = args.parallel_upload
+    else:
+        os.environ.pop("GCSFS_SUBSYSTEM_PARALLEL_UPLOAD", None)
+        os.environ.pop("FSSPEC_GCS_PARALLEL_UPLOAD", None)
+    if args.parallel_upload == "true" and args.bucket_type == "zonal":
+        # Zonal writes use parallel upload only when they are finalized.
+        os.environ["FSSPEC_GCS_FINALIZE_ON_CLOSE"] = "true"
     if args.list_cases:
         return
     os.environ["GCSFS_SUBSYSTEM_BUCKET_PREFIX"] = args.bucket_prefix
@@ -112,6 +128,13 @@ def _build_parser():
         "--zone",
         help="placement zone; required when --bucket-type is zonal, rapid_cache_* or "
         "*_rcu_*",
+    )
+    parser.add_argument(
+        "--parallel-upload",
+        choices=("true", "false"),
+        default=None,
+        help="turn gcsfs parallel upload on or off for the whole run; unset follows "
+        "the gcsfs default",
     )
     parser.add_argument(
         "--model-id",
@@ -190,6 +213,19 @@ def parse_args(argv=None):
                 f"--group={args.group} has only write scenarios, which are "
                 f"skipped on --bucket-type={args.bucket_type} "
                 "(use *_rcu_z for RCU checkpoint saves)"
+            )
+    if args.parallel_upload == "true":
+        if args.group not in PARALLEL_UPLOAD_GROUPS:
+            parser.error(
+                "--parallel-upload=true needs a group whose saves use parallel "
+                f"upload ({', '.join(PARALLEL_UPLOAD_GROUPS)}), got "
+                f"--group={args.group}"
+            )
+        if rcu_state(args.bucket_type) in ("warm", "cold"):
+            # *_rcu_warm/cold runs have no saves.
+            parser.error(
+                "--parallel-upload=true is not supported with "
+                f"--bucket-type={args.bucket_type}"
             )
     if args.list_cases:
         return args

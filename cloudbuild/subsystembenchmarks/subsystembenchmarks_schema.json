@@ -87,6 +87,7 @@
       {"name": "checkpoint_read_request_count", "type": "INTEGER", "description": "Count of GCS ReadObject and BidiReadObject requests for the isolated case bucket during the measurement window."},
       {"name": "checkpoint_physical_size_bytes", "type": "INTEGER", "description": "Total physical size in bytes of the checkpoint files."},
       {"name": "checkpoint_strategy", "type": "STRING", "description": "Checkpointing strategy used (single, ddp, fsdp, etc.)."},
+      {"name": "parallel_upload", "type": "BOOLEAN", "description": "Populated by checkpoint saves when the run sets --parallel-upload. Whether the timed save used a gcsfs parallel upload."},
       {"name": "checkpoint_write_throughput_mean_bytes_per_second", "type": "FLOAT", "description": "Mean write throughput in bytes per second for the checkpoint save operation."},
       {"name": "checkpoint_read_throughput_mean_bytes_per_second", "type": "FLOAT", "description": "Mean read throughput in bytes per second for the checkpoint load operation."},
       {"name": "model_id", "type": "STRING", "description": "Hugging Face model ID or path used for the benchmark."},

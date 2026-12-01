@@ -402,6 +402,166 @@ def test_setup_environment_propagates_rcu_rapid_write_to_spawned_child_process(
     assert proc.stdout.strip() == str(expected)
 
 
+@pytest.mark.parametrize(
+    "group", ["checkpointing/ray_pytorch", "dataloading/huggingface_datasets"]
+)
+def test_parse_args_parallel_upload_true_needs_a_group_with_parallel_upload_saves(
+    capsys, group
+):
+    with pytest.raises(SystemExit):
+        run.parse_args([f"--group={group}", "--parallel-upload=true"] + _REQUIRED)
+    err = capsys.readouterr().err
+    assert "--parallel-upload=true" in err
+    assert "checkpointing/pytorch_lightning" in err
+
+
+def test_parse_args_accepts_parallel_upload_true_for_lightning_saves():
+    args = run.parse_args(
+        ["--group=checkpointing/pytorch_lightning", "--parallel-upload=true"]
+        + _REQUIRED
+    )
+    assert args.parallel_upload == "true"
+
+
+@pytest.mark.parametrize(
+    "group",
+    [
+        "checkpointing/pytorch_lightning",
+        "checkpointing/ray_pytorch",
+        "dataloading/huggingface_datasets",
+    ],
+)
+def test_parse_args_parallel_upload_false_is_accepted_for_any_group(group):
+    args = run.parse_args([f"--group={group}", "--parallel-upload=false"] + _REQUIRED)
+    assert args.parallel_upload == "false"
+
+
+@pytest.mark.parametrize("bucket_type", ["standard_rcu_z", "hns_rcu_z"])
+def test_parse_args_accepts_parallel_upload_true_on_rcu_z(bucket_type):
+    args = run.parse_args(
+        [
+            "--group=checkpointing/pytorch_lightning",
+            f"--bucket-type={bucket_type}",
+            "--zone=us-central1-a",
+            "--parallel-upload=true",
+        ]
+        + _REQUIRED
+    )
+    assert args.parallel_upload == "true"
+
+
+@pytest.mark.parametrize(
+    "bucket_type",
+    ["standard_rcu_warm", "standard_rcu_cold", "hns_rcu_warm", "hns_rcu_cold"],
+)
+def test_parse_args_parallel_upload_true_rejects_rcu_warm_and_cold(capsys, bucket_type):
+    """*_rcu_warm/cold runs have no saves."""
+    with pytest.raises(SystemExit):
+        run.parse_args(
+            [
+                "--group=checkpointing/pytorch_lightning",
+                f"--bucket-type={bucket_type}",
+                "--zone=us-central1-a",
+                "--parallel-upload=true",
+            ]
+            + _REQUIRED
+        )
+    err = capsys.readouterr().err
+    assert "--parallel-upload=true" in err
+    assert f"--bucket-type={bucket_type}" in err
+
+
+def test_parse_args_rejects_unknown_parallel_upload_value(capsys):
+    with pytest.raises(SystemExit):
+        run.parse_args(
+            ["--group=checkpointing/pytorch_lightning", "--parallel-upload=yes"]
+            + _REQUIRED
+        )
+    assert "invalid choice" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "flag, bucket_type, parallel_upload, finalize_on_close",
+    [
+        ("true", "regional", "true", None),
+        ("true", "zonal", "true", "true"),
+        ("false", "zonal", "false", None),
+        (None, "zonal", None, None),
+    ],
+)
+def test_setup_environment_exports_parallel_upload(
+    flag, bucket_type, parallel_upload, finalize_on_close
+):
+    """A value left in the caller's shell never reaches a run without the flag,
+    and a Zonal run with parallel upload finalizes its writes."""
+    argv = [
+        "--group=checkpointing/pytorch_lightning",
+        f"--bucket-type={bucket_type}",
+        "--zone=us-central1-a",
+    ] + _REQUIRED
+    if flag is not None:
+        argv.append(f"--parallel-upload={flag}")
+    args = run.parse_args(argv)
+    with mock.patch.dict(os.environ):
+        os.environ["GCSFS_SUBSYSTEM_PARALLEL_UPLOAD"] = "stale"
+        os.environ["FSSPEC_GCS_PARALLEL_UPLOAD"] = "stale"
+        os.environ.pop("FSSPEC_GCS_FINALIZE_ON_CLOSE", None)
+        run._setup_environment(args)
+        assert os.environ.get("GCSFS_SUBSYSTEM_PARALLEL_UPLOAD") == parallel_upload
+        assert os.environ.get("FSSPEC_GCS_PARALLEL_UPLOAD") == parallel_upload
+        assert os.environ.get("FSSPEC_GCS_FINALIZE_ON_CLOSE") == finalize_on_close
+
+
+def test_setup_environment_exports_parallel_upload_for_list_cases():
+    """The case list depends on the switch, so --list-cases exports it too."""
+    args = run.parse_args(
+        [
+            "--group=checkpointing/pytorch_lightning",
+            "--list-cases",
+            "--parallel-upload=true",
+        ]
+    )
+    with mock.patch.dict(os.environ):
+        os.environ.pop("GCSFS_SUBSYSTEM_PARALLEL_UPLOAD", None)
+        os.environ.pop("FSSPEC_GCS_PARALLEL_UPLOAD", None)
+        run._setup_environment(args)
+        assert os.environ.get("GCSFS_SUBSYSTEM_PARALLEL_UPLOAD") == "true"
+        assert os.environ.get("FSSPEC_GCS_PARALLEL_UPLOAD") == "true"
+
+
+def test_setup_environment_propagates_parallel_upload_to_spawned_child_process():
+    """Lightning creates its own filesystem in every process, so the switch is
+    passed through the env."""
+    args = run.parse_args(
+        [
+            "--group=checkpointing/pytorch_lightning",
+            "--bucket-type=zonal",
+            "--zone=us-central1-a",
+            "--parallel-upload=true",
+        ]
+        + _REQUIRED
+    )
+    with mock.patch.dict(os.environ):
+        run._setup_environment(args)
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "import gcsfs; "
+                    "fs = gcsfs.GCSFileSystem(token='anon', skip_instance_cache=True); "
+                    "print(fs.parallel_upload, fs.finalize_on_close in (True, 'true'))"
+                ),
+            ],
+            env=os.environ.copy(),
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+
+    assert proc.stdout.strip() == "True True"
+
+
 def test_cloudbuild_disables_leaked_rapid_caches_before_deleting_buckets():
     repo_root = os.path.abspath(
         os.path.join(os.path.dirname(__file__), "..", "..", "..", "..", "..")
@@ -445,6 +605,7 @@ _RUN_ENV_KEYS = (
     "GCSFS_SUBSYSTEM_MODEL_ID",
     "GCSFS_SUBSYSTEM_DEVICE",
     "GCSFS_SUBSYSTEM_GROUP",
+    "GCSFS_SUBSYSTEM_PARALLEL_UPLOAD",
     "GCSFS_EXPERIMENTAL_ZB_HNS_SUPPORT",
     "STORAGE_EMULATOR_HOST",
 )

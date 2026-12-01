@@ -94,4 +94,6 @@ class PyTorchCheckpointParameters(CheckpointParameters):
         if source != target:
             parts.append(f"from-{source.token()}")
         parts.append(_BUCKET[self.bucket_type])
+        if self.parallel_upload:
+            parts.append("parallel-upload")
         return "-".join(parts)

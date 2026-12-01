@@ -185,3 +185,15 @@ def test_schema_has_accelerator_model_and_image_columns():
     for name in ("accelerator_model", "ssb_image"):
         assert fields[name]["type"] == "STRING"
         assert "mode" not in fields[name]
+
+
+def test_schema_has_parallel_upload_column():
+    root = pathlib.Path(__file__).resolve().parents[5]
+    schema_path = (
+        root / "cloudbuild" / "subsystembenchmarks" / "subsystembenchmarks_schema.json"
+    )
+    fields = {
+        f["name"]: f for f in json.loads(schema_path.read_text())["schema"]["fields"]
+    }
+    assert fields["parallel_upload"]["type"] == "BOOLEAN"
+    assert "mode" not in fields["parallel_upload"]

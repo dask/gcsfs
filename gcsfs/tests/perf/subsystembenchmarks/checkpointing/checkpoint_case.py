@@ -6,6 +6,9 @@ import fsspec
 import psutil
 
 from gcsfs.tests.perf.subsystembenchmarks._common import nodes
+from gcsfs.tests.perf.subsystembenchmarks.checkpointing.configurator import (
+    parallel_upload_switch,
+)
 from gcsfs.tests.perf.subsystembenchmarks.checkpointing.driver import CheckpointDriver
 from gcsfs.tests.perf.subsystembenchmarks.dataloading import rcu
 from gcsfs.tests.perf.subsystembenchmarks.dataloading.driver import assert_fsspec_gcsfs
@@ -180,6 +183,13 @@ def run_checkpoint_case(
             }
         )
         benchmark.extra_info.update(params.extra_columns())
+        switch = parallel_upload_switch()
+        if switch and "write" in params.scenario:
+            # gcsfs uploads a checkpoint smaller than the threshold as before.
+            benchmark.extra_info["parallel_upload"] = (
+                switch == "true"
+                and physical_size_bytes >= getattr(fs, "parallel_upload_threshold", 0)
+            )
         if result.extra_columns:
             benchmark.extra_info.update(result.extra_columns)
             if "dcp_read_bytes_fetched_total" in result.extra_columns:

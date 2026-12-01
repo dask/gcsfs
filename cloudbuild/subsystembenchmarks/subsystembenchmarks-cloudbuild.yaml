@@ -14,6 +14,7 @@ substitutions:
   _MODE: "nightly"  # nightly | ci (per-PR lightweight suite: scripts/run-ci.sh runs fixed cases; _GROUP/_BUCKET_TYPE/_FILTER/_SWEEP_AXES/_MODEL_ID/_REQUIREMENTS are ignored)
   _CI_MODEL_ID: ""  # _MODE=ci only: gs:// copy of gpt2 the VM service account can read (default gs://huggingface-model-weights/gpt2)
   _RUN_SOURCE: "manual"  # manual | scheduled (only scheduled runs upload to the BigQuery-ingested prefix)
+  _PARALLEL_UPLOAD: ""  # "" | true | false (nightly only): turn gcsfs parallel upload on or off for the run; "" follows the gcsfs default
 
 steps:
   # 1. Generate a persistent SSH key for this build run.
@@ -64,6 +65,7 @@ steps:
       - "_MODE=${_MODE}"
       - "_CI_MODEL_ID=${_CI_MODEL_ID}"
       - "_RUN_SOURCE=${_RUN_SOURCE}"
+      - "_PARALLEL_UPLOAD=${_PARALLEL_UPLOAD}"
       - "PROJECT_ID=${PROJECT_ID}"
     args:
       - "-c"
@@ -95,6 +97,7 @@ steps:
         # is neither checked nor part of its bucket names.
         if [ "$${_MODE}" = "ci" ]; then
           BUCKET_KIND=ci
+          PARALLEL_UPLOAD=""
         else
           case "$${_BUCKET_TYPE}" in
             regional|zonal|hns|rapid_cache_cold|rapid_cache_warm) ;;
@@ -102,6 +105,11 @@ steps:
             *) echo "ERROR: unknown _BUCKET_TYPE '$${_BUCKET_TYPE}'"; exit 1;;
           esac
           BUCKET_KIND=$${_BUCKET_TYPE}
+          case "$${_PARALLEL_UPLOAD}" in
+            ""|true|false) ;;
+            *) echo "ERROR: unknown _PARALLEL_UPLOAD '$${_PARALLEL_UPLOAD}' (expected true, false or empty)"; exit 1;;
+          esac
+          PARALLEL_UPLOAD=$${_PARALLEL_UPLOAD}
         fi
 
         ZONE="$${_ZONE}"
@@ -135,6 +143,7 @@ steps:
           printf 'export MODE=%q\n' "$${_MODE}"
           printf 'export CI_MODEL_ID=%q\n' "$${_CI_MODEL_ID}"
           printf 'export RUN_SOURCE=%q\n' "$${RUN_SOURCE}"
+          printf 'export PARALLEL_UPLOAD=%q\n' "$${PARALLEL_UPLOAD}"
         } > /workspace/build_vars.env
     waitFor: ["-"]
 

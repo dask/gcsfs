@@ -43,12 +43,17 @@ _STRATEGY = {
     "ep": "ep",
 }
 
-_RUN_LEVEL_KEYS = ("bucket_type",)
+_RUN_LEVEL_KEYS = ("bucket_type", "parallel_upload")
 
 
 def _model_id_slug(model_id: str) -> str:
     name = os.path.basename(model_id.rstrip("/"))
     return name.lower().replace("-", "_").replace(".", "_")
+
+
+def parallel_upload_switch():
+    """The run's parallel upload switch (set by run.py): "true", "false" or None."""
+    return os.environ.get("GCSFS_SUBSYSTEM_PARALLEL_UPLOAD") or None
 
 
 @dataclasses.dataclass
@@ -71,6 +76,7 @@ class CheckpointParameters:
     setup_tensor_parallel_size: int = None
     setup_data_parallel_size: int = None
     sweep_axis: str = "baseline"
+    parallel_upload: bool = False
 
     def __post_init__(self):
         if self.setup_world_size is None:
@@ -130,6 +136,8 @@ class CheckpointParameters:
             parts.append(f"ws{self.world_size}")
 
         parts.append(_BUCKET[self.bucket_type])
+        if self.parallel_upload:
+            parts.append("parallel-upload")
         return "-".join(parts)
 
 
@@ -138,6 +146,9 @@ class OneFactorCheckpointConfigurator(OneFactorConfigurator):
 
     RUN_LEVEL_KEYS = _RUN_LEVEL_KEYS
     ENV_OVERRIDE_KEYS = {"model_id": "GCSFS_SUBSYSTEM_MODEL_ID"}
+    # Strategies whose saves use parallel upload. A run with parallel upload on
+    # builds only these saves.
+    PARALLEL_UPLOAD_STRATEGIES = frozenset()
 
     def shared_keys(self, scenario, common_config):
         return dict(
@@ -146,6 +157,9 @@ class OneFactorCheckpointConfigurator(OneFactorConfigurator):
             bucket_type=os.environ.get("GCSFS_SUBSYSTEM_BUCKET_TYPE", "regional"),
             model_id=os.environ.get(
                 "GCSFS_SUBSYSTEM_MODEL_ID", common_config.get("model_id")
+            ),
+            parallel_upload=(
+                parallel_upload_switch() == "true" and "write" in scenario["scenario"]
             ),
         )
 
@@ -163,7 +177,28 @@ class OneFactorCheckpointConfigurator(OneFactorConfigurator):
                 bucket_type,
             )
             return []
+        if parallel_upload_switch() == "true":
+            return self._parallel_upload_cases(
+                scenario, common_config, include_disabled
+            )
         return super().build_cases(scenario, common_config, include_disabled)
+
+    def _parallel_upload_cases(self, scenario, common_config, include_disabled):
+        if "write" not in scenario["scenario"]:
+            logging.info(
+                "skipping %s scenarios: parallel upload runs measure saves only",
+                scenario["scenario"],
+            )
+            return []
+        cases = super().build_cases(scenario, common_config, include_disabled)
+        skipped = sorted(
+            {c.strategy for c in cases} - set(self.PARALLEL_UPLOAD_STRATEGIES)
+        )
+        if skipped:
+            logging.info(
+                "skipping %s saves: they don't use parallel upload", ", ".join(skipped)
+            )
+        return [c for c in cases if c.strategy in self.PARALLEL_UPLOAD_STRATEGIES]
 
     def validate_case(self, p):
         if p.rounds < 1:
