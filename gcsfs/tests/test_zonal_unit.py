@@ -2051,26 +2051,15 @@ async def test_anon_grpc_client_uses_secure_channel_on_non_http(
     mock_channel.close = mock.AsyncMock()
     mock_channel._unary_unary_interceptors = []
     transport_cls = storage_v2.StorageAsyncClient.get_transport_class("grpc_asyncio")
-    captured_ssl_creds = []
-    orig_ssl_channel_credentials = grpc.ssl_channel_credentials
-
-    def _capture_ssl_creds(*args, **kwargs):
-        creds = orig_ssl_channel_credentials(*args, **kwargs)
-        captured_ssl_creds.append(creds)
-        return creds
 
     with (
-        mock.patch(
-            "gcsfs.extended_gcsfs.grpc.ssl_channel_credentials",
-            side_effect=_capture_ssl_creds,
-        ) as ssl_creds_fn,
         mock.patch.object(
             transport_cls,
             "create_channel",
             wraps=transport_cls.create_channel,
         ) as create_channel_fn,
         mock.patch(
-            "gcsfs.extended_gcsfs.grpc.aio.secure_channel",
+            "grpc.aio.secure_channel",
             return_value=mock_channel,
         ) as secure_channel_fn,
         mock.patch(
@@ -2087,7 +2076,6 @@ async def test_anon_grpc_client_uses_secure_channel_on_non_http(
         client = await fs._get_grpc_client()
 
         assert isinstance(client, AsyncGrpcClient)
-        ssl_creds_fn.assert_called_once_with()
         create_channel_fn.assert_called_once()
         create_kwargs = create_channel_fn.call_args.kwargs
         assert create_kwargs["host"] == expected_endpoint
@@ -2097,7 +2085,6 @@ async def test_anon_grpc_client_uses_secure_channel_on_non_http(
             create_kwargs["credentials"],
             gcsfs.extended_gcsfs.AnonymousCredentials,
         )
-        assert create_kwargs["ssl_credentials"] is captured_ssl_creds[0]
 
         secure_channel_fn.assert_called_once()
         args, kwargs = secure_channel_fn.call_args
@@ -2105,11 +2092,6 @@ async def test_anon_grpc_client_uses_secure_channel_on_non_http(
         assert isinstance(args[1], grpc.ChannelCredentials)
         options = dict(kwargs["options"])
         assert "python-gcsfs/" in options["grpc.primary_user_agent"]
-        assert options["grpc.max_send_message_length"] == -1
-        assert options["grpc.max_receive_message_length"] == -1
-        assert options["grpc.keepalive_time_ms"] == 30000
-        assert options["grpc.keepalive_timeout_ms"] == 20000
-        assert options["grpc.http2.ping_timeout_ms"] == 20000
         assert client.grpc_client.transport.grpc_channel is mock_channel
 
         expected_universe = (
@@ -2147,7 +2129,7 @@ async def test_anon_grpc_client_uses_emulator_path_on_http(
 
     with (
         mock.patch(
-            "gcsfs.extended_gcsfs.grpc.aio.secure_channel",
+            "grpc.aio.secure_channel",
             side_effect=AssertionError("secure_channel must not be called for http://"),
         ),
         mock.patch("gcsfs.extended_gcsfs.AsyncGrpcClient") as mock_grpc_client,
@@ -2175,14 +2157,8 @@ async def test_anon_grpc_client_empty_endpoint_raises(monkeypatch):
         "_grpc_location",
         property(lambda self: ""),
     )
-    with pytest.raises(ValueError, match="api_endpoint|without an endpoint"):
+    with pytest.raises(ValueError, match="api_endpoint"):
         await fs._get_grpc_client()
-
-    with pytest.raises(ValueError, match="without an endpoint"):
-        gcsfs.extended_gcsfs._SecureAnonymousAsyncGrpcClient(
-            credentials=gcsfs.extended_gcsfs.AnonymousCredentials(),
-            client_options=ClientOptions(api_endpoint=""),
-        )
 
     with mock.patch.object(AsyncGrpcClient, "__init__", lambda self, *a, **k: None):
         with pytest.raises(RuntimeError, match="refusing potential plaintext"):
