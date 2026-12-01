@@ -964,13 +964,13 @@ def test_run_suite_follower_without_rows_is_not_a_failure(monkeypatch, tmp_path)
 
 def test_main_fails_when_every_case_is_skipped_for_capacity(tmp_path, caplog):
     """Real pytest run: a host too small for every case must not exit 0."""
-    pytest.importorskip("webdataset")
+    pytest.importorskip("datasets")
     with caplog.at_level("ERROR"), mock.patch.dict(os.environ, {}, clear=False):
         os.environ.pop("GCSFS_SUBSYSTEM_NODES", None)
         with pytest.raises(SystemExit) as exc:
             run.main(
                 [
-                    "--group=dataloading/webdataset",
+                    "--group=dataloading/huggingface_datasets",
                     "--device=cuda",
                     "--devices-per-node=1",
                     "--sweep-axes=baseline",

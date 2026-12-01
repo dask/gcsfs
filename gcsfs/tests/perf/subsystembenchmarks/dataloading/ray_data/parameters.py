@@ -51,6 +51,9 @@ class RayDataReadParameters(ReadParameters):
     def has_features(self):
         return self.fmt == "pretok_parquet" and self.feature_column_count > 0
 
+    def host_only(self) -> bool:
+        return self.has_features
+
     @property
     def projects_subset(self):
         """True when the read selects some, but not all, of the feature columns."""

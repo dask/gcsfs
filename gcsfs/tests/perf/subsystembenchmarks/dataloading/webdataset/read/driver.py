@@ -1,15 +1,19 @@
 """WebDataset image read driver for subsystem benchmarks."""
 
 import contextlib
+import dataclasses
 import os
 import shutil
 import tempfile
 import time
 
+from gcsfs.tests.perf.subsystembenchmarks._common import launcher
 from gcsfs.tests.perf.subsystembenchmarks.dataloading import device as device_lib
 from gcsfs.tests.perf.subsystembenchmarks.dataloading.driver import (
     ReadResult,
     measure_epochs,
+    run_rank_epochs_distributed,
+    run_single_rank_isolated,
     spawn_rank_epochs,
 )
 from gcsfs.tests.perf.subsystembenchmarks.dataloading.webdataset import gcsfs_opener
@@ -181,7 +185,7 @@ def run_rank_epochs(
             split_by_node=params.split_by_node,
             cache_dir=rank_cache_dir(cache_root, rank),
         )
-        loader = build_loader(dataset, params, pin_memory=device is not None)
+        loader = build_loader(dataset, params, pin_memory=device_lib.pin_memory(device))
         build_seconds = time.perf_counter() - build_start
 
         target = None
@@ -211,6 +215,22 @@ def run_split_epochs(prefix, params, cache_root, sample_count):
     return spawn_rank_epochs(_rank_entry, prefix, params, cache_root, sample_count)
 
 
+def worker_entry(rank, world_size, prefix, params, barrier, extra):
+    """Rank entry point run by ``dataloading._worker`` on accelerator hosts."""
+    if world_size > 1:
+        _set_distributed_env(rank, world_size)
+    extra = extra or {}
+    return run_rank_epochs(
+        rank,
+        world_size,
+        prefix,
+        params,
+        barrier=barrier,
+        cache_root=extra.get("cache_root"),
+        sample_count=extra.get("sample_count"),
+    )
+
+
 class WebDatasetReadDriver:
     """Driver for single and multi-rank WebDataset image read benchmarks."""
 
@@ -219,20 +239,42 @@ class WebDatasetReadDriver:
     def run_read(self, prefix, params, manifest):
         sample_count = manifest["sample_count"]
         with case_cache_root(params) as cache_root:
-            if params.split_by_node:
-                durations, rows, ttfb, build_seconds = run_split_epochs(
-                    prefix, params, cache_root, sample_count
-                )
+            if not launcher.use_torchrun(None):
+                # CPU keeps main's process model: mp.spawn ranks in this process group.
+                if params.split_by_node:
+                    durations, rows, ttfb, build_seconds = run_split_epochs(
+                        prefix, params, cache_root, sample_count
+                    )
+                else:
+                    per_epoch, ttfb, build_seconds = run_rank_epochs(
+                        0,
+                        1,
+                        prefix,
+                        params,
+                        cache_root=cache_root,
+                        sample_count=sample_count,
+                    )
+                    durations = [end - begin for begin, end, _ in per_epoch]
+                    rows = [count for _, _, count in per_epoch]
             else:
-                per_epoch, ttfb, build_seconds = run_rank_epochs(
-                    0,
-                    1,
-                    prefix,
-                    params,
-                    cache_root=cache_root,
-                    sample_count=sample_count,
-                )
-                durations = [end - begin for begin, end, _ in per_epoch]
-                rows = [count for _, _, count in per_epoch]
+                # Accelerator hosts run ranks outside the pytest parent; host-only
+                # (undecoded) cases pass cpu_only so ranks never touch a device.
+                extra = {"cache_root": cache_root, "sample_count": sample_count}
+                if params.split_by_node and params.world_size > 1:
+                    durations, rows, ttfb, build_seconds = run_rank_epochs_distributed(
+                        worker_entry,
+                        prefix,
+                        params,
+                        extra=extra,
+                        cpu_only=params.host_only(),
+                    )
+                else:
+                    durations, rows, ttfb, build_seconds = run_single_rank_isolated(
+                        worker_entry,
+                        prefix,
+                        dataclasses.replace(params, world_size=1),
+                        extra=extra,
+                        cpu_only=params.host_only(),
+                    )
 
         return ReadResult(durations, rows, ttfb, build_seconds)
