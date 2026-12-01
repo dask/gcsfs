@@ -38,6 +38,8 @@ _RAY_NOSET_TPU_ENV = "RAY_EXPERIMENTAL_NOSET_TPU_VISIBLE_CHIPS"
 # Bounds every blocking ray.get on the accelerator path: a rank that fails TPU init
 # (e.g. a SliceBuilder port race) otherwise leaves its peers waiting forever.
 RAY_GET_TIMEOUT_S = 1800
+# Bounds the graceful actor exit in kill_actors before falling back to ray.kill.
+ACTOR_EXIT_TIMEOUT_S = 30
 _WORKER_MODULE = (
     "gcsfs.tests.perf.subsystembenchmarks.checkpointing.ray_pytorch._worker"
 )
@@ -165,9 +167,26 @@ def _init_isolated_ray(world_size: int) -> None:
 
 
 def kill_actors(workers) -> None:
-    """Explicitly terminate Ray actors before cluster shutdown."""
+    """Terminate Ray actors before cluster shutdown.
+
+    Actors first exit gracefully (``__ray_terminate__``) so their multiprocessing
+    resource trackers unlink the named semaphores they created (``/dev/shm/sem.mp-*``,
+    e.g. tqdm locks under Python 3.14's forkserver default); ``ray.kill`` (SIGKILL)
+    then stops any actor still running, such as one hung in TorchTPU init.
+    """
     if not workers or not ray.is_initialized():
         return
+    refs = []
+    for worker in workers:
+        try:
+            refs.append(worker.__ray_terminate__.remote())
+        except Exception:
+            pass
+    if refs:
+        try:
+            ray.wait(refs, num_returns=len(refs), timeout=ACTOR_EXIT_TIMEOUT_S)
+        except Exception:
+            pass
     for worker in workers:
         try:
             ray.kill(worker, no_restart=True)

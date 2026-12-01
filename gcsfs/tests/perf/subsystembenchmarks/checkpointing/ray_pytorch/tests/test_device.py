@@ -304,11 +304,13 @@ def test_ray_tmpdir_is_per_run_and_removed(monkeypatch, tmp_path, tmp_root_mode)
         2,
         "gs://b/ckpt",
         object(),
+        setup_method="setup",
         run_method="go",
         tmp_root=explicit_root,
     )
     assert results == ["go", "go"]
-    assert timeouts == [common.RAY_GET_TIMEOUT_S]
+    # Both the setup phase (TorchTPU init) and the run phase are bounded.
+    assert timeouts == [common.RAY_GET_TIMEOUT_S, common.RAY_GET_TIMEOUT_S]
     assert killed == created
     assert tmpdir_alive_at_kill == [True]
     assert len(seen_tmpdirs) == 1
@@ -359,12 +361,15 @@ def test_ray_tmpdir_is_per_run_and_removed(monkeypatch, tmp_path, tmp_root_mode)
             ray.exceptions.GetTimeoutError("actor hung")
         ),
     )
+    # A setup-phase hang (e.g. a TorchTPU SliceBuilder race) still kills actors
+    # and removes the per-run TMPDIR.
     with pytest.raises(ray.exceptions.GetTimeoutError, match="actor hung"):
         common.run_ray_workers(
             _FakeWorkerCls(),
             2,
             "gs://b/ckpt",
             object(),
+            setup_method="setup",
             run_method="go",
             tmp_root=explicit_root,
         )
@@ -634,15 +639,56 @@ def test_setup_model_moves_only_replicated_models_before_parallelizing(
     assert events == expected
 
 
-def test_kill_actors_invokes_ray_kill_no_restart(monkeypatch):
-    killed = []
+def test_kill_actors_terminates_gracefully_then_force_kills(monkeypatch):
+    """Graceful exit lets each actor's resource_tracker unlink its named
+    semaphores (/dev/shm/sem.mp-*); ray.kill (SIGKILL) remains the fallback."""
+    events = []
+
+    class _Actor:
+        def __init__(self, name):
+            self.name = name
+            self.__ray_terminate__ = SimpleNamespace(
+                remote=lambda: events.append(("terminate", name)) or f"ref-{name}"
+            )
+
     monkeypatch.setattr(common.ray, "is_initialized", lambda: True)
-    monkeypatch.setattr(common.ray, "kill", lambda w, **kw: killed.append((w, kw)))
-    common.kill_actors(["actor-0", "actor-1"])
-    assert killed == [
-        ("actor-0", {"no_restart": True}),
-        ("actor-1", {"no_restart": True}),
+    monkeypatch.setattr(
+        common.ray,
+        "wait",
+        lambda refs, *, num_returns, timeout: events.append(
+            ("wait", list(refs), num_returns, timeout)
+        )
+        or (list(refs), []),
+    )
+    monkeypatch.setattr(
+        common.ray, "kill", lambda w, **kw: events.append(("kill", w.name, kw))
+    )
+    common.kill_actors([_Actor("a0"), _Actor("a1")])
+    assert events == [
+        ("terminate", "a0"),
+        ("terminate", "a1"),
+        ("wait", ["ref-a0", "ref-a1"], 2, common.ACTOR_EXIT_TIMEOUT_S),
+        ("kill", "a0", {"no_restart": True}),
+        ("kill", "a1", {"no_restart": True}),
     ]
+
+
+def test_kill_actors_force_kills_when_graceful_exit_fails(monkeypatch):
+    killed = []
+
+    class _Hung:
+        def __getattr__(self, name):
+            raise RuntimeError("actor handle unusable")
+
+    monkeypatch.setattr(common.ray, "is_initialized", lambda: True)
+    monkeypatch.setattr(
+        common.ray,
+        "wait",
+        lambda *a, **kw: pytest.fail("nothing to wait for"),
+    )
+    monkeypatch.setattr(common.ray, "kill", lambda w, **kw: killed.append(kw))
+    common.kill_actors([_Hung(), _Hung()])
+    assert killed == [{"no_restart": True}] * 2
 
 
 def test_worker_main_runs_op_and_shuts_down_ray(monkeypatch, tmp_path):
