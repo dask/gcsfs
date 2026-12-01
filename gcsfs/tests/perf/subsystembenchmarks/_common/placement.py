@@ -154,6 +154,7 @@ def plan(
     max_ws = params.max_world_size()
     host_only = is_host_only(params)
     need = 0 if host_only else max_ws
+    multi_node_ok = bool(getattr(params, "MULTI_NODE", False))
 
     result = _size_placement(
         world_size=max_ws,
@@ -162,11 +163,30 @@ def plan(
         per_node=devices_per_node,
         nodes=nodes,
         node_rank=node_rank,
-        multi_node_ok=bool(getattr(params, "MULTI_NODE", False)),
+        multi_node_ok=multi_node_ok,
         host_only=host_only,
     )
     if isinstance(result, Skip):
         return result
+
+    # Smaller phases (e.g. a reshard's source checkpoint) launch on the same job, so
+    # each must be placeable there too (TorchTPU cannot use a partial slice).
+    phase_sizes = getattr(params, "phase_world_sizes", None)
+    for ws in phase_sizes() if callable(phase_sizes) and not host_only else ():
+        if ws == max_ws:
+            continue
+        phase = _size_placement(
+            world_size=ws,
+            need=ws,
+            accel=norm_accel,
+            per_node=devices_per_node,
+            nodes=nodes if nodes is not None else result.active_nodes,
+            node_rank=0,
+            multi_node_ok=multi_node_ok,
+            host_only=False,
+        )
+        if isinstance(phase, Skip):
+            return Skip(f"{ws}-rank phase: {phase.reason}")
 
     if nodes is not None and result.active_nodes != nodes:
         unit = "node" if result.active_nodes == 1 else "nodes"

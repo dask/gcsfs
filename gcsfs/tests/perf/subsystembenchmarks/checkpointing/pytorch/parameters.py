@@ -78,6 +78,10 @@ class PyTorchCheckpointParameters(CheckpointParameters):
     def max_world_size(self) -> int:
         return max(self.target_layout().world_size, self.source_layout().world_size)
 
+    def phase_world_sizes(self) -> tuple[int, ...]:
+        """World sizes of the launches this case makes (target, then source)."""
+        return (self.target_layout().world_size, self.source_layout().world_size)
+
     def benchmark_name(self):
         op = "load" if "read" in self.scenario else "save"
         target = self.target_layout()
