@@ -629,7 +629,12 @@ case "$1" in
     fi
     ;;
   get) printf '{"buildId": "%s"}\n' "${STUB_OWNER:-}" ;;
-  uninstall) exit "${STUB_UNINSTALL_RC:-0}" ;;
+  uninstall)
+    echo "uninstall-start $2" >> "$STUB_STATE/uninstalls.log"
+    sleep "${STUB_UNINSTALL_SLEEP:-0}"
+    echo "uninstall-done $2" >> "$STUB_STATE/uninstalls.log"
+    exit "${STUB_UNINSTALL_RC:-0}"
+    ;;
 esac
 """
 
@@ -660,6 +665,7 @@ elif [[ "$args" == *" get jobset "* ]]; then
 elif [[ "$args" == *" get workloads -l "* ]]; then
   printf '%s' "${STUB_WORKLOAD:-}"
 elif [[ "$args" == *" logs "* ]]; then
+  sleep "${STUB_LOGS_SLEEP:-0}"
   echo "pod log line"
 fi
 exit 0
@@ -1183,3 +1189,75 @@ def test_run_gke_clamps_poll_interval_outside_tests(tmp_path):
     )
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert time.time() - started >= 2  # two 1 s sleeps between three polls
+
+
+def _start_in_own_session(tmp_path, args, **extra):
+    """Start run-gke.sh like a terminal job: own process group, SIGINT not ignored."""
+    env = _stub_env(tmp_path, **extra)
+    return subprocess.Popen(
+        ["bash", _RUN_GKE, *args],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        start_new_session=True,
+        preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL),
+    )
+
+
+def _wait_for(tmp_path, predicate, what):
+    # Event-based wait; the generous bound only matters on a loaded machine.
+    deadline = time.time() + 60
+    while not predicate(_calls(tmp_path)):
+        assert time.time() < deadline, f"run-gke.sh never {what}"
+        time.sleep(0.05)
+
+
+def _uninstalls_done(tmp_path):
+    log = tmp_path / "state" / "uninstalls.log"
+    lines = log.read_text().splitlines() if log.exists() else []
+    return sorted(line.split()[1] for line in lines if line.startswith("uninstall-done"))
+
+
+@pytest.mark.parametrize(
+    ("sig", "to_group", "rc"),
+    [(signal.SIGTERM, False, 143), (signal.SIGINT, True, 130)],
+)
+def test_run_gke_second_signal_during_cleanup_still_uninstalls_everything(
+    tmp_path, sig, to_group, rc
+):
+    """A second Ctrl-C / SIGTERM while logs dump must not skip the uninstalls."""
+    proc = _start_in_own_session(
+        tmp_path,
+        [*_GPU_ARGS, "--group", "checkpointing/pytorch_save"],
+        cases=_cases_json(1, 2),
+        STUB_STATES="R;R",
+        SSB_POLL_SECONDS="0.2",
+        STUB_LOGS_SLEEP="2",
+    )
+    send = (lambda: os.killpg(proc.pid, sig)) if to_group else (lambda: proc.send_signal(sig))
+    _wait_for(tmp_path, lambda c: any(" get jobset " in x for x in c), "polled")
+    send()
+    _wait_for(tmp_path, lambda c: any(" logs " in x for x in c), "dumped logs")
+    send()
+    proc.communicate(timeout=60)
+    assert proc.returncode == rc
+    assert _uninstalls_done(tmp_path) == sorted(_helm(_calls(tmp_path), "install"))
+
+
+def test_run_gke_retries_release_whose_uninstall_was_interrupted(tmp_path):
+    """Ctrl-C reaches the in-flight helm uninstall too; cleanup must retry it."""
+    proc = _start_in_own_session(
+        tmp_path,
+        [*_GPU_ARGS, "--group", "checkpointing/pytorch_save"],
+        cases=_cases_json(1, 2),
+        STUB_STATES="C;R",
+        SSB_POLL_SECONDS="0.2",
+        STUB_UNINSTALL_SLEEP="2",
+    )
+    log = tmp_path / "state" / "uninstalls.log"
+    _wait_for(tmp_path, lambda c: log.exists() and "uninstall-start" in log.read_text(), "uninstalled")
+    os.killpg(proc.pid, signal.SIGINT)
+    proc.communicate(timeout=60)
+    assert proc.returncode == 130
+    assert _uninstalls_done(tmp_path) == sorted(_helm(_calls(tmp_path), "install"))

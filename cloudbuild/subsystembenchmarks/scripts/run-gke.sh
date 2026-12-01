@@ -445,6 +445,9 @@ remove_active() {
 # shellcheck disable=SC2329  # invoked by the EXIT trap
 cleanup_active() {
   local rel
+  # A second Ctrl-C or SIGTERM must not abort cleanup and leak the releases;
+  # the helm uninstalls started below inherit the ignored signals too.
+  trap '' INT TERM
   if (( ${#ACTIVE[@]} == 0 )); then
     return
   fi
@@ -557,8 +560,10 @@ while (( ${#ACTIVE[@]} > 0 )); do
         ;;
       *) continue ;;
     esac
-    remove_active "$rel"
+    # Stay in ACTIVE until uninstalled, so an interrupted uninstall is retried
+    # by the EXIT trap.
     uninstall_release "$rel"
+    remove_active "$rel"
   done
   (( ${#ACTIVE[@]} > 0 )) || break
   if (( $(date +%s) >= DEADLINE_EPOCH )); then
