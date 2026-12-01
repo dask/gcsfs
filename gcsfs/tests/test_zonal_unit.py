@@ -2646,6 +2646,32 @@ def _make_versioned_mrd_env(versions_by_gen):
     return fake_call, fake_create_mrd
 
 
+def test_find_zonal_version_reads_literal_generation_query(flat_bucket, gcs_factory):
+    key = "dir/api?generation=5"
+    payload = b"zonal contents"
+    writer = gcs_factory(version_aware=False)
+    with writer.open(f"{flat_bucket}/{key}", "wb") as f:
+        f.write(payload)
+
+    fs = gcs_factory(version_aware=True)
+    _, create_mrd = _make_versioned_mrd_env({f.generation: payload})
+    with (
+        mock.patch.object(
+            fs, "_lookup_bucket_layout", return_value=layouts.ZONAL_HIERARCHICAL
+        ),
+        mock.patch.object(fs, "_get_all_folders", return_value=[]),
+        mock.patch.object(fs, "_grpc_client", mock.MagicMock()),
+        mock.patch.object(
+            AsyncMultiRangeDownloader, "create_mrd", side_effect=create_mrd
+        ) as mrd,
+    ):
+        [path] = fs.find(flat_bucket, versions=True)
+        assert path == f"{flat_bucket}/{key}#{f.generation}"
+        fs.invalidate_cache()
+        assert fs.cat_file(path) == payload
+        assert mrd.await_args.args[1:4] == (flat_bucket, key, f.generation)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("bucket_layout", GRPC_READ_LAYOUTS)
 async def test_cat_file_and_cat_honor_generation_end_to_end(bucket_layout):

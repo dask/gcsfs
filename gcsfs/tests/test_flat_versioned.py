@@ -123,6 +123,22 @@ def test_find_versioned(gcs_versioned):
     assert versions == set(gcs_versioned.find(a, detail=True, versions=True))
 
 
+def test_find_versions_reads_literal_generation_query(gcs_versioned, gcs_factory):
+    path = f"{TEST_VERSIONED_BUCKET}/http://example.com/api?generation=5"
+    writer = gcs_factory(version_aware=False)
+    expected = {}
+    for payload in (b"first version", b"second version"):
+        with writer.open(path, "wb") as f:
+            f.write(payload)
+        expected[f"{path}#{f.generation}"] = payload
+
+    try:
+        listed = gcs_versioned.find(TEST_VERSIONED_BUCKET, versions=True)
+        assert {name: gcs_versioned.cat_file(name) for name in listed} == expected
+    finally:
+        writer.rm_file(path)
+
+
 def test_write_captures_generation(gcs_versioned):
     with gcs_versioned.open(a, "wb") as wo:
         wo.write(b"test content")
@@ -163,7 +179,7 @@ def test_merge_versioned(gcs_versioned):
 
 
 @pytest.mark.parametrize(
-    "key", ["dir/file#variant.txt", "http://example.com/a#variant.txt"]
+    "key", ["dir/file#variant.txt", "http://example.com/a#variant.txt", "notes/item#+1"]
 )
 def test_read_old_generation_with_literal_hash_in_key(gcs_versioned, key):
     path = f"{TEST_VERSIONED_BUCKET}/{key}"

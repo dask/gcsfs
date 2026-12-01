@@ -2607,9 +2607,10 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
             Everything after the bucket delimiter is an object key, not a URL.
 
         With version awareness enabled, ``#123`` or ``?generation=123`` selects
-        a generation. A valid numeric suffix after the last ``#`` takes
-        precedence. Invalid selectors remain part of the key. With version
-        awareness disabled, the entire key is literal.
+        a generation. If the last ``#`` is followed by ASCII digits, everything
+        before it is the literal key. Otherwise, a generation query with an
+        ASCII-digit value is accepted. With version awareness disabled, the
+        entire key is literal.
 
         Returns
         -------
@@ -2623,27 +2624,15 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
         generation = None
         if version_aware:
             fragment_key, separator, fragment = keypart.rpartition("#")
-            if separator:
-                try:
-                    int(fragment)
-                except ValueError:
-                    pass
-                else:
-                    key, generation = fragment_key, fragment
-
-            # Keep supporting query selectors with an empty trailing fragment.
-            query_path = key if generation is not None else keypart.removesuffix("#")
-            query_key, _, query = query_path.partition("?")
-            values = parse_qs(query).get("generation", []) if "#" not in query else []
-            if values:
-                try:
-                    int(values[0])
-                except ValueError:
-                    pass
-                else:
-                    key = query_key
-                    if generation is None:
-                        generation = values[0]
+            if separator and fragment.isascii() and fragment.isdigit():
+                key, generation = fragment_key, fragment
+            else:
+                # Keep supporting query selectors with an empty trailing fragment.
+                query_key, _, query = keypart.removesuffix("#").partition("?")
+                if "#" not in query:
+                    values = parse_qs(query).get("generation", [])
+                    if values and values[0].isascii() and values[0].isdigit():
+                        key, generation = query_key, values[0]
         return (
             bucket,
             key,
