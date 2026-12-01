@@ -2682,6 +2682,7 @@ def test_zonal_file_interrupt_while_waiting_for_pool_checkout_closes_mrd_pool(
 def test_zonal_file_failed_write_init_is_marked_closed(mock_gcsfs):
     """A failed write-mode open is marked closed so __del__ never flushes (creates) the object."""
     mock_gcsfs.loop = fsspec.asyn.get_loop()
+    mock_gcsfs.split_path.return_value = ("test-bucket", "test-key", None)
     zf = ZonalFile.__new__(ZonalFile)
 
     with pytest.raises(TypeError):
@@ -2921,6 +2922,7 @@ def test_close_impl_aaow_failure_raises(mock_sync, mock_gcsfs):
 def test_close_impl_flush_failure_still_closes_aaow(mock_gcsfs):
     """If the closing flush fails, the writer is closed without finalizing and the flush error is raised."""
     mock_gcsfs.loop = fsspec.asyn.get_loop()
+    mock_gcsfs.split_path.return_value = ("test-bucket", "test-key", None)
     zf = ZonalFile(
         gcsfs=mock_gcsfs,
         path="gs://test-bucket/test-key",

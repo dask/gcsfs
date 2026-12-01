@@ -1,6 +1,9 @@
 """Rank and driver plumbing shared by the DCP load and save drivers."""
 
+from __future__ import annotations
+
 import contextlib
+import dataclasses
 import functools
 import json
 import os
@@ -11,14 +14,18 @@ import fsspec
 import torch
 import torch.distributed as dist
 
+from gcsfs.tests.perf.subsystembenchmarks._common import accelerator, launcher
+from gcsfs.tests.perf.subsystembenchmarks._common.nodes import NodeGroup
 from gcsfs.tests.perf.subsystembenchmarks.checkpointing._dist import (
+    cpu_main_path,
     setup_distributed_env,
     spawn_split,
 )
 from gcsfs.tests.perf.subsystembenchmarks.checkpointing.driver import CheckpointDriver
-from gcsfs.tests.perf.subsystembenchmarks.checkpointing.pytorch.device import (
-    rank_device,
-    run_device,
+from gcsfs.tests.perf.subsystembenchmarks.checkpointing.model_staging import (
+    _stage_model_locked,
+    model_lock,
+    stage_model,
 )
 from gcsfs.tests.perf.subsystembenchmarks.checkpointing.pytorch.model import (
     build,
@@ -28,21 +35,62 @@ from gcsfs.tests.perf.subsystembenchmarks.checkpointing.pytorch.parallelize impo
     check_model_layout,
 )
 from gcsfs.tests.perf.subsystembenchmarks.checkpointing.pytorch.reference import (
-    stage_model,
+    ensure_canonical_weights,
 )
 from gcsfs.tests.perf.subsystembenchmarks.checkpointing.pytorch.state import (
     get_fqn_state_dict,
 )
 
+WORKER_MODULE = "gcsfs.tests.perf.subsystembenchmarks.checkpointing.pytorch._worker"
+
+
+def step_prefix(prefix: str, step: int) -> str:
+    return f"{prefix.rstrip('/')}/step-{step}/"
+
+
+def import_fsspec_filesystem():
+    """Return (FsspecReader, FsspecWriter) across PyTorch 2.14+ module paths."""
+    try:
+        from torch.distributed.checkpoint.fsspec_filesystem import (
+            FsspecReader,
+            FsspecWriter,
+        )
+    except ImportError:
+        from torch.distributed.checkpoint._fsspec_filesystem import (
+            FsspecReader,
+            FsspecWriter,
+        )
+    return FsspecReader, FsspecWriter
+
+
+def reader_for(prefix: str):
+    FsspecReader, _ = import_fsspec_filesystem()
+    if prefix.startswith(("gs://", "gcs://")):
+        return FsspecReader(prefix, cache_type="blockcache")
+    return FsspecReader(prefix)
+
 
 @contextlib.contextmanager
-def rank_session(rank, world_size, port):
-    """Joins the process group and yields this rank's torch.device."""
-    device_kind = run_device()
-    setup_distributed_env(rank, world_size, port, device=device_kind)
+def rank_session(rank=None, world_size=None, port=None):
+    """Joins the process group and yields this rank's torch.device.
+
+    ``mp.spawn`` ranks (single-node CPU) pass their rank, world size and
+    port; torchrun ranks read them from the environment.
+    """
+    device = setup_distributed_env(rank, world_size, port)
     try:
-        torch.set_num_threads(max(1, (os.cpu_count() or 1) // world_size))
-        yield rank_device(device_kind, rank)
+        if device.type == "cpu":
+            local_ws = (
+                world_size
+                if rank is not None
+                else int(
+                    os.environ.get(
+                        "LOCAL_WORLD_SIZE", os.environ.get("WORLD_SIZE", "1")
+                    )
+                )
+            )
+            torch.set_num_threads(max(1, (os.cpu_count() or 1) // max(1, local_ws)))
+        yield device
     finally:
         dist.destroy_process_group()
 
@@ -51,24 +99,19 @@ def build_state(params, layout, seed, weights, device) -> dict:
     return get_fqn_state_dict(*build(params, layout, seed, weights, device))
 
 
-def synchronize(device: torch.device) -> None:
-    if device.type == "cuda":
-        torch.cuda.synchronize(device)
-
-
 def warm_up(prefix: str, device: torch.device) -> None:
     """Builds the fsspec/gcsfs instance and fetches a token before timed rounds."""
     fs, root = fsspec.core.url_to_fs(prefix)
     fs.exists(root)
-    synchronize(device)
+    accelerator.synchronize(device)
 
 
 def timed(device: torch.device, fn, *args, **kwargs) -> tuple[float, float]:
-    """Runs fn between barriers; the end time includes queued CUDA work."""
+    """Runs fn between barriers; the end time includes queued accelerator work."""
     dist.barrier()
     begin = time.perf_counter()
     fn(*args, **kwargs)
-    synchronize(device)
+    accelerator.synchronize(device)
     dist.barrier()
     return begin, time.perf_counter()
 
@@ -110,13 +153,65 @@ def spawn_with_stats(prefix, params, target_fn, world_size, weights):
         raise
 
 
+def run_worker(
+    op: str,
+    prefix: str,
+    params,
+    *,
+    world_size: int,
+    rdzv_id: str,
+    node_group: NodeGroup | None = None,
+    expect_result: bool = False,
+) -> dict | None:
+    """Launch ``_worker.py`` via torchrun; return its result on the leader node."""
+    return launcher.run_json_worker(
+        functools.partial(
+            launcher.run_torchrun,
+            world_size=world_size,
+            rdzv_id=rdzv_id,
+            node_group=node_group,
+        ),
+        WORKER_MODULE,
+        ["--op", op],
+        {"prefix": prefix, "params": dataclasses.asdict(params)},
+        # Global rank 0, which writes the result, runs on the leader node.
+        expect_result=expect_result and (node_group is None or node_group.is_leader),
+    )
+
+
 class DCPDriver(CheckpointDriver):
     def prepare(self, params, *layouts) -> None:
-        """Rejects unsupported layouts before staging the model weights."""
-        meta_model = build_model(params.model_id)
-        for layout in set(layouts):
-            check_model_layout(meta_model, layout)
-        stage_model(params.model_id)
+        """Rejects unsupported layouts before staging the model weights.
+
+        Off ``cpu_main_path()`` this also canonicalizes the staged weights, all under
+        the model lock, so torchrun ranks only open the prepared files
+        (``reference.load_weights``).
+        """
+        if cpu_main_path():
+            meta_model = build_model(params.model_id)
+            for layout in set(layouts):
+                check_model_layout(meta_model, layout)
+            stage_model(params.model_id)
+            return
+        if NodeGroup.from_env() is None:
+            self._prepare_locked(params.model_id, layouts)
+            return
+        # Multi-node setup() runs in the case process (rendezvous port lockstep), and
+        # canonicalizing may load the whole HF model, so keep its RSS in a child.
+        from gcsfs.tests.perf.subsystembenchmarks.checkpointing.checkpoint_case import (
+            run_in_child,
+        )
+
+        run_in_child(self._prepare_locked, params.model_id, layouts)
+
+    @staticmethod
+    def _prepare_locked(model_id: str, layouts) -> None:
+        with model_lock(model_id):
+            meta_model = build_model(model_id)
+            for layout in set(layouts):
+                check_model_layout(meta_model, layout)
+            _stage_model_locked(model_id)
+            ensure_canonical_weights(model_id)
 
     def is_checkpoint_file(self, path: str) -> bool:
         return path.endswith((".distcp", ".metadata"))

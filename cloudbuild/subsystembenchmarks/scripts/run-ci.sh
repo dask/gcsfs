@@ -121,7 +121,7 @@ EOF
 done
 cat "$VERSIONS"
 
-# Checkpoint code reads a gs:// model id from /tmp/<dir> (checkpointing/*/common.py).
+# CPU checkpoint cases read a gs:// model id from /tmp/<dir> (checkpointing/model_staging.py).
 # Download into $HOME first: the image's snap-packaged gcloud has a private /tmp.
 MODEL_DIR=$(basename "${CI_MODEL_ID%/}")
 rm -rf "${HOME:?}/$MODEL_DIR" "/tmp/$MODEL_DIR"

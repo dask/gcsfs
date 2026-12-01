@@ -87,6 +87,7 @@ def capture_popen(monkeypatch):
 
     monkeypatch.setattr(subprocess, "Popen", FakePopen)
     monkeypatch.setattr(os, "killpg", lambda pid, sig: None)
+    monkeypatch.setattr(launcher, "_signal_session", lambda sid, sig: None)
     return calls
 
 
@@ -407,6 +408,7 @@ def test_launcher_terminates_process_group_on_keyboard_interrupt(on_cpu, monkeyp
 
     monkeypatch.setattr(subprocess, "Popen", HangingPopen)
     monkeypatch.setattr(os, "killpg", lambda pid, sig: signals_sent.append((pid, sig)))
+    monkeypatch.setattr(launcher, "_signal_session", lambda sid, sig: None)
 
     with pytest.raises(KeyboardInterrupt):
         launcher.run_subprocess("pkg.worker", [])
@@ -481,6 +483,7 @@ def test_run_managed_raises_runtime_error_with_exit_code(monkeypatch):
 
     monkeypatch.setattr(subprocess, "Popen", FailingPopen)
     monkeypatch.setattr(os, "killpg", lambda pid, sig: signals_sent.append((pid, sig)))
+    monkeypatch.setattr(launcher, "_signal_session", lambda sid, sig: None)
 
     with pytest.raises(RuntimeError, match="status 2"):
         launcher._run_managed([sys.executable, "-m", "pkg.worker"], {})
@@ -899,6 +902,7 @@ gc = subprocess.Popen(
     stdin=subprocess.DEVNULL,
     stdout=subprocess.DEVNULL,
     stderr=subprocess.DEVNULL,
+    process_group=0 if mode == "gc_own_pgid" else None,
 )
 
 deadline = time.monotonic() + 10.0
@@ -1021,6 +1025,81 @@ def test_sigterm_to_parent_kills_process_group(tmp_path):
             parent.kill()
         parent.join(timeout=5)
         _force_kill_pids(tracked)
+
+
+@pytest.mark.timeout(120)
+def test_grandchild_in_own_process_group_is_killed(tmp_path):
+    parent, pid_file, result_file = _spawn_managed_parent(tmp_path, "gc_own_pgid")
+    tracked: list[int] = []
+    try:
+        leader_pid, gc_pid = _wait_pid_file(pid_file)
+        tracked.extend([leader_pid, gc_pid])
+        assert psutil.pid_exists(leader_pid)
+        assert psutil.pid_exists(gc_pid)
+        assert os.getpgid(gc_pid) == gc_pid
+        assert os.getpgid(gc_pid) != leader_pid
+        assert os.getsid(gc_pid) == leader_pid
+
+        assert parent.pid is not None
+        os.kill(parent.pid, signal.SIGTERM)
+        deadline = time.monotonic() + _PARENT_EXIT_BUDGET_S
+        parent.join(timeout=max(0.0, deadline - time.monotonic()))
+        assert not parent.is_alive()
+
+        survivors = _wait_pids_gone(
+            [leader_pid, gc_pid], timeout=max(0.0, deadline - time.monotonic())
+        )
+        assert survivors == []
+        assert result_file.exists()
+        result = json.loads(result_file.read_text())
+        assert result["outcome"] == "KeyboardInterrupt"
+        assert result["sigterm_restored"] is True
+    finally:
+        if parent.is_alive():
+            parent.kill()
+        parent.join(timeout=5)
+        _force_kill_pids(tracked)
+
+
+def test_signal_session_skips_inaccessible_processes(monkeypatch):
+    target_sid = 9000
+    self_pid = os.getpid()
+    signaled: list[tuple[int, signal.Signals]] = []
+
+    class FakeProc:
+        def __init__(self, pid: int, *, send_error: BaseException | None = None):
+            self.pid = pid
+            self._send_error = send_error
+
+        def send_signal(self, sig: signal.Signals) -> None:
+            if self._send_error is not None:
+                raise self._send_error
+            signaled.append((self.pid, sig))
+
+    fake_procs = [
+        FakeProc(self_pid),
+        FakeProc(1001),  # os.getsid raises PermissionError
+        FakeProc(1002, send_error=psutil.NoSuchProcess(1002)),
+        FakeProc(1003, send_error=psutil.AccessDenied(1003)),
+        FakeProc(1004),  # different session
+        FakeProc(1005),  # matching live process
+    ]
+
+    def fake_getsid(pid: int) -> int:
+        if pid == 1001:
+            raise PermissionError("not permitted")
+        if pid == 1004:
+            return target_sid + 1
+        return target_sid
+
+    monkeypatch.setattr(
+        psutil, "process_iter", lambda *args, **kwargs: iter(fake_procs)
+    )
+    monkeypatch.setattr(os, "getsid", fake_getsid)
+
+    launcher._signal_session(target_sid, signal.SIGTERM)
+
+    assert signaled == [(1005, signal.SIGTERM)]
 
 
 @pytest.mark.timeout(120)

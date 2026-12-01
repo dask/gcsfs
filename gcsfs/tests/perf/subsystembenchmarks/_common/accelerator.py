@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import contextlib
 import os
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from typing import TYPE_CHECKING
 
 from gcsfs.tests.perf.subsystembenchmarks._common.nodes import int_env
@@ -176,7 +176,9 @@ def loader_worker_env() -> Iterator[None]:
 def ray_resources(world_size: int) -> dict:
     """Return Ray resource kwargs for one of ``world_size`` tasks/actors on this host.
 
-    Each accelerator task owns one device (Ray counts one TPU per TensorCore).
+    Each accelerator task owns one device. Ray registers one ``TPU`` per TPU
+    device node it finds (``/dev/accel*`` or ``/dev/vfio/*``), which is one per
+    TensorCore on tpu7x; ``check_ray_capacity`` catches hosts where it is not.
     """
     if world_size <= 0:
         raise ValueError(f"world_size must be positive, got {world_size}")
@@ -189,3 +191,26 @@ def ray_resources(world_size: int) -> dict:
     if kind == "tpu":
         return {"resources": {"TPU": 1}}
     return {"num_gpus": 1}
+
+
+def check_ray_capacity(cluster_resources: Mapping[str, float], world_size: int) -> None:
+    """Fail fast when Ray registered fewer devices than ``world_size`` actors need.
+
+    ``cluster_resources`` is ``ray.cluster_resources()`` of the private local
+    cluster. Without this check, an actor whose ``ray_resources`` request Ray
+    cannot place stays pending, and the caller's first ``ray.get`` waits out
+    its full timeout. Ray's device count can fall short of
+    ``local_device_count()`` when one TPU device node backs several
+    TensorCores, or when Ray's GPU/TPU detection fails.
+    """
+    kind = device_kind()
+    if kind == "cpu":
+        return
+    name = "TPU" if kind == "tpu" else "GPU"
+    registered = cluster_resources.get(name, 0)
+    if registered < world_size:
+        raise AcceleratorSetupError(
+            f"Ray registered {registered:g} {name} resources on this host, but "
+            f"{world_size} ranks each need one; check Ray's device detection "
+            f"against --devices-per-node ({local_device_count()})"
+        )

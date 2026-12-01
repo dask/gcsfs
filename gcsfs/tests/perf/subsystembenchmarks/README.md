@@ -27,17 +27,39 @@ A group is a `<subsystem>/<implementation>` directory with its own
 `--device` defaults to `cpu`; accelerator launchers (the GKE chart) pass
 `--device=cuda` or `--device=tpu` explicitly. Nothing probes the host.
 Data-loading groups follow `--device` (`accelerator.device_kind()`): with
-`--device=cuda`, each round includes copying batches to the GPU
-(except WebDataset with `decode: false` and Ray Data cases with feature columns,
-where there is nothing to copy), and passing `--device=cpu` keeps them on CPU.
-`checkpointing/pytorch_{save,load,reshard}` run on the `--device` device (`gloo` on CPU, `cpu:gloo,cuda:nccl` on GPU; TPU DCP support is pending);
-`checkpointing/pytorch_lightning` and `checkpointing/ray_pytorch` run on CPU (`gloo`).
+`--device=cuda` or `--device=tpu`, each round includes copying batches to the
+accelerator (except WebDataset with `decode: false` and Ray Data cases with
+feature columns, where there is nothing to copy), and passing `--device=cpu`
+keeps them on CPU.
+On CPU, data-loading ranks run as `mp.spawn` processes and Ray runs inside the
+benchmark process. On `cuda` or `tpu`, the benchmark process never initializes
+a device: Hugging Face and WebDataset ranks run in isolated subprocesses
+(`torchrun` for multi-rank cases), and Ray Data runs the whole read in one
+isolated subprocess on a private local Ray cluster. There, Ray Data consumers
+are rank-pinned actors that bind their device before timing, so actor start-up
+and device initialization stay out of the timed rounds (feature-column cases
+use host tasks). Multi-rank Ray Data cases split the dataset once per case, so shuffled
+files come in a new order every round (re-splitting every round repeated round
+1's order).
+Checkpointing groups run on the `--device` device (`gloo` on CPU,
+`cpu:gloo,cuda:nccl` on CUDA GPU, `cpu:gloo,tpu:tpu_dist` on TPU), placing models,
+optimizer states, and meshes on the active accelerator and synchronizing before
+each round's end timestamp. Cases whose `world_size` exceeds one node (such as
+the 16-rank DCP cases on 8-device nodes) run SPMD across
+`ceil(world_size / devices_per_node)` nodes via `torchrun` when launched with
+`--nodes`. Single-node CPU runs (no `--nodes`, or `--nodes=1`) keep main's code
+path: `mp.spawn` ranks (DCP, Lightning) and in-process Ray actors in the case
+process, main's timing windows, and the model pre-staged in `/tmp`; GPU, TPU and
+multi-node (`--nodes` > 1) runs launch ranks through `torchrun` (Ray: an isolated
+subprocess).
 
 - **Skip rules:** a CPU run without `--nodes` keeps main's rules: only
   `checkpointing/pytorch_{save,load,reshard}` cases wider than 16 ranks skip.
   Otherwise, without `--nodes`, a case that needs more devices than the host has
   skips (`needs W devices; host has D`); accelerator ranks own one device each
-  (one TensorCore on TPU, where a host runs 1, 2, 4 or 8 ranks). With `--nodes`, multi-node cases must
+  (one TensorCore on TPU, where a host runs 1, 2, 4 or 8 ranks). Only
+  `checkpointing/pytorch_{save,load,reshard}` cases span nodes; every other case
+  needs one node. With `--nodes`, multi-node cases must
   divide evenly across `devices_per_node`, multi-node TPU runs require a full
   slice (`active_nodes == nodes`), and an unmatched `--nodes` exits 2.
   Unsupported framework/accelerator combinations are documented with repros in
@@ -58,7 +80,7 @@ columns). Such reads turn into hundreds of small range reads per file.
 | `cache_type`, `block_size` | gcsfs `open()` options for every file Ray opens, for any `ray_data` case. pyarrow's `FSSpecHandler` passes none, so the driver applies them as filesystem defaults. Unset keeps gcsfs's defaults. |
 
 With feature columns, batches stay pyarrow tables (binary columns have no tensor
-form), so these cases do not copy batches to the GPU.
+form), so these cases do not copy batches to the accelerator.
 
 With a projection, `dataset_read_throughput_mean_bytes_per_second` and
 `dataset_read_amplification_ratio` are still relative to the whole stored table.
@@ -85,14 +107,23 @@ ends.
     random fp32 AdamW `exp_avg`/`exp_avg_sq` moments, then times
     `torch.distributed.checkpoint.save()` via `FsspecWriter` into per-round
     `step-<r>/` prefixes.
-  - `pytorch_lightning` times `trainer.save_checkpoint()`.
+  - `pytorch_lightning` times `trainer.save_checkpoint()`: on CPU after `fit()`
+    returns (main's timing), on GPU at the end of training before the strategy
+    is torn down, so device-to-host copies are timed. Lightning is pinned to an
+    upstream commit that keeps `gs://` checkpoint paths for FSDP and
+    ModelParallel and runs FSDP on CPU. With `lightning==2.6.6`, the
+    `model_parallel_*` cases (sharded and full-state, saves and loads) silently
+    used a local `./gs:/` directory (checkpoint size 0), and on CPU the `fsdp_*`
+    cases failed before saving, so these rows change from that release.
   - `ray_pytorch` times only the upload from local staging to GCS.
 - `checkpoint_read` first writes a checkpoint (not timed), then times reading
   it.
   - `pytorch_load` (same layout) and `pytorch_reshard` (`source` → target
     layout) write a real-weight fp32 + random AdamW checkpoint in `setup()`,
     then time `torch.distributed.checkpoint.load()` via `FsspecReader`.
-  - `pytorch_lightning` times `trainer.strategy.load_checkpoint()`.
+  - `pytorch_lightning` times `trainer.strategy.load_checkpoint(weights_only=True)`; on GPU it
+    also restores model weights and optimizer state (`load_model_state_dict()` /
+    `load_optimizer_state_dict()`).
   - `ray_pytorch` times the download plus loading the state into the model.
 
 **Read amplification**
@@ -107,8 +138,12 @@ served (`ReadObject`/`BidiReadObject`) from each case bucket.
   not account for this.
 
 The monitoring window covers the driver run: all rounds plus dataset build or
-model setup. It excludes the corpus upload and the untimed setup checkpoint.
-It is widened to Cloud Monitoring's 60-second grid.
+model setup. Off CPU (or with `--nodes` > 1), `checkpointing/pytorch_{save,load,reshard}`
+instead window rank 0's timed rounds after model setup and warm-up, with a
+ResourceMonitor on every node (peak CPU and memory of the busiest node, network
+bytes summed over nodes). The window excludes the corpus upload, model staging,
+and the untimed setup checkpoint, and is widened to Cloud Monitoring's 60-second
+grid.
 
 ## Configuration
 
@@ -170,6 +205,12 @@ caps).
   python -m pip install -e .
   ```
 
+  On TPU, sharded `checkpointing/ray_pytorch` cases need `torch_tpu>=0.3.0`
+  (see [`limitations.md`](limitations.md#ray-sharded-torch-tpu-0.2)).
+
+`checkpointing/pytorch_lightning/requirements.txt` installs Lightning from a
+pinned GitHub commit, so it needs `git` and access to github.com.
+
 Then run the suite:
 
 ```bash
@@ -188,24 +229,38 @@ For checkpointing groups:
 - The default model is `gs://huggingface-model-weights/Llama-3.1-8B` (or
   `gs://gcs-aiml-huggingface-model-weights/Llama-3.1-8B` for
   `checkpointing/pytorch_{save,load,reshard}`).
-- A `gs://.../<name>` model is staged under `/tmp/<name>` (with
-  `*.safetensors` weights). `checkpointing/pytorch_{save,load,reshard}`
-  download a `gs://.../<name>` model into `/tmp/<name>` during `setup()` if
-  safetensors are missing; `checkpointing/pytorch_lightning` and
-  `checkpointing/ray_pytorch` require copying it there beforehand:
+- On single-node CPU (no `--nodes`, or `--nodes=1`), a `gs://.../<name>` model is read from
+  `/tmp/<name>`, as on main: `run-ci.sh` (and `setup.sh` for
+  `checkpointing/pytorch_lightning` and `checkpointing/ray_pytorch`) pre-stage
+  it, and `checkpointing/pytorch_{save,load,reshard}` download it there during
+  `setup()` if safetensors are missing. To run Lightning or Ray locally, copy it
+  there first:
 
   ```bash
   gcloud storage cp -r gs://huggingface-model-weights/Llama-3.1-8B /tmp/
   ```
 
+- On GPU, TPU, or with `--nodes` > 1, every checkpointing group stages a `gs://`
+  model during `setup()` (via `checkpointing/model_staging.py`): it is
+  downloaded once per host into `$GCSFS_SUBSYSTEM_MODEL_CACHE_DIR` (default:
+  `~/.cache/gcsfs-subsystembenchmarks`, created `0o700` and owner-checked,
+  rejecting symlinks and non-directories) as `<name>-<hash of bucket/path>`,
+  unless its `*.safetensors` weights are already there. Concurrent cases on the
+  same host share an exclusive `0o600` lock file covering both staging and DCP
+  `.canonical.safetensors` generation.
 - For `checkpointing/pytorch_{save,load,reshard}`, `--model-id` accepts a
   `gs://` URI or a local directory containing `*.safetensors`;
   `checkpointing/pytorch_lightning` and `checkpointing/ray_pytorch` also accept
-  a Hugging Face repo ID. Variants that pin their own `model_id` (the OLMoE
+  a Hugging Face repo ID (`gs://` models are loaded with
+  `local_files_only=True`). Variants that pin their own `model_id` (the OLMoE
   rows in `checkpointing/pytorch_{save,load,reshard}`) are skipped while
   `--model-id` is set, so the override runs exactly the model you asked for.
-- On a CUDA host, `checkpointing/pytorch_{save,load,reshard}` rank capacity
-  equals `torch.cuda.device_count()`, so `ws16` rows skip on an 8-GPU host.
+- On GPU and TPU hosts, single-node rank capacity for all checkpointing groups
+  equals the host's device count (so `ws16` rows skip on an 8-device single host
+  unless `checkpointing/pytorch_{save,load,reshard}` is launched across nodes
+  with `--nodes`). On CUDA hosts, `checkpointing/pytorch_lightning` runs
+  `single` strategy cases in an isolated subprocess (while CPU `single` stays
+  in-process) so the pytest parent never retains a CUDA context.
 - These groups need a very large-memory host. A code comment in
   `checkpointing/checkpoint_case.py` targets a 732 GB VM.
 
@@ -299,7 +354,7 @@ subsystembenchmarks/
 │   ├── bucket.py       # per-case bucket (also used by checkpointing)
 │   ├── amplification.py
 │   ├── datagen.py      # synthetic Parquet/JSONL corpus, optional feature columns
-│   ├── device.py       # GPU batch delivery
+│   ├── device.py       # GPU/TPU batch delivery
 │   ├── huggingface_datasets/
 │   ├── ray_data/
 │   └── webdataset/     # also gcsfs_opener.py, imagegen.py
@@ -307,14 +362,15 @@ subsystembenchmarks/
 │   ├── checkpoint_case.py  # shared write/read case lifecycle
 │   ├── driver.py           # checkpoint-driver interface
 │   ├── configurator.py     # config loading for checkpoint groups
-│   ├── _dist.py            # shared gloo/nccl spawn and round reduction
+│   ├── _dist.py            # CPU mp.spawn helpers, distributed env setup, round reduction
 │   ├── _llama_tp.py        # shared LLaMA tensor-parallel plan
-│   ├── pytorch/            # shared DCP library (device, layout, model, parallelize, planners, reference, state, read/, write/)
+│   ├── model_staging.py    # lazy, locked, atomic GCS model weight staging
+│   ├── pytorch/            # shared DCP library (_worker, layout, model, parallelize, planners, reference, state, read/, write/)
 │   ├── pytorch_save/       # runnable DCP save group
 │   ├── pytorch_load/       # runnable same-layout DCP load group
 │   ├── pytorch_reshard/    # runnable cross-layout DCP reshard group
-│   ├── pytorch_lightning/  # also common.py
-│   └── ray_pytorch/        # also common.py
+│   ├── pytorch_lightning/  # also common.py, _worker.py
+│   └── ray_pytorch/        # also common.py, _worker.py
 └── tests/
 ```
 

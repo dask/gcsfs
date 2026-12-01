@@ -87,7 +87,7 @@ class ReadParameters:
         return {}
 
     def max_world_size(self) -> int:
-        return self.world_size
+        return self.world_size if self.split_by_node else 1
 
     def host_only(self) -> bool:
         return False

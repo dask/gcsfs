@@ -123,6 +123,22 @@ def test_find_versioned(gcs_versioned):
     assert versions == set(gcs_versioned.find(a, detail=True, versions=True))
 
 
+def test_find_versions_reads_literal_generation_query(gcs_versioned, gcs_factory):
+    path = f"{TEST_VERSIONED_BUCKET}/http://example.com/api?generation=5"
+    writer = gcs_factory(version_aware=False)
+    expected = {}
+    for payload in (b"first version", b"second version"):
+        with writer.open(path, "wb") as f:
+            f.write(payload)
+        expected[f"{path}#{f.generation}"] = payload
+
+    try:
+        listed = gcs_versioned.find(TEST_VERSIONED_BUCKET, versions=True)
+        assert {name: gcs_versioned.cat_file(name) for name in listed} == expected
+    finally:
+        writer.rm_file(path)
+
+
 def test_write_captures_generation(gcs_versioned):
     with gcs_versioned.open(a, "wb") as wo:
         wo.write(b"test content")
@@ -160,3 +176,67 @@ def test_merge_versioned(gcs_versioned):
     gcs_versioned.merge(merged, [f"{a}#{a_v1}", f"{b}#{b_v1}"])
 
     assert gcs_versioned.cat(merged) == b"a_v1b_v1"
+
+
+@pytest.mark.parametrize(
+    "key", ["dir/file#variant.txt", "http://example.com/a#variant.txt", "notes/item#+1"]
+)
+def test_read_old_generation_with_literal_hash_in_key(gcs_versioned, key):
+    path = f"{TEST_VERSIONED_BUCKET}/{key}"
+    gcs_versioned.pipe_file(path, b"first version")
+    generation = gcs_versioned.info(path)["generation"]
+    gcs_versioned.pipe_file(path, b"second version")
+
+    versioned_path = f"{path}?generation={generation}"
+    assert gcs_versioned.cat_file(versioned_path) == b"first version"
+    assert gcs_versioned.info(versioned_path)["generation"] == generation
+    assert gcs_versioned.cat_file(path) == b"second version"
+
+
+@pytest.mark.parametrize("writer", ["pipe", "wb", "xb", "ab"])
+@pytest.mark.parametrize(
+    "suffix", ["#123", "?generation=123", "#variant?generation=123"]
+)
+def test_write_rejects_specific_generation_without_overwriting(
+    gcs_versioned, writer, suffix
+):
+    key = f"{TEST_VERSIONED_BUCKET}/guarded"
+    gcs_versioned.pipe_file(key, b"original")
+    gcs_versioned.pipe_file(f"{key}#variant", b"original variant")
+    path = f"{key}{suffix}"
+    with pytest.raises(ValueError, match="Cannot write to specific object generation"):
+        if writer == "pipe":
+            gcs_versioned.pipe_file(path, b"replacement")
+        else:
+            with gcs_versioned.open(path, writer) as f:
+                f.write(b"replacement")
+    assert gcs_versioned.cat_file(key) == b"original"
+    assert gcs_versioned.cat_file(f"{key}#variant") == b"original variant"
+
+
+@pytest.mark.parametrize("mode", ["wb", "xb", "ab"])
+def test_open_rejects_explicit_generation_for_write(gcs_versioned, mode):
+    with pytest.raises(ValueError, match="Cannot write to specific object generation"):
+        gcs_versioned.open(f"{TEST_VERSIONED_BUCKET}/explicit", mode, generation="123")
+
+
+@pytest.mark.parametrize("writer", ["pipe", "wb"])
+@pytest.mark.parametrize("suffix", ["#123", "?generation=123"])
+def test_write_literal_generation_suffix_without_version_awareness(
+    gcs_versioned, writer, suffix
+):
+    path = f"{TEST_VERSIONED_BUCKET}/literal{suffix}"
+    gcs_versioned.version_aware = False
+    try:
+        if writer == "pipe":
+            gcs_versioned.pipe_file(path, b"literal content")
+        else:
+            with gcs_versioned.open(path, writer) as f:
+                f.write(b"literal content")
+        assert gcs_versioned.cat_file(path) == b"literal content"
+    finally:
+        try:
+            if gcs_versioned.exists(path):
+                gcs_versioned.rm(path)
+        finally:
+            gcs_versioned.version_aware = True

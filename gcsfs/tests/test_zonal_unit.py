@@ -2560,6 +2560,46 @@ async def test_core_upload_helpers_route_rcu_to_extended_with_rcu_rapid_write(
     mock_ext_initiate_upload.assert_awaited_once()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "suffix", ["#123", "?generation=123", "#variant?generation=123"]
+)
+async def test_pipe_zonal_rejects_specific_generation(
+    async_gcs, zonal_write_mocks, suffix
+):
+    async_gcs.version_aware = True
+    async_gcs._grpc_client = mock.AsyncMock()
+    with mock.patch.object(async_gcs, "_get_grpc_client", new_callable=mock.AsyncMock):
+        with pytest.raises(
+            ValueError, match="Cannot write to specific object generation"
+        ):
+            await async_gcs._pipe_file(
+                f"{TEST_ZONAL_BUCKET}/file{suffix}", b"replacement"
+            )
+    zonal_write_mocks["init_aaow"].assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "suffix,generation", [("", "123"), ("#123", None), ("?generation=123", None)]
+)
+def test_zonal_append_preserves_generation(
+    extended_gcsfs, zonal_write_mocks, suffix, generation
+):
+    extended_gcsfs.version_aware = True
+    with extended_gcsfs.open(
+        f"{file_path}{suffix}", "ab", generation=generation
+    ) as handle:
+        handle.write(b"new data")
+    assert zonal_write_mocks["init_aaow"].await_args.args[3] == "123"
+
+
+@pytest.mark.parametrize("mode", ["wb", "xb"])
+def test_zonal_overwrite_rejects_generation(extended_gcsfs, zonal_write_mocks, mode):
+    with pytest.raises(ValueError, match="Cannot write to specific object generation"):
+        extended_gcsfs.open(file_path, mode, generation="123")
+    zonal_write_mocks["init_aaow"].assert_not_awaited()
+
+
 def _make_versioned_mrd_env(versions_by_gen):
     """Build fake HTTP object metadata and MRD factory keyed by generation string."""
 
@@ -2604,6 +2644,32 @@ def _make_versioned_mrd_env(versions_by_gen):
         return mrd
 
     return fake_call, fake_create_mrd
+
+
+def test_find_zonal_version_reads_literal_generation_query(flat_bucket, gcs_factory):
+    key = "dir/api?generation=5"
+    payload = b"zonal contents"
+    writer = gcs_factory(version_aware=False)
+    with writer.open(f"{flat_bucket}/{key}", "wb") as f:
+        f.write(payload)
+
+    fs = gcs_factory(version_aware=True)
+    _, create_mrd = _make_versioned_mrd_env({f.generation: payload})
+    with (
+        mock.patch.object(
+            fs, "_lookup_bucket_layout", return_value=layouts.ZONAL_HIERARCHICAL
+        ),
+        mock.patch.object(fs, "_get_all_folders", return_value=[]),
+        mock.patch.object(fs, "_grpc_client", mock.MagicMock()),
+        mock.patch.object(
+            AsyncMultiRangeDownloader, "create_mrd", side_effect=create_mrd
+        ) as mrd,
+    ):
+        [path] = fs.find(flat_bucket, versions=True)
+        assert path == f"{flat_bucket}/{key}#{f.generation}"
+        fs.invalidate_cache()
+        assert fs.cat_file(path) == payload
+        assert mrd.await_args.args[1:4] == (flat_bucket, key, f.generation)
 
 
 @pytest.mark.asyncio
@@ -2683,6 +2749,82 @@ async def test_cat_file_and_cat_honor_generation_end_to_end(bucket_layout):
     finally:
         await fs._mrd_pool_cache.close()
         await va_fs._mrd_pool_cache.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "version_aware, suffix, generation, expected_key, expected_generation",
+    [
+        # Version-aware: the key itself ends in "#<digits>".
+        (True, "#1#111", None, "http://example.com/page#1", 111),
+        (True, "#1?generation=111", None, "http://example.com/page#1", 111),
+        (True, "#1#111", 111, "http://example.com/page#1", 111),
+        (True, "#1#0", 0, "http://example.com/page#1", 0),
+        (True, "#frag", None, "http://example.com/page#frag", None),
+        # Not version-aware: the whole key is literal.
+        (False, "#1", None, "http://example.com/page#1", None),
+        (False, "#1", "111", "http://example.com/page#1", 111),
+        (False, "#1#111", None, "http://example.com/page#1#111", None),
+    ],
+)
+async def test_cat_file_mrd_pool_info_keeps_hash_digits_in_object_key(
+    version_aware, suffix, generation, expected_key, expected_generation
+):
+    """MRDPoolCache.get looks up the split key, not a re-parsed ``#digits`` suffix."""
+    live_generation = 222
+    versions = {"0": b"v0", "111": b"v1-payload", "222": b"v2-longer-live-payload"}
+    fake_call, fake_create_mrd = _make_versioned_mrd_env(versions)
+    fs = ExtendedGcsFileSystem(
+        token="anon",
+        version_aware=version_aware,
+        loop=asyncio.get_running_loop(),
+        skip_instance_cache=True,
+    )
+    fs._grpc_client = mock.MagicMock()
+    path = f"{TEST_ZONAL_BUCKET}/http://example.com/page{suffix}"
+    kwargs = {} if generation is None else {"generation": generation}
+    read_generation = (
+        live_generation if expected_generation is None else expected_generation
+    )
+
+    try:
+        with (
+            mock.patch.object(
+                fs,
+                "_lookup_bucket_layout",
+                new=mock.AsyncMock(return_value=layouts.ZONAL_HIERARCHICAL),
+            ),
+            mock.patch.object(
+                fs, "_call", new=mock.AsyncMock(side_effect=fake_call)
+            ) as mock_call,
+            # Only consulted without a generation; the object lookup wins.
+            mock.patch.object(
+                fs,
+                "_get_directory_info",
+                new=mock.AsyncMock(side_effect=FileNotFoundError),
+            ),
+            mock.patch(
+                "gcsfs.zb_hns_utils.AsyncMultiRangeDownloader.create_mrd",
+                new=mock.AsyncMock(side_effect=fake_create_mrd),
+            ) as mock_create_mrd,
+        ):
+            assert await fs._cat_file(path, **kwargs) == versions[str(read_generation)]
+
+        # _info re-parsed the reconstructed path into the same key and generation.
+        object_gets = [
+            call for call in mock_call.await_args_list if call.args[1] == "b/{}/o/{}"
+        ]
+        assert object_gets
+        for call in object_gets:
+            assert call.args[2:] == (TEST_ZONAL_BUCKET, expected_key)
+            requested = call.kwargs.get("generation")
+            assert (None if requested is None else int(requested)) == (
+                expected_generation
+            )
+        assert mock_create_mrd.await_args.args[1:3] == (TEST_ZONAL_BUCKET, expected_key)
+        assert int(mock_create_mrd.await_args.args[3]) == read_generation
+    finally:
+        await fs._mrd_pool_cache.close()
 
 
 @pytest.mark.asyncio

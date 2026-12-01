@@ -1261,7 +1261,12 @@ class MRDPoolCache:
         if fs is None:
             raise RuntimeError("ExtendedGcsFileSystem has been garbage collected.")
 
-        info = await fs._info(f"{bucket_name}/{object_name}", generation=generation)
+        path = f"{bucket_name}/{object_name}"
+        if fs.version_aware and generation is not None:
+            # _info re-splits the path: keep a key ending in "#<digits>" intact
+            # by making the generation the final selector.
+            path = f"{path}#{generation}"
+        info = await fs._info(path, generation=generation)
         if generation is None:
             generation = info.get("generation")
         cache_gen = str(generation) if generation is not None else None
