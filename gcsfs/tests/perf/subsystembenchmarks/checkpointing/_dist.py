@@ -20,7 +20,7 @@ MIN_OPEN_FILES = 65536
 
 
 def cpu_main_path() -> bool:
-    """True for CPU runs without ``--nodes``: they keep main's code path.
+    """True for single-node CPU runs (no ``--nodes``, or ``--nodes=1``): main's code path.
 
     That is ``mp.spawn`` ranks and in-process Ray in the case process, main's timing
     windows, and the model pre-staged in ``/tmp`` by ``run-ci.sh``/``setup.sh``.

@@ -74,7 +74,7 @@ def reader_for(prefix: str):
 def rank_session(rank=None, world_size=None, port=None):
     """Joins the process group and yields this rank's torch.device.
 
-    ``mp.spawn`` ranks (CPU without ``--nodes``) pass their rank, world size and
+    ``mp.spawn`` ranks (single-node CPU) pass their rank, world size and
     port; torchrun ranks read them from the environment.
     """
     device = setup_distributed_env(rank, world_size, port)

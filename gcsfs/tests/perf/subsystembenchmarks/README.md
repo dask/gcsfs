@@ -36,10 +36,11 @@ optimizer states, and meshes on the active accelerator and synchronizing before
 each round's end timestamp. Cases whose `world_size` exceeds one node (such as
 the 16-rank DCP cases on 8-device nodes) run SPMD across
 `ceil(world_size / devices_per_node)` nodes via `torchrun` when launched with
-`--nodes`. CPU runs without `--nodes` keep main's code path: `mp.spawn` ranks
-(DCP, Lightning) and in-process Ray actors in the case process, main's timing
-windows, and the model pre-staged in `/tmp`; GPU, TPU and multi-node runs launch
-ranks through `torchrun` (Ray: an isolated subprocess).
+`--nodes`. Single-node CPU runs (no `--nodes`, or `--nodes=1`) keep main's code
+path: `mp.spawn` ranks (DCP, Lightning) and in-process Ray actors in the case
+process, main's timing windows, and the model pre-staged in `/tmp`; GPU, TPU and
+multi-node (`--nodes` > 1) runs launch ranks through `torchrun` (Ray: an isolated
+subprocess).
 
 - **Skip rules:** a CPU run without `--nodes` keeps main's rules: only
   `checkpointing/pytorch_{save,load,reshard}` cases wider than 16 ranks skip.
@@ -98,16 +99,18 @@ ends.
   - `pytorch_lightning` times `trainer.save_checkpoint()`: on CPU after `fit()`
     returns (main's timing), on GPU at the end of training before the strategy
     is torn down, so device-to-host copies are timed. Lightning is pinned to an
-    upstream commit that fixes the `gs://` mangling in sharded saves; with
-    `lightning==2.6.6` the `fsdp_sharded` and `model_parallel_sharded` cases
-    wrote to a local `gs:/` directory, so their numbers change from that release.
+    upstream commit that keeps `gs://` checkpoint paths for FSDP and
+    ModelParallel and runs FSDP on CPU. With `lightning==2.6.6`, the
+    `model_parallel_*` cases (sharded and full-state, saves and loads) silently
+    used a local `./gs:/` directory (checkpoint size 0), and on CPU the `fsdp_*`
+    cases failed before saving, so these rows change from that release.
   - `ray_pytorch` times only the upload from local staging to GCS.
 - `checkpoint_read` first writes a checkpoint (not timed), then times reading
   it.
   - `pytorch_load` (same layout) and `pytorch_reshard` (`source` → target
     layout) write a real-weight fp32 + random AdamW checkpoint in `setup()`,
     then time `torch.distributed.checkpoint.load()` via `FsspecReader`.
-  - `pytorch_lightning` times `trainer.strategy.load_checkpoint()`; on GPU it
+  - `pytorch_lightning` times `trainer.strategy.load_checkpoint(weights_only=True)`; on GPU it
     also restores model weights and optimizer state (`load_model_state_dict()` /
     `load_optimizer_state_dict()`).
   - `ray_pytorch` times the download plus loading the state into the model.
@@ -124,7 +127,7 @@ served (`ReadObject`/`BidiReadObject`) from each case bucket.
   not account for this.
 
 The monitoring window covers the driver run: all rounds plus dataset build or
-model setup. Off CPU (or with `--nodes`), `checkpointing/pytorch_{save,load,reshard}`
+model setup. Off CPU (or with `--nodes` > 1), `checkpointing/pytorch_{save,load,reshard}`
 instead window rank 0's timed rounds after model setup and warm-up, with a
 ResourceMonitor on every node (peak CPU and memory of the busiest node, network
 bytes summed over nodes). The window excludes the corpus upload, model staging,
@@ -191,6 +194,12 @@ caps).
   python -m pip install -e .
   ```
 
+  On TPU, sharded `checkpointing/ray_pytorch` cases need `torch_tpu>=0.3.0`
+  (see [`limitations.md`](limitations.md#ray-sharded-torch-tpu-0.2)).
+
+`checkpointing/pytorch_lightning/requirements.txt` installs Lightning from a
+pinned GitHub commit, so it needs `git` and access to github.com.
+
 Then run the suite:
 
 ```bash
@@ -209,7 +218,7 @@ For checkpointing groups:
 - The default model is `gs://huggingface-model-weights/Llama-3.1-8B` (or
   `gs://gcs-aiml-huggingface-model-weights/Llama-3.1-8B` for
   `checkpointing/pytorch_{save,load,reshard}`).
-- On CPU without `--nodes`, a `gs://.../<name>` model is read from
+- On single-node CPU (no `--nodes`, or `--nodes=1`), a `gs://.../<name>` model is read from
   `/tmp/<name>`, as on main: `run-ci.sh` (and `setup.sh` for
   `checkpointing/pytorch_lightning` and `checkpointing/ray_pytorch`) pre-stage
   it, and `checkpointing/pytorch_{save,load,reshard}` download it there during
@@ -220,7 +229,7 @@ For checkpointing groups:
   gcloud storage cp -r gs://huggingface-model-weights/Llama-3.1-8B /tmp/
   ```
 
-- On GPU, TPU, or with `--nodes`, every checkpointing group stages a `gs://`
+- On GPU, TPU, or with `--nodes` > 1, every checkpointing group stages a `gs://`
   model during `setup()` (via `checkpointing/model_staging.py`): it is
   downloaded once per host into `$GCSFS_SUBSYSTEM_MODEL_CACHE_DIR` (default:
   `~/.cache/gcsfs-subsystembenchmarks`, created `0o700` and owner-checked,
