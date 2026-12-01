@@ -884,6 +884,49 @@ def test_run_gke_forwards_service_account_for_gpu(tmp_path):
     assert values["serviceAccount"] == "bench-ksa"
 
 
+def _git_out(*args):
+    return subprocess.run(
+        ["git", *args], check=True, capture_output=True, text=True
+    ).stdout.strip()
+
+
+def test_run_gke_expands_short_sha_and_accepts_fetchable_commit(tmp_path):
+    """Pods fetch by exact ref and GitHub rejects abbreviated SHAs."""
+    head = _git_out("-C", _REPO_ROOT, "rev-parse", "HEAD")
+    env = _stub_env(tmp_path)
+    env.pop("SSB_TEST_MODE")
+    args = [a for a in _GPU_ARGS]
+    args[args.index("--commit") + 1] = head[:8]
+    proc = subprocess.run(
+        ["bash", _RUN_GKE, *args, "--group", "dataloading/webdataset",
+         "--repo", _REPO_ROOT, "--dry-run"],
+        env=env, capture_output=True, text=True, timeout=120,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    ((_, values),) = _dry_run_releases(proc.stdout)
+    assert values["gcsfsCommit"] == head
+
+
+def test_run_gke_rejects_commit_not_fetchable_from_repo(tmp_path):
+    """An unpushed commit must fail before Kueue queueing, not inside the pod."""
+    head = _git_out("-C", _REPO_ROOT, "rev-parse", "HEAD")
+    empty = tmp_path / "empty.git"
+    _git_out("init", "-q", "--bare", str(empty))
+    env = _stub_env(tmp_path)
+    env.pop("SSB_TEST_MODE")
+    args = [a for a in _GPU_ARGS]
+    args[args.index("--commit") + 1] = head
+    proc = subprocess.run(
+        ["bash", _RUN_GKE, *args, "--group", "dataloading/webdataset",
+         "--repo", str(empty)],
+        env=env, capture_output=True, text=True, timeout=120,
+    )
+    assert proc.returncode == 2, proc.stdout + proc.stderr
+    assert f"cannot fetch --commit {head}" in proc.stderr
+    assert not (tmp_path / "state" / "list_args.txt").exists()
+    assert not _calls(tmp_path)
+
+
 def test_run_gke_tpu_placement_policy_only_on_multi_node(tmp_path):
     proc, _ = _run_gke(
         tmp_path,
@@ -1253,9 +1296,12 @@ def test_run_gke_clamps_poll_interval_outside_tests(tmp_path):
     """A zero poll interval would hammer shared API servers."""
     env = _stub_env(tmp_path, STUB_STATES="R,R,C")
     env.pop("SSB_TEST_MODE")
+    # Outside test mode the commit must be fetchable: use this checkout's HEAD.
+    args = [a for a in _GPU_ARGS]
+    args[args.index("--commit") + 1] = _git_out("-C", _REPO_ROOT, "rev-parse", "HEAD")
     started = time.time()
     proc = subprocess.run(
-        ["bash", _RUN_GKE, *_GPU_ARGS, "--group", "dataloading/webdataset"],
+        ["bash", _RUN_GKE, *args, "--repo", _REPO_ROOT, "--group", "dataloading/webdataset"],
         env=env,
         capture_output=True,
         text=True,

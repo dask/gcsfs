@@ -31,7 +31,8 @@ Optional:
   --model-id ID             Override model ID
   --bucket-prefix PREFIX    Override temporary per-case bucket prefix
   --repo URL                Git repo URL cloned by pods (default: origin HTTPS URL)
-  --commit SHA              Full commit SHA or branch cloned by pods (default: HEAD)
+  --commit SHA              Commit SHA or branch cloned by pods (default: HEAD); must be
+                            fetchable from --repo (checked before queueing)
   --requirements SPECS      Whitespace-separated pip requirements installed last
   --require-amplification   Require Cloud Monitoring read-amplification metrics
   --priority PRIO           TPU Kueue priority class (default: low)
@@ -241,6 +242,29 @@ if [[ -z "$GCSFS_REPO" ]]; then
 fi
 if [[ -z "$GCSFS_COMMIT" ]]; then
   GCSFS_COMMIT=$(git -C "$REPO_ROOT" rev-parse HEAD)
+fi
+# Pods fetch GCSFS_COMMIT by exact ref; GitHub rejects abbreviated SHAs and
+# unpushed commits, which would only fail inside the pod after the Kueue
+# wait. Expand an abbreviated SHA locally, then prove the fetch works.
+if [[ "$GCSFS_COMMIT" =~ ^[0-9a-fA-F]{7,39}$ ]]; then
+  if full_sha=$(git -C "$REPO_ROOT" rev-parse --verify --quiet "${GCSFS_COMMIT}^{commit}"); then
+    GCSFS_COMMIT="$full_sha"
+  fi
+fi
+commit_is_fetchable() {
+  local probe rc=0
+  probe=$(mktemp -d)
+  git -C "$probe" init -q \
+    && timeout 300 git -C "$probe" fetch -q --depth 1 --filter=tree:0 -- \
+      "$GCSFS_REPO" "$GCSFS_COMMIT" >/dev/null 2>&1 || rc=$?
+  rm -rf "$probe"
+  return "$rc"
+}
+# Unit tests have no network.
+if [[ "${SSB_TEST_MODE:-0}" != "1" ]] && ! commit_is_fetchable; then
+  echo "ERROR: pods cannot fetch --commit ${GCSFS_COMMIT} from --repo ${GCSFS_REPO};" \
+    "push it and pass a full SHA or a branch" >&2
+  exit 2
 fi
 if [[ -z "$BRANCH" ]]; then
   BRANCH=$(git -C "$REPO_ROOT" rev-parse --abbrev-ref HEAD 2>/dev/null || echo "detached")
