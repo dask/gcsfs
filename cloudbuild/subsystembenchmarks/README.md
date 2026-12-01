@@ -367,39 +367,47 @@ in the repository.
 
    ```bash
    gcloud container clusters get-credentials <cluster> \
-     --location <cluster-location> --project <cluster-project> --dns-endpoint
+     --location <cluster-location> --project <cluster-project>
    ```
 
-3. **IAM & bucket access.** Both pod identities need bucket create/delete
-   access in `<bucket-project>`, write access to `--results-uri`,
-   `roles/monitoring.viewer` in `<bucket-project>` (for
-   `--require-amplification`), and `roles/storage.objectViewer` on the model
-   weight buckets:
-   - **GPU pods** use host networking, which bypasses GKE Workload Identity, so
-     they run as the GPU node pool's service account. Grant the roles to that
-     service account.
-   - **TPU pods** run as the Kubernetes service account passed with
-     `--service-account` through Workload Identity. Grant the roles to the
-     principal that service account maps to.
-   - Pods run `run.py --preflight` before executing any benchmark case, failing
-     fast with the exact resource if bucket create/delete or model read access
-     is missing.
+   Add `--dns-endpoint` only for clusters reached through their DNS endpoint
+   (for example from a private Cloud Build pool); some shared clusters reject
+   it with HTTP 431.
 
-4. **Source revision:** push the commit you want the pods to clone and pass its
-   full SHA (or a branch) with `--commit` (defaults to local `HEAD`).
+3. **IAM & bucket access.** Pods authenticate through GKE Workload Identity
+   as the Kubernetes service account passed with `--service-account`
+   (required on TPU; on GPU it defaults to the namespace's `default` service
+   account). Grant that principal (for example
+   `principal://iam.googleapis.com/projects/<project-number>/locations/global/workloadIdentityPools/<project>.svc.id.goog/subject/ns/<namespace>/sa/<ksa>`)
+   bucket create/delete access in `<bucket-project>`, write access to
+   `--results-uri`, `roles/monitoring.viewer` in `<bucket-project>` (for
+   `--require-amplification`), and `roles/storage.objectViewer` on the model
+   weight buckets. Pods run `run.py --preflight` before executing any
+   benchmark case, failing fast with the exact resource if bucket create/delete
+   or model read access is missing.
+4. **GPU RDMA:** the namespace needs a DRA `ResourceClaimTemplate` for the
+   node's RDMA NICs (GKE creates `default-rdma` for node pools with
+   accelerator network profile `auto`; override with the
+   `gpu.rdmaClaimTemplate` chart value).
+
+5. **Source revision:** push the commit you want the pods to clone and pass it
+   (a SHA or a branch) with `--commit` (defaults to local `HEAD`).
+   `run-gke.sh` expands an abbreviated SHA and checks that pods can fetch the
+   commit from `--repo` before queueing anything.
 
 ### Pod setup
 
-- **GPU:** the pod spec mirrors the public AI-Hypercomputer gpu-recipes A3 Ultra
-  JobSet: `hostNetwork: true`, a privileged container, and the gIB NCCL plugin
-  (`nccl-plugin-gib:v1.1.1`) installed by an init container. The launcher
-  sources `set_nccl_env.sh` (which selects `NCCL_NET=gIB`, GPUDirect-RDMA) and
-  uses the A3 Ultra tuner config, so 2-node collectives run over the RDMA
-  fabric. Pods tolerate `nvidia.com/gpu` and
-  `cloud.google.com/impending-node-termination` and use a 250Gi `/dev/shm`.
+- **GPU:** pods use pod networking (Workload Identity) and get the node's
+  RDMA NICs through the DRA claim, without privilege. NCCL comes from the node
+  (`/usr/local/nvidia/lib64`, installed by GKE's `nccl-rdma-installer`) and
+  its gIB net and tuner plugins from the image (`/opt/gcp/nccl-plugins`), so
+  2-node collectives run over GPUDirect-RDMA (`NET/gIB/GDRDMA`). Pods tolerate
+  `nvidia.com/gpu` and `cloud.google.com/impending-node-termination` and use a
+  250Gi `/dev/shm`.
 - **TPU:** JobSet labels set `kueue.x-k8s.io/priority-class` (`medium`, `low`,
-  or `very-low`) and pods set `declared-duration-minutes` (`1` to `180`,
-  default `180`). Release names are at most 20 characters. A placement policy
+  or `very-low`), pods set the matching `priorityClassName` (the cluster needs
+  a `PriorityClass` of that name) and `declared-duration-minutes` (`1` to
+  `180`, default `180`). Release names are at most 20 characters. A placement policy
   for 2-node slices is optional (`--tpu-placement-policy`); clusters that
   inject one need none. Lightning cases are rejected on TPU.
 - **Images** are pinned by digest in `helm_chart/values.yaml`; each pod exports
@@ -408,6 +416,9 @@ in the repository.
 - The JobSet controller creates the headless Service used for the leader's DNS
   name. Every Job has an `activeDeadlineSeconds` equal to the remaining
   `--deadline-seconds`, so pods do not outlive an interrupted run.
+- On pod termination (uninstall, Kueue preemption, deadline) the launcher
+  sends SIGINT to the benchmark so it deletes its case bucket within the 120 s
+  grace period; partial results are not uploaded.
 
 ### Launching with `run-gke.sh`
 
@@ -418,7 +429,9 @@ then waits for all of them until `--deadline-seconds`:
 
 - **GPU:** one release per node count (for example, 1-node for
   `world_size <= 8` cases and 2-node for the 16-rank DCP cases). No Ready nodes
-  are needed up front; set `--queue-name` so Kueue manages the wait.
+  are needed up front; set `--queue-name` so Kueue manages the wait. Use
+  `--max-cases-per-release` to split a group when the namespace limits how
+  long a workload may run.
 - **TPU:** exact case IDs in batches sized so each release finishes within its
   declared duration (`--duration`, the `declared-duration-minutes` label; the
   queue suspends a workload that runs longer). Set `--duration` no higher than
@@ -444,7 +457,7 @@ cloudbuild/subsystembenchmarks/scripts/run-gke.sh \
   --location <gpu-region> \
   --zone <gpu-zone> \
   --group checkpointing/pytorch_save \
-  --results-uri gs://<your-results-bucket>/subsystembenchmarks \
+  --results-uri gs://<your-results-bucket>/subsystembenchmarks-manual \
   --dry-run
 
 # Run a group on the GPU cluster through a Kueue LocalQueue
@@ -457,7 +470,7 @@ cloudbuild/subsystembenchmarks/scripts/run-gke.sh \
   --zone <gpu-zone> \
   --group checkpointing/pytorch_save \
   --bucket-type regional \
-  --results-uri gs://<your-results-bucket>/subsystembenchmarks
+  --results-uri gs://<your-results-bucket>/subsystembenchmarks-manual
 
 # Run a TPU checkpoint group
 cloudbuild/subsystembenchmarks/scripts/run-gke.sh \
@@ -469,11 +482,13 @@ cloudbuild/subsystembenchmarks/scripts/run-gke.sh \
   --zone <tpu-zone> \
   --group checkpointing/pytorch_reshard \
   --bucket-type regional \
-  --results-uri gs://<your-results-bucket>/subsystembenchmarks
+  --results-uri gs://<your-results-bucket>/subsystembenchmarks-manual
 ```
 
 Node 0 uploads `/results` (`results.json` and `results.csv`) whenever
-`results.csv` exists, using the BigQuery ingestion layout:
+`results.csv` exists, using the BigQuery ingestion layout. Manual runs should
+upload under `subsystembenchmarks-manual/` (as above); only scheduled runs
+belong under the `subsystembenchmarks/` prefix that ingestion reads:
 
 ```text
 <results-uri>/branch=<branch>/<YYYYMMDD>/<run-id>/<release>/<YYYYMMDD-HHMMSS>/
@@ -486,12 +501,13 @@ Node 0 uploads `/results` (`results.json` and `results.csv`) whenever
 returns. It does so as each release completes or fails, and for every remaining
 release (concurrently) when `--deadline-seconds` passes (default `84600` s =
 23.5 h) or on `SIGINT`/`SIGTERM` (exit codes 130/143), printing the pod logs
-first. Uninstall errors are logged, not hidden. After a
-hard kill, verify that no releases, JobSets, or temporary `ssb-<gpu|tpu>-*`
-buckets remain:
+first; further signals do not interrupt that cleanup. Uninstall errors are
+logged, not hidden. Release records live in ConfigMaps (`HELM_DRIVER` defaults
+to `configmap`). After a hard kill, verify that no releases, JobSets, or
+temporary `ssb-<gpu|tpu>-*` buckets remain:
 
 ```bash
-helm list --kube-context <context> -n <namespace>
+HELM_DRIVER=configmap helm list --kube-context <context> -n <namespace>
 kubectl --context <context> -n <namespace> get jobsets
 gcloud storage buckets list --project <bucket-project> --filter='name:ssb-*'
 ```

@@ -49,8 +49,7 @@ _GKE_MULTIHOST_TPU_KEYS = (
 
 _DUAL_STACK_NETWORK_ERROR = (
     "multi-node gloo on a dual-stack host needs "
-    "GLOO_SOCKET_IFNAME/NCCL_SOCKET_IFNAME=<IPv4 iface> and "
-    "NCCL_SOCKET_FAMILY=AF_INET (set by the GKE chart; see README)"
+    "GLOO_SOCKET_IFNAME=<IPv4 iface> (the GKE chart sets eth0; see README)"
 )
 
 
