@@ -121,25 +121,40 @@ install_requirements_override() {
 # SIGKILL the benchmark after the grace period without bucket cleanup. On
 # SIGTERM or SIGINT this sends SIGINT to the whole group (run.py and its
 # pytest child tear down their case buckets), waits, and exits 143 without
-# uploading partial results.
+# uploading partial results. The caller's TERM/INT traps are restored after.
+_ssb_child_pid=""
+_ssb_forward_termination() {
+  if [[ -n "$_ssb_child_pid" ]]; then
+    kill -INT -- "-${_ssb_child_pid}" 2>/dev/null || true
+    wait "$_ssb_child_pid" 2>/dev/null || true
+  fi
+  exit 143
+}
 run_forwarding_signals() {
-  local pid rc=0
+  local rc=0 saved_traps
+  saved_traps=$(trap -p TERM INT)
+  _ssb_child_pid=""
+  trap _ssb_forward_termination TERM INT
   # Monitor mode gives the job its own process group and keeps SIGINT at its
   # default disposition (non-interactive shells ignore it in background jobs).
   set -m
   "$@" &
-  pid=$!
+  _ssb_child_pid=$!
   set +m
-  # shellcheck disable=SC2064  # expand pid now
-  trap "kill -INT -- -${pid} 2>/dev/null || true; wait ${pid} 2>/dev/null || true; exit 143" TERM INT
-  wait "$pid" || rc=$?
+  wait "$_ssb_child_pid" || rc=$?
+  _ssb_child_pid=""
   trap - TERM INT
+  eval "$saved_traps"
   return "$rc"
 }
 
 if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then
   return 0
 fi
+
+# PID 1 ignores an untrapped SIGTERM. Exit at the next command boundary if the
+# pod is deleted during setup, before the benchmark creates any bucket.
+trap 'exit 143' TERM INT
 
 export PYTHONUNBUFFERED=1
 export GCSFS_SUBSYSTEM_NODE_RANK="${GCSFS_SUBSYSTEM_NODE_RANK:-${JOB_COMPLETION_INDEX:-0}}"

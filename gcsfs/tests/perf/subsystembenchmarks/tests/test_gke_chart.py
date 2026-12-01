@@ -513,6 +513,52 @@ def test_launcher_forwards_sigterm_as_sigint_to_benchmark_group(tmp_path):
     assert "AFTER" not in out
 
 
+def test_launcher_sigterm_during_setup_exits_before_benchmark(tmp_path):
+    """Pod deletion during checkout/pip must not go on to create a case bucket."""
+    calls = tmp_path / "python_calls.txt"
+    bin_dir = _fake_bin(
+        tmp_path,
+        "python3",
+        f'echo "$*" >> "{calls}"\nsleep 2\n',
+    )
+    env = dict(
+        os.environ,
+        PATH=f"{bin_dir}:{os.environ['PATH']}",
+        GCSFS_SUBSYSTEM_ACCELERATOR="tpu",
+    )
+    proc = subprocess.Popen(
+        ["bash", _LAUNCHER],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    deadline = time.time() + 30
+    while not (calls.exists() and calls.read_text()):
+        assert time.time() < deadline, "launcher never reached setup"
+        time.sleep(0.05)
+    proc.send_signal(signal.SIGTERM)
+    proc.communicate(timeout=30)
+    assert proc.returncode == 143
+    assert "subsystembenchmarks.run" not in calls.read_text()
+
+
+def test_launcher_run_forwarding_signals_restores_caller_trap():
+    proc = subprocess.run(
+        [
+            "bash",
+            "-c",
+            f'source "{_LAUNCHER}" && trap "exit 143" TERM && '
+            "run_forwarding_signals true && trap -p TERM",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert proc.stdout.strip() == "trap -- 'exit 143' SIGTERM"
+
+
 def test_launcher_rejects_unknown_accelerator(tmp_path):
     bin_dir = _fake_bin(tmp_path, "python3", "exit 0\n")
     env = dict(
@@ -1208,13 +1254,14 @@ def test_run_gke_deadline_dumps_logs_uninstalls_and_stops(tmp_path):
             "--group",
             "checkpointing/pytorch_save",
             "--deadline-seconds",
-            "1",
+            # Long enough to install both releases on a loaded machine.
+            "5",
         ],
         cases=_cases_json(2, 3),
         STUB_STATES="R;R",
     )
     assert proc.returncode == 1, proc.stdout + proc.stderr
-    assert "Deadline (1s) exceeded" in proc.stderr
+    assert "Deadline (5s) exceeded" in proc.stderr
     installed = _helm(calls, "install")
     assert len(installed) == 2
     assert sorted(_helm(calls, "uninstall")) == sorted(installed)
