@@ -224,6 +224,8 @@ def test_worker_save_deletes_earlier_steps_after_the_monitored_window(
             steps_at_window_end.extend(sorted(p.name for p in ckpt_dir.iterdir()))
 
     monkeypatch.setattr(_worker, "ResourceMonitor", _FakeMonitor)
+    # Local rank 0 owns the node monitor; an inherited LOCAL_RANK must not skip it.
+    monkeypatch.delenv("LOCAL_RANK", raising=False)
     monkeypatch.setattr(_worker, "build_state", lambda *a, **kw: {})
     monkeypatch.setattr(_worker, "warm_up", lambda *a, **kw: None)
     monkeypatch.setattr(_worker.dist, "barrier", lambda: barriers.append(1))

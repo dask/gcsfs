@@ -42,11 +42,6 @@ def _stub_dist(monkeypatch) -> list[tuple]:
 
     monkeypatch.setattr(accelerator, "bind_rank", fake_bind_rank)
     monkeypatch.setattr(
-        accelerator,
-        "process_group_backend",
-        lambda world_size=None: "gloo",
-    )
-    monkeypatch.setattr(
         dist,
         "init_process_group",
         lambda backend, rank, world_size: events.append(
@@ -111,6 +106,28 @@ def test_explicit_mode_tpu_single_rank_leaves_world_size_unset(monkeypatch):
     assert os.environ["MASTER_ADDR"] == "localhost"
     assert os.environ["MASTER_PORT"] == "29500"
     assert os.environ["GLOO_SOCKET_IFNAME"] == "lo"
+
+
+@pytest.mark.parametrize(
+    "device,world_size,backend",
+    [
+        ("cpu", 4, "gloo"),
+        ("cuda", 4, "cpu:gloo,cuda:nccl"),
+        ("tpu", 4, "cpu:gloo,tpu:tpu_dist"),
+        # A single TorchTPU rank has no tpu_dist slice: gloo only.
+        ("tpu", 1, "gloo"),
+    ],
+)
+def test_setup_distributed_env_uses_the_device_backend_for_world_size(
+    monkeypatch, device, world_size, backend
+):
+    events = _stub_dist(monkeypatch)
+    _clear_dist_env(monkeypatch)
+    monkeypatch.setenv(accelerator.DEVICE_ENV, device)
+
+    setup_distributed_env(rank=0, world_size=world_size, port=29500)
+
+    assert events[-1] == ("init_pg", backend, 0, world_size)
 
 
 def test_explicit_mode_requires_world_size_and_port(monkeypatch):
@@ -234,18 +251,23 @@ def test_normalize_local_results_rebases_monotonic_clocks():
     "device,nodes_env,expected",
     [
         ("cpu", None, True),
-        ("cuda", None, False),
-        ("tpu", None, False),
+        # --nodes=1 is a single-node job: CPU keeps main's path (launcher.use_torchrun).
+        ("cpu", "1", True),
         ("cpu", "2", False),
+        ("cuda", None, False),
+        ("cuda", "1", False),
+        ("tpu", None, False),
     ],
 )
-def test_cpu_main_path_only_for_cpu_without_nodes(
+def test_cpu_main_path_only_for_single_node_cpu(
     monkeypatch, device, nodes_env, expected
 ):
     monkeypatch.setenv(accelerator.DEVICE_ENV, device)
     monkeypatch.delenv(nodes.NODES_ENV, raising=False)
     if nodes_env is not None:
-        monkeypatch.setattr(nodes.NodeGroup, "from_env", lambda: object())
+        monkeypatch.setenv(nodes.NODES_ENV, nodes_env)
+        monkeypatch.setenv(nodes.NODE_RANK_ENV, "0")
+        monkeypatch.setenv(nodes.LEADER_ADDR_ENV, "leader")
     assert _dist.cpu_main_path() is expected
 
 

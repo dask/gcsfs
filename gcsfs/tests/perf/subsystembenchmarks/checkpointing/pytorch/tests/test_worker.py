@@ -387,6 +387,7 @@ def test_multinode_prepare_runs_in_a_child_process(monkeypatch):
     common.DCPDriver().prepare(params, layout)
 
     assert len(children) == 1
+    assert children[0][0] is common.DCPDriver._prepare_locked
     assert children[0][1] == ("gs://bucket/m", (layout,))
 
 
