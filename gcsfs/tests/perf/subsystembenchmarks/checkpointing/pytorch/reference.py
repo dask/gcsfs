@@ -15,11 +15,25 @@ from gcsfs.tests.perf.subsystembenchmarks.checkpointing._dist import (
     _ensure_open_file_limit,
 )
 from gcsfs.tests.perf.subsystembenchmarks.checkpointing.model_staging import (
+    cache_root,
+    local_cache_key,
     model_dir,
     safetensors_files,
 )
 
 CANONICAL_FILENAME = ".canonical.safetensors"
+
+
+def canonical_path(model_id: str) -> str:
+    """Where the bf16 canonical copy of ``model_id``'s weights lives.
+
+    Inside the staged directory for ``gs://`` models (a private cache entry); under
+    ``cache_root()`` for local paths, so a user's (possibly read-only) model
+    directory is never written to.
+    """
+    if model_id.startswith("gs://"):
+        return os.path.join(model_dir(model_id), CANONICAL_FILENAME)
+    return os.path.join(cache_root(), local_cache_key(model_id) + CANONICAL_FILENAME)
 
 
 def _source_safetensors(staged_dir: str) -> list[str]:
@@ -161,7 +175,10 @@ class MmapWeightStore(Mapping[str, torch.Tensor]):
 
 
 def ensure_canonical_weights(model_id: str) -> str:
-    """Ensure staged weights match ``build_model`` FQNs/shapes/bf16, writing ``.canonical.safetensors`` if needed."""
+    """Ensure staged weights match ``build_model`` FQNs/shapes/bf16.
+
+    Writes a canonical copy at ``canonical_path(model_id)`` when they do not.
+    """
     from gcsfs.tests.perf.subsystembenchmarks.checkpointing.pytorch.model import (
         build_model,
     )
@@ -172,23 +189,21 @@ def ensure_canonical_weights(model_id: str) -> str:
     del meta_model
 
     source_shards = _source_safetensors(staged_dir)
-    canonical_path = os.path.join(staged_dir, CANONICAL_FILENAME)
+    canonical = canonical_path(model_id)
 
     if _safetensors_match_params(source_shards, param_shapes):
-        if os.path.exists(canonical_path):
+        if os.path.exists(canonical):
             try:
-                os.unlink(canonical_path)
+                os.unlink(canonical)
             except FileNotFoundError:
                 pass
         return staged_dir
 
-    if os.path.isfile(canonical_path):
+    if os.path.isfile(canonical):
         max_source_mtime = max(os.path.getmtime(p) for p in source_shards)
         if os.path.getmtime(
-            canonical_path
-        ) >= max_source_mtime and _safetensors_match_params(
-            [canonical_path], param_shapes
-        ):
+            canonical
+        ) >= max_source_mtime and _safetensors_match_params([canonical], param_shapes):
             return staged_dir
 
     model = AutoModelForCausalLM.from_pretrained(
@@ -218,14 +233,14 @@ def ensure_canonical_weights(model_id: str) -> str:
     tmp_path: str | None = None
     try:
         with tempfile.NamedTemporaryFile(
-            dir=staged_dir,
+            dir=os.path.dirname(canonical),
             prefix=".canonical.",
             suffix=".tmp",
             delete=False,
         ) as tmp:
             tmp_path = tmp.name
         save_file(tensors, tmp_path)
-        os.replace(tmp_path, canonical_path)
+        os.replace(tmp_path, canonical)
         tmp_path = None
     finally:
         if tmp_path is not None and os.path.exists(tmp_path):
@@ -244,9 +259,9 @@ def load_weights(model_id: str) -> MmapWeightStore:
     once (``DCPDriver.prepare``) before launching them.
     """
     staged_dir = model_dir(model_id)
-    canonical_path = os.path.join(staged_dir, CANONICAL_FILENAME)
-    if os.path.isfile(canonical_path):
-        return MmapWeightStore([canonical_path])
+    canonical = canonical_path(model_id)
+    if os.path.isfile(canonical):
+        return MmapWeightStore([canonical])
     return MmapWeightStore(_source_safetensors(staged_dir))
 
 

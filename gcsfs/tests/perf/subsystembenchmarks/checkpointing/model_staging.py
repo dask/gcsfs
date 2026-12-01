@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import contextlib
 import fcntl
-import glob
 import hashlib
 import json
 import os
@@ -97,15 +96,19 @@ def safetensors_files(path: str) -> list[str]:
         weight_map = index.get("weight_map") if isinstance(index, dict) else None
         if not isinstance(weight_map, dict) or not weight_map:
             return []
-        shards = sorted(set(weight_map.values()))
-        if not all(_is_plain_filename(s) for s in shards):
+        names = list(weight_map.values())
+        if not all(_is_weight_filename(s) for s in names):
             return []
-        paths = [os.path.join(path, s) for s in shards]
+        paths = [os.path.join(path, s) for s in sorted(set(names))]
         return paths if all(os.path.isfile(p) for p in paths) else []
+    try:
+        entries = os.listdir(path)
+    except OSError:
+        return []
     paths = sorted(
-        p
-        for p in glob.glob(os.path.join(path, "*.safetensors"))
-        if not os.path.basename(p).startswith(".")
+        os.path.join(path, name)
+        for name in entries
+        if _is_weight_filename(name) and os.path.isfile(os.path.join(path, name))
     )
     if any("-of-" in os.path.basename(p) for p in paths):
         return []
@@ -120,25 +123,43 @@ def _is_plain_filename(name: object) -> bool:
     )
 
 
+def _is_weight_filename(name: object) -> bool:
+    """A visible ``*.safetensors`` file name (hidden canonical copies excluded)."""
+    return (
+        _is_plain_filename(name)
+        and name.endswith(".safetensors")
+        and not name.startswith(".")
+    )
+
+
 def _is_staged(path: str) -> bool:
     return os.path.isfile(os.path.join(path, "config.json")) and bool(
         safetensors_files(path)
     )
 
 
-def _lock_path(model_id: str) -> str:
-    if model_id.startswith("gs://"):
-        return f"{model_dir(model_id)}.lock"
+def local_cache_key(model_id: str) -> str:
+    """Stable key under ``cache_root()`` for a local path or hub ID (never ``gs://``)."""
     key = (
         os.path.realpath(model_id) if os.path.exists(model_id) else model_id.rstrip("/")
     )
-    digest = hashlib.sha256(key.encode()).hexdigest()[:16]
-    return os.path.join(cache_root(), f"local-{digest}.lock")
+    return f"local-{hashlib.sha256(key.encode()).hexdigest()[:16]}"
+
+
+def _lock_path(model_id: str) -> str:
+    if model_id.startswith("gs://"):
+        return f"{model_dir(model_id)}.lock"
+    return os.path.join(cache_root(), f"{local_cache_key(model_id)}.lock")
 
 
 @contextlib.contextmanager
 def model_lock(model_id: str) -> Iterator[None]:
-    """Hold an exclusive ``flock`` for ``model_id`` under ``cache_root()``."""
+    """Hold an exclusive ``flock`` for ``model_id``.
+
+    The lock file sits next to ``model_dir()`` for ``gs://`` models (``/tmp/<name>.lock``
+    on ``cpu_main_path()``, beside main's ``/tmp/<name>``) and under ``cache_root()``
+    for local paths and hub IDs.
+    """
     lock_path = _lock_path(model_id)
     fd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
     locked = False

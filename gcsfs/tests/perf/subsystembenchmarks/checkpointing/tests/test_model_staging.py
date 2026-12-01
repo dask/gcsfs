@@ -297,10 +297,18 @@ def test_stage_model_raises_when_missing_safetensors(tmp_path, cache_dir, monkey
         json.dumps({"weight_map": {}}),
         json.dumps({"weight_map": {"a": "../model.safetensors"}}),
         json.dumps({"weight_map": {"a": 1}}),
+        # Unhashable / mixed-type values must not raise from sorted(set(...)).
+        json.dumps({"weight_map": {"a": ["model.safetensors"]}}),
+        json.dumps({"weight_map": {"a": "model.safetensors", "b": 1}}),
+        # Only real weight shards count, never other files or hidden copies.
+        json.dumps({"weight_map": {"a": "config.json"}}),
+        json.dumps({"weight_map": {"a": ".canonical.safetensors"}}),
     ],
 )
 def test_safetensors_files_rejects_bad_index(tmp_path, index):
     (tmp_path / "model.safetensors").write_text("w")
+    (tmp_path / "config.json").write_text("{}")
+    (tmp_path / ".canonical.safetensors").write_text("c")
     (tmp_path / "model.safetensors.index.json").write_text(index)
     assert model_staging.safetensors_files(str(tmp_path)) == []
 
@@ -310,6 +318,17 @@ def test_safetensors_files_lists_unsharded_files_without_hidden_copies(tmp_path)
     (tmp_path / ".canonical.safetensors").write_text("c")
     assert model_staging.safetensors_files(str(tmp_path)) == [
         str(tmp_path / "model.safetensors")
+    ]
+
+
+def test_safetensors_files_handles_glob_metacharacters_in_dir(tmp_path):
+    # Local --model-id directories may contain glob metacharacters.
+    model = tmp_path / "Llama-[8B]"
+    model.mkdir()
+    (model / "model.safetensors").write_text("w")
+    (model / "not-weights.safetensors").mkdir()
+    assert model_staging.safetensors_files(str(model)) == [
+        str(model / "model.safetensors")
     ]
 
 
@@ -433,6 +452,42 @@ def test_model_lock_permissions_symlink_rejection_and_non_gcs_ids(tmp_path, cach
             pass
     assert sorted(p.name for p in local_dir.iterdir()) == []
     assert _leftovers(cache_dir) == []
+
+
+def test_model_lock_tightens_loose_files_and_rejects_fifo_and_foreign_owner(
+    cache_dir, monkeypatch
+):
+    loose_id = "gs://bucket/models/loose-lock"
+    loose = f"{model_staging.model_dir(loose_id)}.lock"
+    os.close(os.open(loose, os.O_CREAT | os.O_WRONLY, 0o600))
+    os.chmod(loose, 0o644)
+    with model_staging.model_lock(loose_id):
+        assert stat.S_IMODE(os.lstat(loose).st_mode) == 0o600
+
+    fifo_id = "gs://bucket/models/fifo-lock"
+    os.mkfifo(f"{model_staging.model_dir(fifo_id)}.lock")
+    with pytest.raises(ValueError, match="not a regular file"):
+        with model_staging.model_lock(fifo_id):
+            pass
+
+    foreign_id = "gs://bucket/models/foreign-lock"
+    foreign = f"{model_staging.model_dir(foreign_id)}.lock"
+    real_fstat = os.fstat
+
+    def fake_fstat(fd):
+        st = real_fstat(fd)
+        if os.path.samestat(st, os.stat(foreign)):
+            return os.stat_result(
+                (st.st_mode, st.st_ino, st.st_dev, st.st_nlink, st.st_uid + 1)
+                + tuple(st)[5:]
+            )
+        return st
+
+    os.close(os.open(foreign, os.O_CREAT | os.O_WRONLY, 0o600))
+    monkeypatch.setattr(model_staging.os, "fstat", fake_fstat)
+    with pytest.raises(PermissionError, match="owned by uid"):
+        with model_staging.model_lock(foreign_id):
+            pass
 
 
 def _prepare_worker(cache_dir_str, model_id, counter_path, barrier, err_q):

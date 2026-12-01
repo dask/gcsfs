@@ -135,7 +135,7 @@ def test_canonical_safetensors_recovers_from_stale_or_corrupt_file(
     )
 
     model_path = tiny_model_dir(tmp_path, kind=kind, num_layers=1)
-    canonical = os.path.join(model_path, ".canonical.safetensors")
+    canonical = ref_mod.canonical_path(model_path)
     param_shapes = {
         name: tuple(p.shape) for name, p in build_model(model_path).named_parameters()
     }
@@ -146,7 +146,7 @@ def test_canonical_safetensors_recovers_from_stale_or_corrupt_file(
 
     assert ensure_canonical_weights(model_path) == model_path
     assert os.path.isfile(canonical)
-    assert glob.glob(os.path.join(model_path, ".canonical.*.tmp")) == []
+    assert glob.glob(os.path.join(os.path.dirname(canonical), ".canonical.*.tmp")) == []
     with safe_open(canonical, framework="pt", device="cpu") as sf:
         assert set(sf.keys()) == set(param_shapes.keys())
         for fqn, expected_shape in param_shapes.items():
@@ -181,13 +181,38 @@ def test_canonical_safetensors_recovers_from_stale_or_corrupt_file(
     assert ensure_canonical_weights(model_path) == model_path
     assert len(reloads) == 1
     assert os.path.getmtime(canonical) >= src_mtime
-    assert glob.glob(os.path.join(model_path, ".canonical.*.tmp")) == []
+    assert glob.glob(os.path.join(os.path.dirname(canonical), ".canonical.*.tmp")) == []
     with safe_open(canonical, framework="pt", device="cpu") as sf:
         assert set(sf.keys()) == set(param_shapes.keys())
         for fqn, expected_shape in param_shapes.items():
             sl = sf.get_slice(fqn)
             assert tuple(sl.get_shape()) == expected_shape
             assert sl.get_dtype() == "BF16"
+
+
+def test_canonical_copy_of_a_local_model_never_writes_into_its_directory(tmp_path):
+    """A local --model-id (possibly a read-only mount) is canonicalized into the
+    private cache; the model directory itself is left untouched."""
+    from gcsfs.tests.perf.subsystembenchmarks.checkpointing.model_staging import (
+        cache_root,
+    )
+    from gcsfs.tests.perf.subsystembenchmarks.checkpointing.pytorch.reference import (
+        canonical_path,
+    )
+
+    model_path = tiny_model_dir(tmp_path / "ro-model", kind="llama", num_layers=1)
+    before = sorted(os.listdir(model_path))
+    os.chmod(model_path, 0o555)
+    try:
+        assert ensure_canonical_weights(model_path) == model_path
+        canonical = canonical_path(model_path)
+        assert os.path.dirname(canonical) == cache_root()
+        assert os.path.isfile(canonical)
+        assert sorted(os.listdir(model_path)) == before
+        with load_weights(model_path) as weights:
+            assert weights._paths == (canonical,)
+    finally:
+        os.chmod(model_path, 0o755)
 
 
 def test_ensure_canonical_weights_skips_conversion_for_matching_bf16_shards(
@@ -209,7 +234,7 @@ def test_ensure_canonical_weights_skips_conversion_for_matching_bf16_shards(
         lambda *a, **kw: (_ for _ in ()).throw(AssertionError("unexpected reload")),
     )
     assert ensure_canonical_weights(str(bf16_dir)) == str(bf16_dir)
-    assert not os.path.exists(bf16_dir / ".canonical.safetensors")
+    assert not os.path.exists(ref_mod.canonical_path(str(bf16_dir)))
     with load_weights(str(bf16_dir)) as weights:
         assert isinstance(weights, MmapWeightStore)
         assert len(weights) > 0
@@ -225,7 +250,7 @@ def test_ensure_canonical_weights_filters_buffers_and_dedups_offset_views(
     )
 
     model_path = tiny_model_dir(tmp_path / "src", kind="llama", num_layers=1)
-    canonical = os.path.join(model_path, ".canonical.safetensors")
+    canonical = ref_mod.canonical_path(model_path)
     meta_model = build_model(model_path)
     param_shapes = {name: tuple(p.shape) for name, p in meta_model.named_parameters()}
     del meta_model
