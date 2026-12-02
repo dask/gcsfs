@@ -88,13 +88,34 @@ if [[ "$REGION" != "$cluster_region" ]]; then
   fail "_ZONE '${ZONE}' (region '${REGION}') does not match _GKE_CLUSTER_LOCATION '${loc}' (region '${cluster_region}')"
 fi
 # Zonal and cache bucket types pin pods to _ZONE, so the cluster must have
-# nodes there or the release would stay unschedulable until the deadline.
+# matching accelerator node pools (or autoprovisioning) in _ZONE; cluster-level
+# locations also include system-only zones where accelerator pods cannot land.
 if [[ "$BUCKET_TYPE" == "zonal" || "$BUCKET_TYPE" == rapid_cache_* || "$BUCKET_TYPE" == *_rcu_* ]]; then
-  locations=$(gcloud container clusters describe "$_GKE_CLUSTER" \
-    --project "$_GKE_CLUSTER_PROJECT" --location "$_GKE_CLUSTER_LOCATION" \
-    --format='value(locations)')
-  if [[ ";${locations};" != *";${ZONE};"* ]]; then
-    fail "_ZONE '${ZONE}' is not a node location of ${_GKE_CLUSTER} (${locations//;/, })"
+  if [[ "$ACC" == "gpu" ]]; then
+    pool_filter='config.accelerators:*'
+  else
+    pool_filter='config.machineType:tpu*'
+  fi
+  pool_out=$(gcloud container node-pools list \
+    --cluster "$_GKE_CLUSTER" \
+    --project "$_GKE_CLUSTER_PROJECT" \
+    --location "$_GKE_CLUSTER_LOCATION" \
+    --filter "$pool_filter" \
+    --format='value(locations.list(separator=";"))')
+  nap_out=$(gcloud container clusters describe "$_GKE_CLUSTER" \
+    --project "$_GKE_CLUSTER_PROJECT" \
+    --location "$_GKE_CLUSTER_LOCATION" \
+    --format='value(autoscaling.enableNodeAutoprovisioning,autoscaling.autoprovisioningLocations.list(separator=";"))')
+  nap_enabled=""
+  nap_locs=""
+  IFS=$'\t' read -r nap_enabled nap_locs <<< "$nap_out" || true
+  allowed_zones=";${pool_out//$'\n'/;};"
+  if [[ "${nap_enabled,,}" == "true" && -n "$nap_locs" ]]; then
+    allowed_zones+="${nap_locs};"
+  fi
+  if [[ "$allowed_zones" != *";${ZONE};"* ]]; then
+    summary=$(printf '%s' "$allowed_zones" | tr ';' '\n' | awk 'NF && !seen[$0]++' | paste -sd ',' - | sed 's/,/, /g')
+    fail "_ZONE '${ZONE}' is not a zone with ${ACC} nodes in ${_GKE_CLUSTER} (${summary:-none})"
   fi
 fi
 

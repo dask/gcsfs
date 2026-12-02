@@ -264,7 +264,21 @@ def _init_step_runner(tmp_path):
     _write_exe(
         bin_dir / "gcloud",
         f'#!/usr/bin/env bash\necho "$@" >> "{gcloud_log}"\n'
-        'echo "${STUB_LOCATIONS:-us-central1-a;us-central1-c}"\n',
+        'if [[ "${STUB_GCLOUD_FAIL:-0}" == "1" ]]; then\n'
+        '  echo "ERROR: gcloud failed" >&2\n'
+        "  exit 1\n"
+        "fi\n"
+        'if [[ "$1 $2 $3" == "container node-pools list" ]]; then\n'
+        '  if [[ -n "${STUB_POOL_ZONES+x}" ]]; then\n'
+        '    printf "%s\\n" "$STUB_POOL_ZONES"\n'
+        "  else\n"
+        '    printf "us-central1-a;us-central1-c\\n"\n'
+        "  fi\n"
+        'elif [[ "$1 $2 $3" == "container clusters describe" ]]; then\n'
+        '  if [[ -n "${STUB_NAP+x}" ]]; then\n'
+        '    printf "%b\\n" "$STUB_NAP"\n'
+        "  fi\n"
+        "fi\n",
     )
 
     def run_step(overrides):
@@ -283,7 +297,10 @@ def _init_step_runner(tmp_path):
                 "_GKE_SERVICE_ACCOUNT": "ssb-ksa",
             }
         )
-        stub_locations = overrides.pop("STUB_LOCATIONS", None)
+        stub_env = {}
+        for key in ("STUB_POOL_ZONES", "STUB_NAP", "STUB_GCLOUD_FAIL"):
+            if key in overrides:
+                stub_env[key] = overrides.pop(key)
         subs.update(overrides)
 
         def render(text):
@@ -291,9 +308,7 @@ def _init_step_runner(tmp_path):
                 text = text.replace(f"${{{k}}}", str(v))
             return text.replace("$$", "$")
 
-        env = dict(os.environ, PATH=f"{bin_dir}:{os.environ['PATH']}")
-        if stub_locations is not None:
-            env["STUB_LOCATIONS"] = stub_locations
+        env = dict(os.environ, PATH=f"{bin_dir}:{os.environ['PATH']}", **stub_env)
         for item in step.get("env", []):
             k, v = item.split("=", 1)
             env[k] = render(v)
@@ -327,17 +342,53 @@ def test_init_gke_variables_step_accepts_valid_configurations(tmp_path):
 
     zonal = run_step({"_ACCELERATOR": "tpu", "_BUCKET_TYPE": "zonal"})
     assert zonal.returncode == 0, zonal.stdout + zonal.stderr
-    assert gcloud_log.read_text().split() == [
-        "container",
-        "clusters",
-        "describe",
-        "my-cluster",
-        "--project",
-        "my-cluster-proj",
-        "--location",
-        "us-central1",
-        "--format=value(locations)",
+    tpu_calls = gcloud_log.read_text().splitlines()
+    assert tpu_calls == [
+        "container node-pools list --cluster my-cluster --project my-cluster-proj "
+        "--location us-central1 --filter config.machineType:tpu* "
+        "--format=value(locations.list(separator=\";\"))",
+        "container clusters describe my-cluster --project my-cluster-proj "
+        "--location us-central1 "
+        "--format=value(autoscaling.enableNodeAutoprovisioning,"
+        "autoscaling.autoprovisioningLocations.list(separator=\";\"))",
     ]
+
+    gcloud_log.write_text("")
+    gpu_zonal = run_step(
+        {
+            "_ACCELERATOR": "gpu",
+            "_GKE_SERVICE_ACCOUNT": "",
+            "_GKE_QUEUE": "q",
+            "_BUCKET_TYPE": "zonal",
+        }
+    )
+    assert gpu_zonal.returncode == 0, gpu_zonal.stdout + gpu_zonal.stderr
+    assert gcloud_log.read_text().splitlines()[0] == (
+        "container node-pools list --cluster my-cluster --project my-cluster-proj "
+        "--location us-central1 --filter config.accelerators:* "
+        "--format=value(locations.list(separator=\";\"))"
+    )
+
+    nap_only = run_step(
+        {
+            "_ACCELERATOR": "tpu",
+            "_BUCKET_TYPE": "zonal",
+            "STUB_POOL_ZONES": "",
+            "STUB_NAP": "True\tus-central1-c",
+        }
+    )
+    assert nap_only.returncode == 0, nap_only.stdout + nap_only.stderr
+
+
+def test_init_gke_variables_fails_when_zone_lookup_errors(tmp_path):
+    run_step, _ = _init_step_runner(tmp_path)
+    res = run_step(
+        {"_ACCELERATOR": "tpu", "_BUCKET_TYPE": "zonal", "STUB_GCLOUD_FAIL": "1"}
+    )
+    assert res.returncode != 0
+    assert "gcloud failed" in res.stderr
+    assert not (tmp_path / "build_vars.env").exists()
+    assert not (tmp_path / "gke_vars.env").exists()
 
 
 @pytest.mark.parametrize(
@@ -373,9 +424,19 @@ def test_init_gke_variables_step_accepts_valid_configurations(tmp_path):
             {
                 "_ACCELERATOR": "tpu",
                 "_BUCKET_TYPE": "standard_rcu_warm",
-                "STUB_LOCATIONS": "us-central1-a;us-central1-b",
+                "STUB_POOL_ZONES": "us-central1-a;us-central1-b",
+                "STUB_NAP": "",
             },
-            "is not a node location of my-cluster",
+            "is not a zone with tpu nodes in my-cluster",
+        ),
+        (
+            {
+                "_ACCELERATOR": "tpu",
+                "_BUCKET_TYPE": "zonal",
+                "STUB_POOL_ZONES": "us-central1-a",
+                "STUB_NAP": "False\tus-central1-c",
+            },
+            "is not a zone with tpu nodes in my-cluster",
         ),
         ({"_ACCELERATOR": "tpu", "_ZONE": ""}, "_ZONE is required"),
         (
