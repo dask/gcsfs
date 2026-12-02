@@ -286,6 +286,12 @@ def check(
                     f"failed to create preflight bucket gs://{bucket_name} "
                     f"in project {project!r} ({location}): {exc}"
                 ) from exc
+            except BaseException:
+                # Pod termination arrives as SIGINT and may land after GCS has
+                # created the bucket: delete it before propagating.
+                with contextlib.suppress(Exception):
+                    fs.rmdir(bucket_name)
+                raise
             try:
                 fs.rmdir(bucket_name)
             except Exception as exc:

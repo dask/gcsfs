@@ -1,0 +1,55 @@
+accelerator: gpu
+nodes: 1
+# 8 H200 GPUs per a3-ultragpu-8g node; 4 tpu7x chips x 2 TensorCores per node.
+devicesPerNode: 8
+group: "dataloading/huggingface_datasets"
+filter: ""
+cases: ""
+sweepAxes: ""
+requirements: ""
+bucketPrefix: ""
+project: ""
+location: ""
+bucketType: "regional"
+zone: ""
+modelId: ""
+resultsUri: ""
+resultsBranch: ""
+runId: ""
+requireAmplification: false
+buildId: ""
+infraPrefix: ""
+gcsfsRepo: "https://github.com/fsspec/gcsfs.git"
+gcsfsCommit: "main"
+# Optional Kueue LocalQueue (kueue.x-k8s.io/queue-name).
+kueueQueue: ""
+# Kubernetes service account the pods run as (Workload Identity). Required on
+# TPU; on GPU an empty value uses the namespace's default service account.
+serviceAccount: ""
+# Job activeDeadlineSeconds; run-gke.sh passes the remaining build deadline.
+activeDeadlineSeconds: 14400
+
+image:
+  gpu: "nvcr.io/nvidia/pytorch:26.08-py3@sha256:3becd068f49bd2ad38f90db5f9a4803019a76933a24e63d821376c44e7a9200a"
+  tpu: "us-docker.pkg.dev/ml-oss-artifacts-published/torch-tpu-public-release-container/torch-tpu:0.3.0-rc1@sha256:e38ffa89c52abe12757301a755a2e881bba74793f84a7cd670a0d96e25607ecc"
+
+gpu:
+  acceleratorModel: "NVIDIA H200"
+  machineType: "a3-ultragpu-8g"
+  shmSize: "250Gi"
+  # DRA ResourceClaimTemplate that grants the node's RDMA NICs (GKE creates
+  # default-rdma for accelerator network profile auto).
+  rdmaClaimTemplate: "default-rdma"
+
+tpu:
+  accelerator: "tpu7x"
+  machineType: "tpu7x-standard-4t"
+  chipsPerNode: 4
+  shmSize: "250Gi"
+  priority: "low"
+  durationMinutes: 180
+  # Optional for multi-node releases; the cluster can inject it.
+  multiNodePlacementPolicy: ""
+  topology:
+    "1": "2x2x1"
+    "2": "2x2x2"
