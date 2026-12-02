@@ -64,7 +64,8 @@ install_helm
 # already be gone (finished JobSets are garbage-collected on shared clusters, a
 # failed install never created one) while the release still holds ConfigMaps.
 # --max 0: shared namespaces can hold more than Helm's default 256 releases.
-LISTING=$(helm list --kube-context "$KUBE_CONTEXT" --namespace "$NAMESPACE" --all \
+# Helm 4 (pinned in lib.sh) lists every release status by default and removed --all.
+LISTING=$(helm list --kube-context "$KUBE_CONTEXT" --namespace "$NAMESPACE" \
   --filter '^ssb-' --max 0 -o json)
 CANDIDATES=$(python3 - "$LISTING" "$THRESHOLD_SECONDS" <<'PY'
 import json
@@ -95,11 +96,16 @@ for rel in json.loads(sys.argv[1] or "[]"):
 PY
 )
 
+RC=0
 RELEASES=()
 while IFS= read -r name; do
   [[ -n "$name" ]] || continue
-  owner=$(helm get values "$name" --kube-context "$KUBE_CONTEXT" --namespace "$NAMESPACE" -o json \
-    | python3 -c 'import json, sys; print((json.load(sys.stdin) or {}).get(sys.argv[1], ""))' "$MATCH_KEY") || continue
+  if ! owner=$(helm get values "$name" --kube-context "$KUBE_CONTEXT" --namespace "$NAMESPACE" -o json \
+    | python3 -c 'import json, sys; print((json.load(sys.stdin) or {}).get(sys.argv[1], ""))' "$MATCH_KEY"); then
+    echo "WARNING: could not read values of ${name} (ns=${NAMESPACE}); skipping" >&2
+    RC=1
+    continue
+  fi
   if [[ "$owner" == "$MATCH_VALUE" ]]; then
     RELEASES+=("$name")
   fi
@@ -117,7 +123,6 @@ for name in "${RELEASES[@]}"; do
   ) &
   PIDS+=("$!")
 done
-RC=0
 for pid in "${PIDS[@]}"; do
   wait "$pid" || RC=1
 done

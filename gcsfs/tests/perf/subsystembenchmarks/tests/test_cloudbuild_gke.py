@@ -445,8 +445,9 @@ def test_gke_cleanup_finds_releases_through_helm_not_jobsets(tmp_path):
     assert proc.returncode == 0, proc.stdout + proc.stderr
     calls = helm_log.read_text().splitlines()
     # --max 0: shared namespaces hold more than Helm's default 256 releases.
+    # Helm 4 lists every release status by default and removed --all.
     assert calls[0] == (
-        "list --kube-context ctx-1 --namespace ns-1 --all --filter ^ssb- --max 0 -o json"
+        "list --kube-context ctx-1 --namespace ns-1 --filter ^ssb- --max 0 -o json"
     )
     assert _uninstalled(helm_log) == ["ssb-wds-1n-aaaa", "ssb-wds-2n-bbbb"]
     for call in calls:
@@ -528,6 +529,21 @@ def test_gke_cleanup_reports_failures(tmp_path):
     )
     assert failed_list.returncode != 0
     assert "Error: denied" in failed_list.stderr
+
+
+def test_gke_cleanup_fails_when_a_release_lookup_fails(tmp_path):
+    env, helm_log = _cleanup_env(
+        tmp_path,
+        {
+            "ssb-wds-1n-bad": (1, "b", "p"),
+            "ssb-wds-1n-good": (1, "b", "p"),
+        },
+    )
+    (tmp_path / "values" / "ssb-wds-1n-bad").unlink()
+    proc = _cleanup(env, "--kube-context", "c", "--build-id", "b")
+    assert proc.returncode == 1
+    assert "WARNING: could not read values of ssb-wds-1n-bad" in proc.stderr
+    assert _uninstalled(helm_log) == ["ssb-wds-1n-good"]
 
 
 def test_gke_cleanup_defaults_helm_driver_to_configmap_and_allows_override(tmp_path):
