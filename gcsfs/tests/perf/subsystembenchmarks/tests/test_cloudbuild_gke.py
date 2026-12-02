@@ -131,6 +131,7 @@ def _base_gke_vars(**overrides):
         "GKE_CLUSTER": "my-tpu-cls",
         "GKE_CLUSTER_PROJECT": "my-tpu-proj",
         "GKE_CLUSTER_LOCATION": "us-central1",
+        "GKE_DNS_ENDPOINT": "false",
         "GKE_NAMESPACE": "custom-ns",
         "GKE_QUEUE": "",
         "GKE_SERVICE_ACCOUNT": "ssb-ksa",
@@ -219,10 +220,11 @@ def test_init_gke_variables_writes_quoted_env(tmp_path):
             "bash",
             "-c",
             f'source "{build_file}" && source "{gke_file}" && printf "%s|" '
-            '"$ACCELERATOR" "$GKE_NAMESPACE" "$GKE_CLUSTER" "$GKE_SERVICE_ACCOUNT" '
-            '"$TPU_DURATION" "$INFRA_PREFIX" "$BRANCH_NAME" "$RUN_ID" "$COMMIT_SHA" '
-            '"$GROUP" "$BUCKET_TYPE" "$PROJECT_ID" "$REGION" "$ZONE" "$BUCKET_PREFIX" '
-            '"$RESULTS_BUCKET" "$REQUIREMENTS_OVERRIDE" "$FILTER" "$BUILD_START_EPOCH"',
+            '"$ACCELERATOR" "$GKE_NAMESPACE" "$GKE_CLUSTER" "$GKE_DNS_ENDPOINT" '
+            '"$GKE_SERVICE_ACCOUNT" "$TPU_DURATION" "$INFRA_PREFIX" "$BRANCH_NAME" '
+            '"$RUN_ID" "$COMMIT_SHA" "$GROUP" "$BUCKET_TYPE" "$PROJECT_ID" "$REGION" '
+            '"$ZONE" "$BUCKET_PREFIX" "$RESULTS_BUCKET" "$REQUIREMENTS_OVERRIDE" '
+            '"$FILTER" "$BUILD_START_EPOCH"',
         ],
         capture_output=True,
         text=True,
@@ -233,6 +235,7 @@ def test_init_gke_variables_writes_quoted_env(tmp_path):
         "tpu",
         "default",
         "my-tpu-cluster",
+        "false",
         "ssb-ksa",
         "120",
         "my-pref",
@@ -316,7 +319,9 @@ def test_init_gke_variables_step_accepts_valid_configurations(tmp_path):
         {"_ACCELERATOR": "gpu", "_GKE_SERVICE_ACCOUNT": "", "_GKE_QUEUE": "q"}
     )
     assert gpu.returncode == 0, gpu.stdout + gpu.stderr
-    tpu = run_step({"_ACCELERATOR": "tpu", "_TPU_DURATION": "180"})
+    tpu = run_step(
+        {"_ACCELERATOR": "tpu", "_TPU_DURATION": "180", "_GKE_DNS_ENDPOINT": "true"}
+    )
     assert tpu.returncode == 0, tpu.stdout + tpu.stderr
     assert not gcloud_log.exists()  # regional buckets need no zone lookup
 
@@ -373,6 +378,10 @@ def test_init_gke_variables_step_accepts_valid_configurations(tmp_path):
             "is not a node location of my-cluster",
         ),
         ({"_ACCELERATOR": "tpu", "_ZONE": ""}, "_ZONE is required"),
+        (
+            {"_ACCELERATOR": "tpu", "_GKE_DNS_ENDPOINT": "yes"},
+            "_GKE_DNS_ENDPOINT must be true or false",
+        ),
     ],
 )
 def test_init_gke_variables_step_rejects_misconfiguration(tmp_path, overrides, message):
@@ -387,37 +396,46 @@ def test_init_gke_variables_step_rejects_misconfiguration(tmp_path, overrides, m
 # --------------------------------------------------------------------------
 
 
-def test_gke_credentials_always_uses_dns_endpoint(tmp_path):
+def test_gke_credentials_dns_endpoint_is_opt_in(tmp_path):
     script = os.path.join(_SCRIPTS_DIR, "gke-credentials.sh")
     bin_dir = _bin_dir(tmp_path)
     gcloud_log = tmp_path / "gcloud.log"
     _write_exe(
-        bin_dir / "gcloud", f'#!/usr/bin/env bash\necho "$@" >> "{gcloud_log}"\n'
+        bin_dir / "gcloud",
+        f'#!/usr/bin/env bash\necho "$@" >> "{gcloud_log}"\necho "noise"\n',
     )
-    kubeconfig = tmp_path / "kubeconfig"
-    kubeconfig.write_text("apiVersion: v1\n")
     env = dict(
-        os.environ, PATH=f"{bin_dir}:{os.environ['PATH']}", KUBECONFIG=str(kubeconfig)
+        os.environ,
+        PATH=f"{bin_dir}:{os.environ['PATH']}",
+        KUBECONFIG=str(tmp_path / "kubeconfig"),
     )
-    proc = subprocess.run(
-        ["bash", script, "my-cls", "my-proj", "us-central1"],
-        env=env,
-        capture_output=True,
-        text=True,
-    )
-    assert proc.returncode == 0, proc.stdout + proc.stderr
-    assert proc.stdout == "gke_my-proj_us-central1_my-cls\n"
-    assert gcloud_log.read_text() == (
+    base_cmd = (
         "container clusters get-credentials my-cls --project my-proj "
-        "--location us-central1 --dns-endpoint\n"
+        "--location us-central1"
     )
-    bad = subprocess.run(
-        ["bash", script, "my-cls", "my-proj", "us-central1", "dns"],
-        env=env,
-        capture_output=True,
-        text=True,
-    )
-    assert bad.returncode == 2
+    for extra, want_flag in (([], ""), (["false"], ""), (["true"], " --dns-endpoint")):
+        gcloud_log.write_text("")
+        proc = subprocess.run(
+            ["bash", script, "my-cls", "my-proj", "us-central1", *extra],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert proc.stdout == "gke_my-proj_us-central1_my-cls\n"
+        assert "noise" in proc.stderr
+        assert gcloud_log.read_text() == f"{base_cmd}{want_flag}\n"
+    for bad_args in (
+        ["my-cls", "my-proj", "us-central1", "dns"],
+        ["my-cls", "my-proj", "us-central1", "true", "extra"],
+    ):
+        bad = subprocess.run(
+            ["bash", script, *bad_args],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        assert bad.returncode == 2
 
 
 # --------------------------------------------------------------------------
@@ -678,10 +696,18 @@ def _gke_run(tmp_path, gke_vars=None, build_vars=None, skip_venv=True, **extra):
 
 
 def test_gke_run_maps_build_vars_to_run_gke(tmp_path):
+    gcloud_log = tmp_path / "gcloud.log"
+    _write_exe(
+        _bin_dir(tmp_path) / "gcloud",
+        f'#!/usr/bin/env bash\necho "$@" >> "{gcloud_log}"\n',
+    )
     proc, argv = _gke_run(
         tmp_path,
         gke_vars=_base_gke_vars(
-            TPU_PLACEMENT_POLICY="my-pp", MAX_CASES_PER_RELEASE="4", GKE_QUEUE="q"
+            GKE_DNS_ENDPOINT="true",
+            TPU_PLACEMENT_POLICY="my-pp",
+            MAX_CASES_PER_RELEASE="4",
+            GKE_QUEUE="q",
         ),
         build_vars=_base_build_vars(
             REQUIREMENTS_OVERRIDE="gcsfs==2026.9.0",
@@ -690,6 +716,7 @@ def test_gke_run_maps_build_vars_to_run_gke(tmp_path):
         ),
     )
     assert proc.returncode == 7, proc.stdout + proc.stderr
+    assert "--dns-endpoint" in gcloud_log.read_text()
     deadline_idx = argv.index("--deadline-seconds") + 1
     deadline = int(argv[deadline_idx])
     assert 83990 <= deadline <= 84000  # 86400 - 1800 reserve - 600 s elapsed
@@ -908,6 +935,7 @@ def test_gke_substitutions():
         "_GKE_CLUSTER": "",
         "_GKE_CLUSTER_PROJECT": "",
         "_GKE_CLUSTER_LOCATION": "",
+        "_GKE_DNS_ENDPOINT": "false",
         "_GKE_NAMESPACE": "default",
         "_GKE_QUEUE": "",
         "_GKE_SERVICE_ACCOUNT": "",
@@ -963,9 +991,19 @@ def test_gke_cleanup_steps_install_python3_first(tmp_path, step_id):
     )
     assert "apt-get install" in code and "python3" in code
     assert code.index("apt-get install") < code.index("gke-cleanup.sh")
-    proc, ws, apt_log = _run_step(tmp_path, step_id)
+    gcloud_log = tmp_path / "gcloud.log"
+    proc, ws, apt_log = _run_step(
+        tmp_path,
+        step_id,
+        path_stubs={"gcloud": f'#!/usr/bin/env bash\necho "$@" >> "{gcloud_log}"\n'},
+        gke_vars=_base_gke_vars(GKE_DNS_ENDPOINT="true"),
+    )
     assert proc.returncode == 0, proc.stdout + proc.stderr
-    assert any("install" in line and "python3" in line for line in apt_log.read_text().splitlines())
+    assert "--dns-endpoint" in gcloud_log.read_text()
+    assert any(
+        "install" in line and "python3" in line
+        for line in apt_log.read_text().splitlines()
+    )
     assert not (ws / "FAILED").exists()
     assert not (ws / "FAILED_CLEANUP").exists()
 

@@ -57,7 +57,7 @@ if (( DEADLINE_SECONDS <= 0 )); then
 fi
 
 KUBE_CONTEXT=$(bash "${SCRIPT_DIR}/gke-credentials.sh" \
-  "$GKE_CLUSTER" "$GKE_CLUSTER_PROJECT" "$GKE_CLUSTER_LOCATION")
+  "$GKE_CLUSTER" "$GKE_CLUSTER_PROJECT" "$GKE_CLUSTER_LOCATION" "${GKE_DNS_ENDPOINT:-false}")
 
 RUN_GKE="${SSB_RUN_GKE_SCRIPT:-${SCRIPT_DIR}/run-gke.sh}"
 # BigQuery ingestion reads gs://<prefix>-run-results/subsystembenchmarks/*.csv, so only

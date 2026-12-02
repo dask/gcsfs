@@ -9,6 +9,7 @@ GKE_VARS_FILE="${2:-/workspace/gke_vars.env}"
 BUILD_START_EPOCH=$(date +%s)
 
 ACC="${_ACCELERATOR:-}"
+DNS_ENDPOINT="${_GKE_DNS_ENDPOINT:-false}"
 NAMESPACE="${_GKE_NAMESPACE:-default}"
 TPU_PRIO="${_TPU_PRIORITY:-low}"
 TPU_DUR="${_TPU_DURATION:-180}"
@@ -50,6 +51,10 @@ esac
 for req_var in _GKE_CLUSTER _GKE_CLUSTER_PROJECT _GKE_CLUSTER_LOCATION; do
   [[ -n "${!req_var:-}" ]] || fail "${req_var} is required"
 done
+case "$DNS_ENDPOINT" in
+  true|false) ;;
+  *) fail "_GKE_DNS_ENDPOINT must be true or false, got '${DNS_ENDPOINT}'" ;;
+esac
 
 if [[ "$ACC" == "gpu" ]]; then
   # Kueue manages the (long) wait for capacity; unqueued pods on a shared
@@ -122,6 +127,7 @@ mkdir -p "$(dirname "$BUILD_VARS_FILE")" "$(dirname "$GKE_VARS_FILE")"
   printf 'export GKE_CLUSTER=%q\n' "$_GKE_CLUSTER"
   printf 'export GKE_CLUSTER_PROJECT=%q\n' "$_GKE_CLUSTER_PROJECT"
   printf 'export GKE_CLUSTER_LOCATION=%q\n' "$_GKE_CLUSTER_LOCATION"
+  printf 'export GKE_DNS_ENDPOINT=%q\n' "$DNS_ENDPOINT"
   printf 'export GKE_NAMESPACE=%q\n' "$NAMESPACE"
   printf 'export GKE_QUEUE=%q\n' "${_GKE_QUEUE:-}"
   printf 'export GKE_SERVICE_ACCOUNT=%q\n' "${_GKE_SERVICE_ACCOUNT:-}"

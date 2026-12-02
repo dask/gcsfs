@@ -14,6 +14,7 @@ substitutions:
   _GKE_CLUSTER: ""  # required
   _GKE_CLUSTER_PROJECT: ""  # required
   _GKE_CLUSTER_LOCATION: ""  # cluster region/zone for get-credentials; required
+  _GKE_DNS_ENDPOINT: "false"  # true | false (opt in for clusters reached via their DNS endpoint)
   _GKE_NAMESPACE: "default"  # target Kubernetes namespace
   _GKE_QUEUE: ""  # Kueue LocalQueue label; required for gpu
   _GKE_SERVICE_ACCOUNT: ""  # Kubernetes service account for the pods; required for tpu, gpu defaults to "default"
@@ -46,6 +47,7 @@ steps:
       - "_GKE_CLUSTER=${_GKE_CLUSTER}"
       - "_GKE_CLUSTER_PROJECT=${_GKE_CLUSTER_PROJECT}"
       - "_GKE_CLUSTER_LOCATION=${_GKE_CLUSTER_LOCATION}"
+      - "_GKE_DNS_ENDPOINT=${_GKE_DNS_ENDPOINT}"
       - "_GKE_NAMESPACE=${_GKE_NAMESPACE}"
       - "_GKE_QUEUE=${_GKE_QUEUE}"
       - "_GKE_SERVICE_ACCOUNT=${_GKE_SERVICE_ACCOUNT}"
@@ -76,7 +78,7 @@ steps:
         DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends python3 >/dev/null || record_failure
         mkdir -p /workspace/.kube || record_failure
         export KUBECONFIG=/workspace/.kube/config
-        CTX=$$(bash cloudbuild/subsystembenchmarks/scripts/gke-credentials.sh "$$GKE_CLUSTER" "$$GKE_CLUSTER_PROJECT" "$$GKE_CLUSTER_LOCATION") || record_failure
+        CTX=$$(bash cloudbuild/subsystembenchmarks/scripts/gke-credentials.sh "$$GKE_CLUSTER" "$$GKE_CLUSTER_PROJECT" "$$GKE_CLUSTER_LOCATION" "$${GKE_DNS_ENDPOINT:-false}") || record_failure
         [ -n "$$CTX" ] || record_failure
         bash cloudbuild/subsystembenchmarks/scripts/gke-cleanup.sh \
           --kube-context "$$CTX" \
@@ -143,7 +145,7 @@ steps:
           && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends python3 >/dev/null \
           && mkdir -p /workspace/.kube; then
           export KUBECONFIG=/workspace/.kube/config
-          if CTX=$$(bash cloudbuild/subsystembenchmarks/scripts/gke-credentials.sh "$$GKE_CLUSTER" "$$GKE_CLUSTER_PROJECT" "$$GKE_CLUSTER_LOCATION") && [ -n "$$CTX" ]; then
+          if CTX=$$(bash cloudbuild/subsystembenchmarks/scripts/gke-credentials.sh "$$GKE_CLUSTER" "$$GKE_CLUSTER_PROJECT" "$$GKE_CLUSTER_LOCATION" "$${GKE_DNS_ENDPOINT:-false}") && [ -n "$$CTX" ]; then
             bash cloudbuild/subsystembenchmarks/scripts/gke-cleanup.sh \
               --kube-context "$$CTX" \
               --namespace "$$GKE_NAMESPACE" \
