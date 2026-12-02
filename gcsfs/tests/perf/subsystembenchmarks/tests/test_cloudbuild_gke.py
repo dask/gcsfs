@@ -2,6 +2,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 import time
 from datetime import datetime, timedelta, timezone
 
@@ -51,6 +52,64 @@ def _load_yaml(path):
 
     with open(path) as f:
         return yaml.safe_load(f)
+
+
+def _run_step(tmp_path, step_id, path_stubs=None, gke_vars=None, build_vars=None):
+    """Render and execute a Cloud Build step body with stubbed external CLIs.
+
+    ``python3`` fails (matching the bare cloud-sdk image) until ``apt-get``
+    installs ``python3`` or ``python3-venv``.
+    """
+    cfg = _load_yaml(_GKE_YAML)
+    step = {s["id"]: s for s in cfg["steps"]}[step_id]
+    ws = tmp_path / "ws"
+    ws.mkdir(exist_ok=True)
+    if not (ws / "build_vars.env").exists() or build_vars is not None:
+        (ws / "build_vars.env").write_text(build_vars or _base_build_vars())
+    if not (ws / "gke_vars.env").exists() or gke_vars is not None:
+        (ws / "gke_vars.env").write_text(gke_vars or _base_gke_vars())
+    bin_dir = _bin_dir(tmp_path)
+    apt_log = tmp_path / "apt.log"
+    py_marker = tmp_path / "python3_installed"
+    defaults = {
+        "apt-get": (
+            "#!/usr/bin/env bash\n"
+            f'echo "$*" >> "{apt_log}"\n'
+            'if [[ " $* " == *" install "* ]] && '
+            '[[ " $* " == *" python3 "* || " $* " == *" python3-venv "* ]]; then\n'
+            f'  touch "{py_marker}"\n'
+            "fi\n"
+        ),
+        "python3": (
+            "#!/usr/bin/env bash\n"
+            f'if [[ ! -f "{py_marker}" ]]; then\n'
+            '  echo "python3 is not in the gcloud image" >&2\n'
+            "  exit 127\n"
+            "fi\n"
+            f'exec "{sys.executable}" "$@"\n'
+        ),
+        "gcloud": "#!/usr/bin/env bash\nexit 0\n",
+        "helm": _HELM_STUB.format(log=tmp_path / "helm.log"),
+    }
+    defaults.update(path_stubs or {})
+    for name, body in defaults.items():
+        _write_exe(bin_dir / name, body)
+    script = (
+        step["args"][-1]
+        .replace("${PROJECT_ID}", "my-bucket-proj")
+        .replace("$$", "$")
+        .replace("/workspace", str(ws))
+    )
+    env = dict(os.environ, PATH=f"{bin_dir}:{os.environ['PATH']}")
+    proc = subprocess.run(
+        ["bash", "-c", script],
+        cwd=_REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    return proc, ws, apt_log
 
 
 def _write_exe(path, text):
@@ -892,6 +951,53 @@ def test_gke_pipeline_steps_are_wired_for_long_queue_waits():
 
     text = open(_GKE_YAML).read()
     assert "_HF_TOKEN" not in text and "HF_TOKEN" not in text
+
+
+@pytest.mark.parametrize("step_id", ["cleanup-leaked-gke", "cleanup-gke"])
+def test_gke_cleanup_steps_install_python3_first(tmp_path, step_id):
+    steps = {s["id"]: s for s in _load_yaml(_GKE_YAML)["steps"]}
+    code = "\n".join(
+        line
+        for line in steps[step_id]["args"][-1].splitlines()
+        if not line.lstrip().startswith("#")
+    )
+    assert "apt-get install" in code and "python3" in code
+    assert code.index("apt-get install") < code.index("gke-cleanup.sh")
+    proc, ws, apt_log = _run_step(tmp_path, step_id)
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert any("install" in line and "python3" in line for line in apt_log.read_text().splitlines())
+    assert not (ws / "FAILED").exists()
+    assert not (ws / "FAILED_CLEANUP").exists()
+
+
+def test_cleanup_gke_records_failure(tmp_path):
+    proc, ws, _ = _run_step(
+        tmp_path,
+        "cleanup-gke",
+        path_stubs={"gcloud": "#!/usr/bin/env bash\nexit 1\n"},
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "cleanup-gke" in (ws / "FAILED").read_text().splitlines()
+
+
+def test_cleanup_leaked_gke_failure_does_not_skip_the_run(tmp_path):
+    proc, ws, _ = _run_step(
+        tmp_path,
+        "cleanup-leaked-gke",
+        path_stubs={"gcloud": "#!/usr/bin/env bash\nexit 1\n"},
+    )
+    assert proc.returncode != 0
+    assert "cleanup-leaked-gke" in (ws / "FAILED_CLEANUP").read_text().splitlines()
+    assert not (ws / "FAILED").exists()
+
+
+def test_check_failure_reports_cleanup_failures(tmp_path):
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "FAILED_CLEANUP").write_text("cleanup-leaked-gke\n")
+    proc, _, _ = _run_step(tmp_path, "check-failure")
+    assert proc.returncode == 1
+    assert "cleanup-leaked-gke" in proc.stdout
 
 
 def test_init_step_passes_every_validated_substitution():

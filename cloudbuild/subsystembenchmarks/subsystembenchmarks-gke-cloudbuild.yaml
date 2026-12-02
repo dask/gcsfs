@@ -69,16 +69,20 @@ steps:
     args:
       - "-c"
       - |
-        set -e
-        source /workspace/gke_vars.env
-        mkdir -p /workspace/.kube
+        record_failure() { echo "cleanup-leaked-gke" >> /workspace/FAILED_CLEANUP; exit 1; }
+        source /workspace/gke_vars.env || record_failure
+        # The cloud-sdk image ships no system python3; gke-cleanup.sh uses it for JSON and age math.
+        DEBIAN_FRONTEND=noninteractive apt-get update -qq || record_failure
+        DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends python3 >/dev/null || record_failure
+        mkdir -p /workspace/.kube || record_failure
         export KUBECONFIG=/workspace/.kube/config
-        CTX=$$(bash cloudbuild/subsystembenchmarks/scripts/gke-credentials.sh "$$GKE_CLUSTER" "$$GKE_CLUSTER_PROJECT" "$$GKE_CLUSTER_LOCATION")
+        CTX=$$(bash cloudbuild/subsystembenchmarks/scripts/gke-credentials.sh "$$GKE_CLUSTER" "$$GKE_CLUSTER_PROJECT" "$$GKE_CLUSTER_LOCATION") || record_failure
+        [ -n "$$CTX" ] || record_failure
         bash cloudbuild/subsystembenchmarks/scripts/gke-cleanup.sh \
           --kube-context "$$CTX" \
           --namespace "$$GKE_NAMESPACE" \
           --infra-prefix "$$INFRA_PREFIX" \
-          --older-than-hours 26
+          --older-than-hours 26 || record_failure
     waitFor: ["init-gke-variables"]
     allowFailure: true
 
@@ -117,7 +121,7 @@ steps:
         if [[ -f /workspace/FAILED ]]; then echo "Skipping: previous step failed"; exit 0; fi
         record_failure() { echo "run-subsystembenchmarks-gke" >> /workspace/FAILED; }
         trap 'record_failure' ERR
-        # The gcloud image ships no python3 venv support; run-gke.sh needs it to list cases.
+        # The cloud-sdk image ships no system python3; run-gke.sh needs python3-venv to list cases.
         DEBIAN_FRONTEND=noninteractive apt-get update -qq
         DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends python3-venv >/dev/null
         mkdir -p /workspace/.kube
@@ -132,16 +136,23 @@ steps:
     args:
       - "-c"
       - |
-        source /workspace/gke_vars.env
-        source /workspace/build_vars.env
-        mkdir -p /workspace/.kube
-        export KUBECONFIG=/workspace/.kube/config
-        CTX=$$(bash cloudbuild/subsystembenchmarks/scripts/gke-credentials.sh "$$GKE_CLUSTER" "$$GKE_CLUSTER_PROJECT" "$$GKE_CLUSTER_LOCATION" || true)
-        if [ -n "$$CTX" ]; then
-          bash cloudbuild/subsystembenchmarks/scripts/gke-cleanup.sh \
-            --kube-context "$$CTX" \
-            --namespace "$$GKE_NAMESPACE" \
-            --build-id "$$RUN_ID" || true
+        record_failure() { echo "cleanup-gke" >> /workspace/FAILED; }
+        if source /workspace/gke_vars.env \
+          && source /workspace/build_vars.env \
+          && DEBIAN_FRONTEND=noninteractive apt-get update -qq \
+          && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends python3 >/dev/null \
+          && mkdir -p /workspace/.kube; then
+          export KUBECONFIG=/workspace/.kube/config
+          if CTX=$$(bash cloudbuild/subsystembenchmarks/scripts/gke-credentials.sh "$$GKE_CLUSTER" "$$GKE_CLUSTER_PROJECT" "$$GKE_CLUSTER_LOCATION") && [ -n "$$CTX" ]; then
+            bash cloudbuild/subsystembenchmarks/scripts/gke-cleanup.sh \
+              --kube-context "$$CTX" \
+              --namespace "$$GKE_NAMESPACE" \
+              --build-id "$$RUN_ID" || record_failure
+          else
+            record_failure
+          fi
+        else
+          record_failure
         fi
     waitFor: ["run-subsystembenchmarks-gke"]
 
@@ -192,9 +203,9 @@ steps:
     args:
       - "-c"
       - |
-        if [[ -f /workspace/FAILED ]]; then
+        if [[ -f /workspace/FAILED || -f /workspace/FAILED_CLEANUP ]]; then
           echo "Build failed. Steps that reported failures:"
-          sort -u /workspace/FAILED | sed 's/^/ - /'
+          cat /workspace/FAILED /workspace/FAILED_CLEANUP 2>/dev/null | sort -u | sed 's/^/ - /'
           exit 1
         fi
         echo "Build successful."
