@@ -3,6 +3,7 @@ import multiprocessing as mp
 import os
 import signal
 import time
+import types
 
 import fsspec
 import psutil
@@ -919,6 +920,10 @@ def test_save_rows_record_the_parallel_upload_switch(
     tmp_path, monkeypatch, switch, recorded
 ):
     monkeypatch.setenv("GCSFS_SUBSYSTEM_PARALLEL_UPLOAD", switch)
+    # run.py exports the same switch for gcsfs.
+    monkeypatch.setattr(
+        MemoryFileSystem, "parallel_upload", switch == "true", raising=False
+    )
     bench = _run_case_with_500_byte_checkpoint(
         tmp_path, monkeypatch, _params(), _FakeWriteDriver()
     )
@@ -950,6 +955,7 @@ def test_save_rows_respect_the_parallel_upload_threshold(
 ):
     """gcsfs uploads a checkpoint smaller than parallel_upload_threshold as before."""
     monkeypatch.setenv("GCSFS_SUBSYSTEM_PARALLEL_UPLOAD", "true")
+    monkeypatch.setattr(MemoryFileSystem, "parallel_upload", True, raising=False)
     monkeypatch.setattr(
         MemoryFileSystem, "parallel_upload_threshold", threshold, raising=False
     )
@@ -957,3 +963,22 @@ def test_save_rows_respect_the_parallel_upload_threshold(
         tmp_path, monkeypatch, _params(), _FakeWriteDriver()
     )
     assert bench.extra_info["parallel_upload"] is recorded
+
+
+@pytest.mark.parametrize(
+    "bucket_type, fs_options, used",
+    [
+        ("regional", {"parallel_upload": True}, True),
+        # A gcsfs release without parallel upload.
+        ("regional", {}, False),
+        # Zonal writes stay unfinalized unless finalize_on_close is True.
+        ("zonal", {"parallel_upload": True}, False),
+        ("zonal", {"parallel_upload": True, "finalize_on_close": True}, True),
+        # RCU writes finalize unless finalize_on_close is False.
+        ("standard_rcu_z", {"parallel_upload": True}, True),
+        ("hns_rcu_z", {"parallel_upload": True, "finalize_on_close": False}, False),
+    ],
+)
+def test_parallel_upload_used_follows_gcsfs_routing(bucket_type, fs_options, used):
+    fs = types.SimpleNamespace(**fs_options)
+    assert checkpoint_case._parallel_upload_used(fs, bucket_type, 500) is used

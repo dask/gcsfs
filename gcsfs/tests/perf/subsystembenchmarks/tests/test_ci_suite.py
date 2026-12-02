@@ -663,9 +663,29 @@ def test_cloudbuild_declares_parallel_upload_substitution():
     "value, exported", [("", "''"), ("true", "true"), ("false", "false")]
 )
 def test_cloudbuild_nightly_exports_parallel_upload(tmp_path, value, exported):
-    exports, err = _init_variables(tmp_path, _PARALLEL_UPLOAD=value)
+    exports, err = _init_variables(
+        tmp_path, _GROUP="checkpointing/pytorch_lightning", _PARALLEL_UPLOAD=value
+    )
     assert exports is not None, err
     assert exports["PARALLEL_UPLOAD"] == exported
+
+
+@pytest.mark.parametrize(
+    "subs",
+    [
+        {"_GROUP": "dataloading/huggingface_datasets"},
+        {"_GROUP": "checkpointing/pytorch_lightning", "_BUCKET_TYPE": "hns_rcu_warm"},
+        {
+            "_GROUP": "checkpointing/pytorch_lightning",
+            "_BUCKET_TYPE": "standard_rcu_cold",
+        },
+    ],
+)
+def test_cloudbuild_nightly_rejects_parallel_upload_runs_without_saves(tmp_path, subs):
+    """Fails before the VM is created, like run.py would on the VM."""
+    exports, err = _init_variables(tmp_path, _PARALLEL_UPLOAD="true", **subs)
+    assert exports is None
+    assert "_PARALLEL_UPLOAD=true" in err
 
 
 def test_cloudbuild_nightly_rejects_unknown_parallel_upload(tmp_path):

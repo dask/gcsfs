@@ -106,7 +106,16 @@ steps:
           esac
           BUCKET_KIND=$${_BUCKET_TYPE}
           case "$${_PARALLEL_UPLOAD}" in
-            ""|true|false) ;;
+            ""|false) ;;
+            true)
+              # Fail before the VM exists, as run.py would on the VM.
+              if [ "$${_GROUP}" != "checkpointing/pytorch_lightning" ]; then
+                echo "ERROR: _PARALLEL_UPLOAD=true needs _GROUP=checkpointing/pytorch_lightning (got '$${_GROUP}')"; exit 1
+              fi
+              case "$${_BUCKET_TYPE}" in
+                *_rcu_warm|*_rcu_cold) echo "ERROR: _PARALLEL_UPLOAD=true is not supported with _BUCKET_TYPE=$${_BUCKET_TYPE} (no saves)"; exit 1;;
+              esac
+              ;;
             *) echo "ERROR: unknown _PARALLEL_UPLOAD '$${_PARALLEL_UPLOAD}' (expected true, false or empty)"; exit 1;;
           esac
           PARALLEL_UPLOAD=$${_PARALLEL_UPLOAD}

@@ -206,6 +206,12 @@ def test_chart_turns_parallel_upload_off():
     assert "FSSPEC_GCS_FINALIZE_ON_CLOSE" not in env
 
 
+def test_chart_keeps_a_boolean_false():
+    env = _hf_pl_workload_env("--set", "gcsfs.parallelUpload=false")
+
+    assert env["FSSPEC_GCS_PARALLEL_UPLOAD"] == "false"
+
+
 def test_chart_leaves_parallel_upload_to_gcsfs_by_default():
     env = _hf_pl_workload_env()
 

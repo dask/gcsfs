@@ -115,9 +115,10 @@ spec:
               - name: FSSPEC_GCS_RCU_RAPID_WRITE
                 value: "true"
               {{- end }}
-              {{- if $root.Values.gcsfs.parallelUpload }}
+              {{- $parallelUpload := $root.Values.gcsfs.parallelUpload }}
+              {{- if and (not (kindIs "invalid" $parallelUpload)) (ne (toString $parallelUpload) "") }}
               - name: FSSPEC_GCS_PARALLEL_UPLOAD
-                value: {{ $root.Values.gcsfs.parallelUpload | quote }}
+                value: {{ $parallelUpload | toString | quote }}
               {{- end }}
               {{- if $root.Values.gcsfs.finalizeOnClose }}
               - name: FSSPEC_GCS_FINALIZE_ON_CLOSE
