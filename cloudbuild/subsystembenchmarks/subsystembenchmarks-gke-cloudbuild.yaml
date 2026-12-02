@@ -189,7 +189,7 @@ steps:
             echo "Disabling Rapid Cache Ultra cache $$id"
             gcloud alpha storage buckets rapid-caches disable "$$id" --project=${PROJECT_ID} --quiet < /dev/null || true
           done
-          gcloud storage rm --recursive "$$b/**" < /dev/null 2>/dev/null || true
+          gcloud storage rm --recursive "gs://$$CLEAN_NAME/**" < /dev/null 2>/dev/null || true
           if [ -n "$$CACHES" ]; then
             echo "Objects removed from $$b; retaining empty bucket during 1-hour Rapid Cache disable grace period (will be reaped by cleanup-leaked-resources)"
           else

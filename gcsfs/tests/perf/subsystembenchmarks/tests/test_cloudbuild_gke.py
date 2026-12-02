@@ -1099,6 +1099,29 @@ def test_check_failure_reports_cleanup_failures(tmp_path):
     assert "cleanup-leaked-gke" in proc.stdout
 
 
+def test_delete_buckets_removes_objects_with_single_slash(tmp_path):
+    gcloud_log = tmp_path / "gcloud.log"
+    gcloud_stub = (
+        "#!/usr/bin/env bash\n"
+        f'echo "$@" >> "{gcloud_log}"\n'
+        'if [[ "$1 $2" == "storage ls" ]]; then\n'
+        '  echo "gs://my-pref-regional-0f1e2d3c-case-abcd/"\n'
+        "fi\n"
+    )
+    proc, _, _ = _run_step(
+        tmp_path,
+        "delete-buckets",
+        path_stubs={
+            "gcloud": gcloud_stub,
+            "curl": "#!/usr/bin/env bash\nexit 0\n",
+        },
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    log = gcloud_log.read_text()
+    assert "storage rm --recursive gs://my-pref-regional-0f1e2d3c-case-abcd/**" in log
+    assert "//**" not in log
+
+
 def test_init_step_passes_every_validated_substitution():
     steps = {s["id"]: s for s in _load_yaml(_GKE_YAML)["steps"]}
     env_names = {e.split("=", 1)[0] for e in steps["init-gke-variables"]["env"]}
