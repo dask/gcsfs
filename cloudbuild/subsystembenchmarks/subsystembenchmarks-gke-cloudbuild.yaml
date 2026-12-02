@@ -21,7 +21,7 @@ substitutions:
   _TPU_PRIORITY: "low"  # medium | low | very-low
   _TPU_DURATION: "180"  # declared-duration-minutes (1-180), at most the namespace's limit
   _TPU_PLACEMENT_POLICY: ""  # optional placement policy for multi-node TPU releases
-  _MAX_CASES_PER_RELEASE: ""  # optional override of the derived TPU batch size (exact case IDs)
+  _MAX_CASES_PER_RELEASE: ""  # optional max cases per release on GPU or TPU (exact case IDs)
   _GCSFS_REPO: "https://github.com/fsspec/gcsfs.git"  # repo cloned by GKE pods at COMMIT_SHA
   _RUN_SOURCE: "manual"  # manual | scheduled (only scheduled runs upload to the BigQuery-ingested prefix)
 

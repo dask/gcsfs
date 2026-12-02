@@ -22,9 +22,9 @@ _HELM_LIB = os.path.join(
     _REPO_ROOT, "cloudbuild", "macrobenchmarks", "scripts", "lib.sh"
 )
 with open(_HELM_LIB) as _f:
-    _PINNED_HELM_VERSION = re.search(
-        r'^HELM_VERSION="([^"]+)"', _f.read(), re.M
-    ).group(1)
+    _PINNED_HELM_VERSION = re.search(r'^HELM_VERSION="([^"]+)"', _f.read(), re.M).group(
+        1
+    )
 _CLOUD_SDK = "gcr.io/google.com/cloudsdktool/cloud-sdk"
 _GKE_STEPS = (
     "init-gke-variables",
@@ -345,11 +345,11 @@ def test_init_gke_variables_step_accepts_valid_configurations(tmp_path):
     assert tpu_calls == [
         "container node-pools list --cluster my-cluster --project my-cluster-proj "
         "--location us-central1 --filter config.machineType:tpu* "
-        "--format=value(locations.list(separator=\";\"))",
+        '--format=value(locations.list(separator=";"))',
         "container clusters describe my-cluster --project my-cluster-proj "
         "--location us-central1 "
         "--format=value(autoscaling.enableNodeAutoprovisioning,"
-        "autoscaling.autoprovisioningLocations.list(separator=\";\"))",
+        'autoscaling.autoprovisioningLocations.list(separator=";"))',
     ]
 
     gcloud_log.write_text("")
@@ -365,7 +365,7 @@ def test_init_gke_variables_step_accepts_valid_configurations(tmp_path):
     assert gcloud_log.read_text().splitlines()[0] == (
         "container node-pools list --cluster my-cluster --project my-cluster-proj "
         "--location us-central1 --filter config.accelerators:* "
-        "--format=value(locations.list(separator=\";\"))"
+        '--format=value(locations.list(separator=";"))'
     )
 
     nap_only = run_step(
@@ -1125,7 +1125,7 @@ def test_init_step_passes_every_validated_substitution():
     assert used <= env_names, used - env_names
 
 
-def test_no_internal_identifiers_in_yaml_and_readme():
+def test_gke_defaults_are_empty_and_documented():
     subs = _load_yaml(_GKE_YAML)["substitutions"]
     for key in (
         "_GKE_CLUSTER",
@@ -1140,7 +1140,13 @@ def test_no_internal_identifiers_in_yaml_and_readme():
         os.path.join(_REPO_ROOT, "cloudbuild", "subsystembenchmarks", "README.md")
     ).read()
     assert "subsystembenchmarks-gke-cloudbuild.yaml" in readme
-    for name in ("_ACCELERATOR", "_GKE_CLUSTER", "_GKE_SERVICE_ACCOUNT", "_GKE_QUEUE"):
+    for name in (
+        "_ACCELERATOR",
+        "_GKE_CLUSTER",
+        "_GKE_DNS_ENDPOINT",
+        "_GKE_SERVICE_ACCOUNT",
+        "_GKE_QUEUE",
+    ):
         assert f"`{name}`" in readme, name
     for removed in ("_GKE_ENDPOINT", "_GKE_DEADLINE_SECONDS", "_MAX_CONCURRENT"):
         assert removed not in readme, removed

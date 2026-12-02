@@ -49,7 +49,7 @@ Set up the following before creating the triggers.
 1. **APIs:** Cloud Build, Compute Engine, Cloud Storage, Cloud Monitoring,
    BigQuery, IAM, and OS Login.
 
-2. **Private worker pool:** both YAML files use a pool named exactly
+2. **Private worker pool:** all three YAML files use a pool named exactly
    `cloud-build-worker-pool` in the build's `LOCATION`:
 
    ```text
@@ -374,8 +374,8 @@ in the repository.
    ```
 
    Add `--dns-endpoint` only for clusters reached through their DNS endpoint
-   (for example from a private Cloud Build pool); some shared clusters reject
-   it with HTTP 431.
+   (some shared clusters disable external DNS traffic, and developer-workstation
+   credentials can hit HTTP 431 on DNS endpoints that accept service accounts).
 
 3. **IAM & bucket access.** Pods authenticate through GKE Workload Identity
    as the Kubernetes service account passed with `--service-account`
@@ -508,30 +508,44 @@ hours, so its build timeout is Cloud Build's maximum (24 h):
 - Steps, all on the `cloud-sdk` image:
   - `init-gke-variables` validates the substitutions and fails fast before any
     setup.
-  - `cleanup-leaked-gke` reaps releases older than 26 h, longer than any build
-    lives.
-  - `create-buckets` creates the results bucket.
-  - `run-subsystembenchmarks-gke` installs the SHA-pinned Helm shared with
-    macrobenchmarks, fetches credentials through the DNS endpoint, and runs
-    `scripts/run-gke.sh`.
-  - `cleanup-gke` uninstalls the build's releases by build ID.
+  - `cleanup-leaked-gke` installs `python3` and reaps releases older than 26 h,
+    longer than any build lives; failures are recorded in
+    `/workspace/FAILED_CLEANUP` so the run still proceeds, then reported by
+    `check-failure`.
+  - `create-buckets` ensures the persistent HNS results bucket exists.
+  - `run-subsystembenchmarks-gke` installs `python3-venv`, builds a CPU-wheel
+    venv, installs the SHA-pinned Helm shared with macrobenchmarks, fetches
+    cluster credentials (`--dns-endpoint` only when `_GKE_DNS_ENDPOINT=true`),
+    and runs `scripts/run-gke.sh`.
+  - `cleanup-gke` installs `python3` and uninstalls the build's releases by
+    build ID; failures are recorded in `/workspace/FAILED` and reported by
+    `check-failure`.
   - `delete-buckets` and `check-failure` finish the run.
 - `init-gke-variables` rejects:
   - an `_ACCELERATOR` other than `gpu` or `tpu`;
-  - a missing cluster, `_INFRA_PREFIX`, `_ZONE` or `COMMIT_SHA`;
+  - a missing `BUILD_ID`, `BRANCH_NAME`, `_GROUP`, `_INFRA_PREFIX`, `_ZONE`,
+    `COMMIT_SHA`, `_GKE_CLUSTER`, `_GKE_CLUSTER_PROJECT`, or
+    `_GKE_CLUSTER_LOCATION`;
+  - a `_GKE_DNS_ENDPOINT` other than `true` or `false`;
+  - an unknown `_RUN_SOURCE` or `_BUCKET_TYPE`;
   - a missing `_GKE_QUEUE` for `gpu`, or `_GKE_SERVICE_ACCOUNT` for `tpu`;
-  - a `_TPU_DURATION` outside 1-180;
+  - an invalid `_TPU_PRIORITY`, a `_TPU_DURATION` outside 1–180, or a
+    non-positive-integer `_MAX_CASES_PER_RELEASE`;
   - the Lightning group on `tpu`;
   - a `_ZONE` outside the cluster's region, or (for zonal and cache bucket
-    types) not one of its node locations.
+    types) not in a matching accelerator node pool's zones (or
+    `autoscaling.autoprovisioningLocations` when node autoprovisioning is
+    enabled).
 - The run deadline is the 24 h build timeout minus the time already spent
   minus 30 minutes reserved for cleanup. Every release is queued at once and
   waited on until then (see `run-gke.sh` above).
-- Case buckets use the CPU pipeline's naming
-  (`<_INFRA_PREFIX>-<_BUCKET_TYPE>-<build>`). Rapid Cache / RCU buckets that GCS
-  will not delete yet are reaped by the CPU pipeline's
-  `cleanup-leaked-resources` step on later builds with the same
-  `_INFRA_PREFIX`.
+- Case buckets use the CPU pipeline's prefix naming
+  (`<_INFRA_PREFIX>-<_BUCKET_TYPE>-<build8>-...`). **The GKE pipeline has no
+  leaked-bucket reaper of its own:** Rapid Cache / RCU buckets retained during
+  the post-disable grace period and buckets left by cancelled or timed-out
+  builds are only reaped by the CPU pipeline's `cleanup-leaked-resources` step
+  when a CPU trigger shares the same `_INFRA_PREFIX`. A GKE trigger with a
+  dedicated `_INFRA_PREFIX` leaks those buckets indefinitely.
 - Artifacts upload to `gs://<_INFRA_PREFIX>-run-results/<root>/branch=<branch>/<YYYYMMDD>/<BUILD_ID>/<release>/<YYYYMMDD-HHMMSS>/`.
   As in the CPU pipeline, `<root>` is `subsystembenchmarks` only for
   `_RUN_SOURCE=scheduled`, which the unchanged
@@ -543,30 +557,52 @@ hours, so its build timeout is Cloud Build's maximum (24 h):
 | Substitution | Default | Meaning |
 | :-- | :-- | :-- |
 | `_ACCELERATOR` | empty | `gpu` or `tpu` (required). |
-| `_ZONE`, `_INFRA_PREFIX`, `_GROUP`, `_BUCKET_TYPE`, `_REQUIREMENTS`, `_SWEEP_AXES`, `_FILTER`, `_MODEL_ID` | as in the CPU pipeline | Same meaning as above; `_ZONE` must be in the cluster's region. |
+| `_ZONE`, `_INFRA_PREFIX`, `_GROUP`, `_BUCKET_TYPE`, `_REQUIREMENTS`, `_SWEEP_AXES` | as in the CPU pipeline | Same meaning as above; `_ZONE` must be in the cluster's region. |
+| `_FILTER` | empty | Optional `pytest -k` expression to select a subset of cases. |
+| `_MODEL_ID` | empty | Optional model ID override (for example a `gs://` weight path). |
 | `_GKE_CLUSTER` | empty | Target GKE cluster name (required). |
 | `_GKE_CLUSTER_PROJECT` | empty | Project owning `_GKE_CLUSTER` (required). |
 | `_GKE_CLUSTER_LOCATION` | empty | Region or zone of `_GKE_CLUSTER` for `get-credentials` (required). |
+| `_GKE_DNS_ENDPOINT` | `false` | `true` or `false`; pass `--dns-endpoint` to `get-credentials` only when `true` (keep `false` for clusters that disable external DNS traffic). |
 | `_GKE_NAMESPACE` | `default` | Target Kubernetes namespace for Helm releases and pods. |
 | `_GKE_QUEUE` | empty | Kueue LocalQueue label (`kueue.x-k8s.io/queue-name`); required for `gpu`, optional for `tpu`. |
 | `_GKE_SERVICE_ACCOUNT` | empty | Kubernetes service account the pods run as (Workload Identity); required for `tpu`. Empty on `gpu` uses the namespace's `default` service account. |
 | `_TPU_PRIORITY` | `low` | TPU Kueue priority class and pod priority class (`medium`, `low`, or `very-low`). |
 | `_TPU_DURATION` | `180` | TPU `declared-duration-minutes` (1-180); set it no higher than the namespace's own time limit. |
 | `_TPU_PLACEMENT_POLICY` | empty | Optional `cloud.google.com/placement-policy-name` for multi-node TPU releases (leave empty when the cluster injects one). |
-| `_MAX_CASES_PER_RELEASE` | empty | Override the TPU batch size, which is otherwise derived from `_TPU_DURATION` and per-group case budgets. |
+| `_MAX_CASES_PER_RELEASE` | empty | Cap cases per release on both GPU (otherwise every case for a node count runs in one release; set this on shared queues with a runtime cap) and TPU (overrides the batch size derived from `_TPU_DURATION` and per-group case budgets). |
 | `_GCSFS_REPO` | `https://github.com/fsspec/gcsfs.git` | Git repository cloned by GKE pods at `COMMIT_SHA`. |
 | `_RUN_SOURCE` | `manual` | `manual` or `scheduled`, as in the CPU pipeline: leave it unset on the trigger and pass `_RUN_SOURCE=scheduled` from the scheduler, so only scheduled runs reach BigQuery. |
 
 - **Additional one-time access for Cloud Build GKE triggers:**
-  - Trigger service account: permission to create JobSets, ConfigMaps and
-    Secrets in `_GKE_NAMESPACE` and `container.clusters.connect` for the DNS
-    endpoint, granted the way each shared cluster's admins require.
-  - Pod identity (the Workload Identity principal of `_GKE_SERVICE_ACCOUNT`,
-    or of the namespace's `default` service account on GPU when it is empty):
-    `roles/storage.admin` conditioned on `<_INFRA_PREFIX>-*` buckets in
-    `<build-project>`, object write on `gs://<_INFRA_PREFIX>-run-results`,
+  - Trigger service account: in `_GKE_CLUSTER_PROJECT`, grant
+    `container.clusters.get` (for `get-credentials` and autoprovisioning
+    checks), `container.nodePools.list` (for zonal/cache zone validation), and
+    `container.clusters.connect` (when `_GKE_DNS_ENDPOINT=true`). In
+    `_GKE_NAMESPACE`, grant `get`, `list`, `watch`, `create`, `update`,
+    `patch`, and `delete` on `jobsets` (`jobset.x-k8s.io`) and `configmaps`
+    (launcher ConfigMap and Helm's default `configmap` driver), `get` and
+    `list` on `workloads` (`kueue.x-k8s.io`), `pods`, and `events`, and `get`
+    on `pods/log`. Access to `secrets` is not needed unless overriding
+    `HELM_DRIVER=secret`.
+  - Pod identity (the Workload Identity principal of `_GKE_SERVICE_ACCOUNT`):
+    use a dedicated Kubernetes service account on GPU as well instead of
+    granting IAM roles to the namespace's `default` service account, which
+    would expose those roles to every other pod in a shared namespace that
+    omits `serviceAccountName`. Grant `roles/storage.admin` conditioned on
+    `<build-project>` buckets starting with `<_INFRA_PREFIX>-` **excluding**
+    the persistent results bucket
+    (`resource.name.startsWith("projects/_/buckets/<_INFRA_PREFIX>-") && resource.name != "projects/_/buckets/<_INFRA_PREFIX>-run-results" && !resource.name.startsWith("projects/_/buckets/<_INFRA_PREFIX>-run-results/")`),
+    `roles/storage.objectUser` on `gs://<_INFRA_PREFIX>-run-results`,
+    unconditional `roles/serviceusage.serviceUsageConsumer` and
     `roles/monitoring.viewer` in `<build-project>`, and
     `roles/storage.objectViewer` on the model weight buckets.
+  - **Trusted triggers only:** this pipeline is intended for trusted manual and
+    scheduled triggers. A pull request trigger pointing at this YAML would run
+    PR-controlled code against shared GPU/TPU clusters for up to 24 h; if ever
+    used on pull requests, follow
+    [Securing the pull request trigger](#securing-the-pull-request-trigger)
+    (`--inline-config` and `COMMENTS_ENABLED_FOR_EXTERNAL_CONTRIBUTORS_ONLY`).
 
 ```bash
 gcloud builds triggers create manual \
