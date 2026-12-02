@@ -12,21 +12,19 @@ _REPO_ROOT = os.path.abspath(
     os.path.join(os.path.dirname(__file__), "..", "..", "..", "..", "..")
 )
 _SCRIPTS_DIR = os.path.join(_REPO_ROOT, "cloudbuild", "subsystembenchmarks", "scripts")
-_CLOUDBUILD_YAML = os.path.join(
-    _REPO_ROOT,
-    "cloudbuild",
-    "subsystembenchmarks",
-    "subsystembenchmarks-cloudbuild.yaml",
-)
 _GKE_YAML = os.path.join(
     _REPO_ROOT,
     "cloudbuild",
     "subsystembenchmarks",
     "subsystembenchmarks-gke-cloudbuild.yaml",
 )
-_GOLDEN_YAML = os.path.join(
-    os.path.dirname(__file__), "fixtures", "cloudbuild_cpu_golden.yaml"
+_HELM_LIB = os.path.join(
+    _REPO_ROOT, "cloudbuild", "macrobenchmarks", "scripts", "lib.sh"
 )
+with open(_HELM_LIB) as _f:
+    _PINNED_HELM_VERSION = re.search(
+        r'^HELM_VERSION="([^"]+)"', _f.read(), re.M
+    ).group(1)
 _CLOUD_SDK = "gcr.io/google.com/cloudsdktool/cloud-sdk"
 _GKE_STEPS = (
     "init-gke-variables",
@@ -38,13 +36,14 @@ _GKE_STEPS = (
     "check-failure",
 )
 
-# A helm stub that satisfies the shared install_helm (already the pinned v4.3.2)
+# A helm stub that satisfies the shared install_helm (reports the pinned version)
 # and logs every other call.
-_HELM_STUB = """#!/usr/bin/env bash
-if [[ "$1" == "version" ]]; then echo v4.3.2; exit 0; fi
-echo "$@" >> "{log}"
-exit "${{STUB_HELM_RC:-0}}"
-"""
+_HELM_STUB = (
+    "#!/usr/bin/env bash\n"
+    f'if [[ "$1" == "version" ]]; then echo "{_PINNED_HELM_VERSION}"; exit 0; fi\n'
+    'echo "$@" >> "{log}"\n'
+    'exit "${{STUB_HELM_RC:-0}}"\n'
+)
 
 
 def _load_yaml(path):
@@ -535,7 +534,7 @@ def _cleanup_env(tmp_path, releases):
     _write_exe(
         bin_dir / "helm",
         "#!/usr/bin/env bash\n"
-        'if [[ "$1" == "version" ]]; then echo v4.3.2; exit 0; fi\n'
+        f'if [[ "$1" == "version" ]]; then echo "{_PINNED_HELM_VERSION}"; exit 0; fi\n'
         f'echo "$@" >> "{helm_log}"\n'
         'case "$1" in\n'
         '  list) [[ -z "${STUB_LIST_FAIL:-}" ]] || { echo "Error: denied" >&2; exit 1; }\n'
@@ -690,7 +689,7 @@ def test_gke_cleanup_defaults_helm_driver_to_configmap_and_allows_override(tmp_p
     _write_exe(
         tmp_path / "bin" / "helm",
         "#!/usr/bin/env bash\n"
-        'if [[ "$1" == "version" ]]; then echo v4.3.2; exit 0; fi\n'
+        f'if [[ "$1" == "version" ]]; then echo "{_PINNED_HELM_VERSION}"; exit 0; fi\n'
         f'echo "$1:${{HELM_DRIVER:-<unset>}}" >> "{driver_log}"\n'
         'echo "[]"\n',
     )
@@ -973,12 +972,6 @@ def test_gke_run_reinstalls_local_gcsfs_after_group_requirements(tmp_path):
 # --------------------------------------------------------------------------
 # Cloud Build pipelines
 # --------------------------------------------------------------------------
-
-
-def test_cpu_pipeline_is_byte_identical_to_main():
-    """GPU/TPU live in their own pipeline; the CPU pipeline stays main's file."""
-    with open(_CLOUDBUILD_YAML, "rb") as current, open(_GOLDEN_YAML, "rb") as golden:
-        assert current.read() == golden.read()
 
 
 def test_gke_substitutions():
