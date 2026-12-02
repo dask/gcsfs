@@ -98,11 +98,25 @@ PY
 
 RC=0
 RELEASES=()
+HELM_ERR=$(mktemp)
+trap 'rm -f "$HELM_ERR"' EXIT
 while IFS= read -r name; do
   [[ -n "$name" ]] || continue
-  if ! owner=$(helm get values "$name" --kube-context "$KUBE_CONTEXT" --namespace "$NAMESPACE" -o json \
-    | python3 -c 'import json, sys; print((json.load(sys.stdin) or {}).get(sys.argv[1], ""))' "$MATCH_KEY"); then
+  # Builds sharing the namespace uninstall their own releases concurrently, so a
+  # listed release may be gone by now; only other lookup errors fail cleanup.
+  if ! values=$(helm get values "$name" --kube-context "$KUBE_CONTEXT" --namespace "$NAMESPACE" -o json 2>"$HELM_ERR"); then
+    if grep -q "release: not found" "$HELM_ERR"; then
+      echo "Release ${name} (ns=${NAMESPACE}) is already gone; skipping"
+      continue
+    fi
+    cat "$HELM_ERR" >&2
     echo "WARNING: could not read values of ${name} (ns=${NAMESPACE}); skipping" >&2
+    RC=1
+    continue
+  fi
+  if ! owner=$(python3 -c 'import json, sys; print((json.loads(sys.stdin.read() or "{}") or {}).get(sys.argv[1], ""))' \
+    "$MATCH_KEY" <<<"$values"); then
+    echo "WARNING: could not parse values of ${name} (ns=${NAMESPACE}); skipping" >&2
     RC=1
     continue
   fi
@@ -113,12 +127,13 @@ done <<< "$CANDIDATES"
 
 # Concurrent foreground-cascade uninstalls (no TPU pod is left Terminating),
 # so cleanup takes one --timeout however many releases leaked.
+# --ignore-not-found: two scheduled builds may reap the same leaked release.
 PIDS=()
 for name in "${RELEASES[@]}"; do
   echo "Uninstalling GKE release ${name} (ns=${NAMESPACE})..."
   (
     helm uninstall "$name" --kube-context "$KUBE_CONTEXT" --namespace "$NAMESPACE" \
-      --cascade foreground --wait --timeout 10m \
+      --ignore-not-found --cascade foreground --wait --timeout 10m \
       || { echo "WARNING: helm uninstall ${name} failed (see above)" >&2; exit 1; }
   ) &
   PIDS+=("$!")

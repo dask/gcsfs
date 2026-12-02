@@ -539,7 +539,10 @@ def _cleanup_env(tmp_path, releases):
         'case "$1" in\n'
         '  list) [[ -z "${STUB_LIST_FAIL:-}" ]] || { echo "Error: denied" >&2; exit 1; }\n'
         f'        cat "{tmp_path / "list.json"}" ;;\n'
-        f'  get) cat "{values_dir}/$3" ;;\n'
+        f'  get) if [[ -e "{tmp_path / "gone"}/$3" ]]; then\n'
+        '         echo "Error: release: not found" >&2; exit 1\n'
+        "       fi\n"
+        f'       cat "{values_dir}/$3" ;;\n'
         '  uninstall) exit "${STUB_HELM_RC:-0}" ;;\n'
         "esac\n",
     )
@@ -591,7 +594,7 @@ def test_gke_cleanup_finds_releases_through_helm_not_jobsets(tmp_path):
         if call.startswith("uninstall "):
             assert call.endswith(
                 "--kube-context ctx-1 --namespace ns-1 "
-                "--cascade foreground --wait --timeout 10m"
+                "--ignore-not-found --cascade foreground --wait --timeout 10m"
             ), call
 
 
@@ -681,6 +684,24 @@ def test_gke_cleanup_fails_when_a_release_lookup_fails(tmp_path):
     assert proc.returncode == 1
     assert "WARNING: could not read values of ssb-wds-1n-bad" in proc.stderr
     assert _uninstalled(helm_log) == ["ssb-wds-1n-good"]
+
+
+def test_gke_cleanup_skips_a_release_uninstalled_after_listing(tmp_path):
+    """Another build sharing the namespace may uninstall its release mid-cleanup."""
+    env, helm_log = _cleanup_env(
+        tmp_path,
+        {
+            "ssb-wds-1n-gone": (1, "b-other", "p"),
+            "ssb-wds-1n-mine": (1, "b", "p"),
+        },
+    )
+    (tmp_path / "gone").mkdir()
+    (tmp_path / "gone" / "ssb-wds-1n-gone").touch()
+    proc = _cleanup(env, "--kube-context", "c", "--build-id", "b")
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "ssb-wds-1n-gone (ns=default) is already gone" in proc.stdout
+    assert "WARNING" not in proc.stderr
+    assert _uninstalled(helm_log) == ["ssb-wds-1n-mine"]
 
 
 def test_gke_cleanup_defaults_helm_driver_to_configmap_and_allows_override(tmp_path):
