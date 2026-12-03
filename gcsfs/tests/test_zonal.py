@@ -1844,3 +1844,25 @@ def test_generation_pinned_reads_after_overwrite_zb(extended_gcsfs, tmp_path):
     finally:
         with contextlib.suppress(FileNotFoundError):
             extended_gcsfs.rm_file(target)
+
+
+@pytest.mark.asyncio
+async def test_anon_grpc_client_tls_reaches_real_gcs():
+    """Anonymous gRPC calls to GCS must complete TLS and receive a GCS API error."""
+    if not is_real_gcs():
+        pytest.skip("Requires live GCS endpoint")
+
+    fs = ExtendedGcsFileSystem(token="anon", skip_instance_cache=True)
+    try:
+        client = await fs._get_grpc_client()
+        nonexistent_bucket = f"gcsfs-anon-tls-check-{uuid.uuid4().hex}"
+        with pytest.raises(
+            api_exceptions.NotFound,
+            match="The specified bucket does not exist",
+        ):
+            await asyncio.wait_for(
+                client.get_object(nonexistent_bucket, "obj"),
+                timeout=15.0,
+            )
+    finally:
+        await fs._close_resources()

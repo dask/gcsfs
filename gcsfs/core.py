@@ -269,7 +269,8 @@ def _location(use_mtls_endpoint=False):
     _emulator_location = os.getenv("STORAGE_EMULATOR_HOST", "")
     if _emulator_location not in {"default", "", None}:
         if not any(
-            _emulator_location.startswith(scheme) for scheme in ("http://", "https://")
+            _emulator_location.lower().startswith(scheme)
+            for scheme in ("http://", "https://")
         ):
             _emulator_location = f"http://{_emulator_location}"
         return _emulator_location
@@ -633,7 +634,7 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
             if (
                 self._use_client_cert
                 and "connector" not in kwargs
-                and self._location.startswith("https://")
+                and self._location.lower().startswith("https://")
             ):
                 # Loading the cert yields to the event loop, so concurrent
                 # callers share one load and then the session it creates.

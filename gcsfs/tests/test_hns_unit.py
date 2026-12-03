@@ -4478,9 +4478,17 @@ class TestExtendedGcsFileSystemBucketLayout:
             )
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("emulator_host", [None, "localhost:4443"])
+    @pytest.mark.parametrize(
+        "emulator_host, endpoint_url",
+        [
+            (None, "http://localhost:4443"),
+            (None, "HTTP://localhost:4443"),
+            ("localhost:4443", None),
+            ("HTTP://localhost:4443", None),
+        ],
+    )
     async def test_layout_lookup_skips_plain_http_endpoint(
-        self, monkeypatch, emulator_host
+        self, monkeypatch, emulator_host, endpoint_url
     ):
         # The control channel always uses TLS, so it can never reach an
         # http:// endpoint such as fake-gcs-server: no RPC, nothing to retry.
@@ -4490,9 +4498,10 @@ class TestExtendedGcsFileSystemBucketLayout:
         else:
             fs = ExtendedGcsFileSystem(
                 token="anon",
-                endpoint_url="http://localhost:4443",
+                endpoint_url=endpoint_url,
                 skip_instance_cache=True,
             )
+        assert fs._serves_control_api() is False
         with self._layout_rpc(fs) as (getter, _):
             assert await fs._lookup_bucket_layout("b") == BucketLayout.UNKNOWN
             assert await fs._lookup_bucket_layout("b") == BucketLayout.UNKNOWN

@@ -3695,16 +3695,26 @@ def test_mtls_endpoint_invalid(client_cert_config, mtls_env):
         GCSFileSystem(token="anon")
 
 
-def test_mtls_explicit_endpoint_kept(client_cert_config):
-    fs = GCSFileSystem(token="anon", endpoint_url="https://example.com:8443")
-    assert fs.base == "https://example.com:8443/storage/v1/"
+@pytest.mark.parametrize(
+    "endpoint_url",
+    ["https://example.com:8443", "HTTPS://example.com:8443"],
+)
+def test_mtls_explicit_endpoint_kept(client_cert_config, endpoint_url):
+    fs = GCSFileSystem(
+        token="anon", endpoint_url=endpoint_url, skip_instance_cache=True
+    )
+    assert fs.base == f"{endpoint_url}/storage/v1/"
     assert "connector" in _session_kwargs(fs)
 
 
-def test_mtls_emulator_kept(client_cert_config, mtls_env):
-    mtls_env.setenv("STORAGE_EMULATOR_HOST", "http://localhost:4443")
+@pytest.mark.parametrize(
+    "emulator_host",
+    ["http://localhost:4443", "HTTP://localhost:4443"],
+)
+def test_mtls_emulator_kept(client_cert_config, mtls_env, emulator_host):
+    mtls_env.setenv("STORAGE_EMULATOR_HOST", emulator_host)
     fs = GCSFileSystem(token="anon")
-    assert fs.base == "http://localhost:4443/storage/v1/"
+    assert fs.base == f"{emulator_host}/storage/v1/"
     assert "connector" not in _session_kwargs(fs)
 
 
