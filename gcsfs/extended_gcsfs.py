@@ -35,6 +35,7 @@ from google.cloud.storage.asyncio.async_multi_range_downloader import (
 from gcsfs import __version__ as version
 from gcsfs import parallel_upload, zb_hns_utils
 from gcsfs._dircache import HnsDirCacheUpdater
+from gcsfs.checkers import get_consistency_checker
 from gcsfs.concurrency import split_range
 from gcsfs.core import (
     GCSFile,
@@ -3243,6 +3244,49 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
             kms_key_name=kms_key_name,
         )
 
+    _CONSISTENCY_HASH_KEYS = {"md5": "md5Hash", "crc32c": "crc32c"}
+
+    def _reconcile_grpc_consistency(self, rpath, details, size, consistency):
+        """Reconcile a requested gRPC download consistency against metadata.
+
+        Raises ``NotImplementedError`` when a requested hash (``"md5"`` or
+        ``"crc32c"``) is absent from ``details``. When ``size is None``
+        (unfinalized stream with unknown size), logs a warning for any
+        non-``"none"`` check and returns ``"none"``. When ``details["size"]``
+        disagrees with ``size``, removes stale hashes from ``details``, warns,
+        and downgrades hash checks to ``"size"``. Updates ``details["size"]``
+        when ``size is not None`` and returns the effective consistency mode.
+        """
+        hash_key = self._CONSISTENCY_HASH_KEYS.get(consistency)
+        if hash_key and not details.get(hash_key):
+            # Fail before writing lpath rather than skip the check.
+            raise NotImplementedError(
+                f"No {consistency} checksum available to do consistency "
+                f"check for {rpath}. GCS does not provide md5 sums for "
+                "objects in Zonal buckets or for composite objects."
+            )
+        if size is None:
+            if consistency not in ("none", None):
+                logger.warning(
+                    f"Skipping {consistency!r} consistency check for unfinalized "
+                    f"object {rpath}: stream size is unknown."
+                )
+            return "none"
+        details_size = details.get("size")
+        if details_size is None or int(details_size) != int(size):
+            # Metadata hashes don't describe the bytes the MRD will serve.
+            details.pop("crc32c", None)
+            details.pop("md5Hash", None)
+            if hash_key:
+                logger.warning(
+                    f"Object metadata for {rpath} does not match the size "
+                    f"being downloaded; checking 'size' instead of "
+                    f"{consistency!r}."
+                )
+                consistency = "size"
+        details["size"] = size
+        return consistency
+
     async def _get_file_request(
         self, rpath, lpath, *args, headers=None, callback=None, **kwargs
     ):
@@ -3262,7 +3306,9 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
             Callback to monitor the download progress.
         **kwargs:
             For Zonal and RCU buckets, `chunksize` bytes (int) can be provided to control
-            the download chunk size (default is 128KB).
+            the download chunk size (default is 128KB). `consistency` ('none',
+            'size', 'md5' or 'crc32c') overrides the filesystem default and is
+            validated against the object metadata before the local file is kept.
         """
         bucket, key, path_generation = self.split_path(rpath)
 
@@ -3274,6 +3320,7 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
         if os.path.isdir(lpath):
             return
 
+        consistency = kwargs.pop("consistency", self.consistency)
         chunksize = kwargs.pop("chunksize", 4096 * 32)  # 128KB default
         if chunksize is None or chunksize <= 0:
             raise ValueError(f"chunksize must be a positive integer, got {chunksize!r}")
@@ -3302,6 +3349,8 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
                 lparent = os.path.dirname(lpath) or os.curdir
 
                 if size is None and getattr(mrd_pool, "finalized", None) is False:
+                    details = dict(getattr(mrd_pool, "details", None) or {})
+                    self._reconcile_grpc_consistency(rpath, details, None, consistency)
                     callback.set_size(None)
                     os.makedirs(lparent, exist_ok=True)
                     with open(lpath, "wb") as f2:
@@ -3313,6 +3362,7 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
                     if bytes_written:
                         callback.relative_update(bytes_written)
                 else:
+                    details = dict(getattr(mrd_pool, "details", None) or {})
                     if size is None:
                         logger.warning(
                             f"AsyncMultiRangeDownloader (MRD) for {rpath} has no 'persisted_size'. "
@@ -3331,7 +3381,14 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
                         info_kwargs = dict(kwargs)
                         if effective_gen is not None:
                             info_kwargs["generation"] = effective_gen
-                        size = (await self._info(rpath, **info_kwargs)).get("size", 0)
+                        info = await self._info(rpath, **info_kwargs)
+                        size = info.get("size", 0)
+                        details = dict(info or {})
+
+                    consistency = self._reconcile_grpc_consistency(
+                        rpath, details, size, consistency
+                    )
+                    checker = get_consistency_checker(consistency)
 
                     callback.set_size(size)
                     os.makedirs(lparent, exist_ok=True)
@@ -3348,6 +3405,7 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
                                 break
 
                             f2.write(data)
+                            checker.update(data)
                             offset += len(data)
                             callback.relative_update(len(data))
 
@@ -3355,6 +3413,8 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
                         raise aiohttp.ClientError(
                             f"Expected {size} bytes, but only received {offset} bytes"
                         )
+                    # Validate before keeping lpath; a failure removes it below.
+                    checker.validate_json_response(details)
         except Exception as e:
             # Clean up the corrupted file before raising error
             if os.path.exists(lpath):
@@ -3391,6 +3451,7 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
                 **kwargs,
             )
 
+        consistency = kwargs.pop("consistency", self.consistency)
         generation = _coalesce_generation(kwargs.get("generation"), path_generation)
 
         cache_type, cache_source = self._resolve_cache_config(kwargs)
@@ -3418,7 +3479,7 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
             )
 
         try:
-            details = dict(mrd_pool.details or {})
+            details = dict(getattr(mrd_pool, "details", None) or {})
             size = await _get_mrd_size(mrd_pool)
             if size is None:
                 if getattr(mrd_pool, "finalized", None) is False:
@@ -3427,6 +3488,7 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
                         lpath,
                         headers=headers,
                         callback=callback,
+                        consistency=consistency,
                         **kwargs,
                     )
                 logger.warning(
@@ -3435,13 +3497,9 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
                     "This may result in incorrect behavior for unfinalized objects."
                 )
                 size = details.get("size", 0)
-            elif int(details.get("size", -1)) != size:
-                # Metadata hashes don't describe the bytes the MRD will serve.
-                details.pop("crc32c", None)
-                details.pop("md5Hash", None)
-                if kwargs.get("consistency", self.consistency) in ("md5", "crc32c"):
-                    kwargs["consistency"] = "size"
-            details["size"] = size
+            consistency = self._reconcile_grpc_consistency(
+                rpath, details, size, consistency
+            )
 
             return await super()._get_file_concurrent(
                 rpath,
@@ -3453,6 +3511,7 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
                 callback=callback,
                 fetcher_fn=custom_fetcher,  # Pass our custom fetcher up the chain
                 details=details,
+                consistency=consistency,
                 **kwargs,
             )
         finally:

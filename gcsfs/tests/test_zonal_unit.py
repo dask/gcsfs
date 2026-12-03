@@ -1913,6 +1913,317 @@ async def test_get_file_request_rejects_invalid_chunksize(
         assert not lpath.exists()
 
 
+def _md5_b64(payload: bytes) -> str:
+    import base64
+    import hashlib
+
+    return base64.b64encode(hashlib.md5(payload).digest()).decode()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bucket_layout", GRPC_READ_LAYOUTS)
+@pytest.mark.parametrize("consistency", ["md5", "crc32c", "size"])
+@pytest.mark.parametrize("use_fs_default", [False, True])
+async def test_get_file_request_validates_consistency(
+    async_gcs,
+    gcs_bucket_mocks,
+    monkeypatch,
+    tmp_path,
+    file_path,
+    bucket_layout,
+    consistency,
+    use_fs_default,
+):
+    """
+    Tests that the single-stream gRPC download runs the requested consistency
+    check, whether it comes from the call or from the filesystem default.
+    """
+    _enable_crc32c_checker(monkeypatch)
+    kwargs = {}
+    if use_fs_default:
+        monkeypatch.setattr(async_gcs, "consistency", consistency)
+    else:
+        kwargs["consistency"] = consistency
+
+    with gcs_bucket_mocks(json_data, bucket_type_val=bucket_layout) as mocks:
+        mocks["downloader"].persisted_size = len(json_data)
+        mocks["pool"].details = {
+            "size": len(json_data),
+            "md5Hash": _md5_b64(json_data),
+            "crc32c": _crc32c_b64(json_data),
+        }
+        lpath = tmp_path / "output.txt"
+        with mock.patch(
+            "gcsfs.extended_gcsfs.get_consistency_checker",
+            wraps=gcsfs.extended_gcsfs.get_consistency_checker,
+        ) as spy_checker:
+            await async_gcs._get_file_request(
+                file_path, str(lpath), chunksize=50, **kwargs
+            )
+
+        spy_checker.assert_called_once_with(consistency)
+        assert lpath.read_bytes() == json_data
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bucket_layout", GRPC_READ_LAYOUTS)
+@pytest.mark.parametrize(
+    "consistency, bad_details",
+    [
+        pytest.param("md5", {"md5Hash": _md5_b64(b"wrong")}, id="md5"),
+        pytest.param("crc32c", {"crc32c": "AAAAAA=="}, id="crc32c"),
+    ],
+)
+async def test_get_file_request_checksum_mismatch_removes_file(
+    async_gcs,
+    gcs_bucket_mocks,
+    monkeypatch,
+    tmp_path,
+    file_path,
+    bucket_layout,
+    consistency,
+    bad_details,
+):
+    """
+    Tests that a checksum mismatch on the single-stream gRPC download raises
+    ChecksumError and does not keep the local file.
+    """
+    from gcsfs.retry import ChecksumError
+
+    _enable_crc32c_checker(monkeypatch)
+
+    with gcs_bucket_mocks(json_data, bucket_type_val=bucket_layout) as mocks:
+        mocks["downloader"].persisted_size = len(json_data)
+        mocks["pool"].details = {"size": len(json_data), **bad_details}
+        lpath = tmp_path / "output.txt"
+        with pytest.raises(ChecksumError):
+            await async_gcs._get_file_request(
+                file_path, str(lpath), consistency=consistency
+            )
+
+        assert not lpath.exists()
+        mocks["pool"].close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bucket_layout", GRPC_READ_LAYOUTS)
+@pytest.mark.parametrize("consistency", ["md5", "crc32c"])
+@pytest.mark.parametrize("stale", [False, True])
+async def test_get_file_request_missing_hash_raises_not_implemented(
+    async_gcs,
+    gcs_bucket_mocks,
+    monkeypatch,
+    tmp_path,
+    file_path,
+    bucket_layout,
+    consistency,
+    stale,
+):
+    """
+    Tests that a requested hash the object metadata does not have (as md5 on
+    Zonal objects) raises NotImplementedError, whether or not the metadata size
+    is stale, instead of skipping the check, and that no local file is kept.
+    """
+    _enable_crc32c_checker(monkeypatch)
+
+    with gcs_bucket_mocks(json_data, bucket_type_val=bucket_layout) as mocks:
+        mocks["downloader"].persisted_size = len(json_data)
+        mocks["pool"].details = {"size": 10 if stale else len(json_data)}
+        lpath = tmp_path / "output.txt"
+        with pytest.raises(NotImplementedError, match=f"No {consistency} checksum"):
+            await async_gcs._get_file_request(
+                file_path, str(lpath), consistency=consistency
+            )
+
+        assert not lpath.exists()
+        mocks["downloader"].download_ranges.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bucket_layout", GRPC_READ_LAYOUTS)
+async def test_get_file_checksum_mismatch_removes_file(
+    async_gcs, gcs_bucket_mocks, monkeypatch, tmp_path, file_path, bucket_layout
+):
+    """
+    Tests that `consistency` passed to _get_file reaches the single-stream gRPC
+    download: a crc32c mismatch raises ChecksumError and removes the local file.
+    """
+    from gcsfs.retry import ChecksumError
+
+    _enable_crc32c_checker(monkeypatch)
+
+    with gcs_bucket_mocks(json_data, bucket_type_val=bucket_layout) as mocks:
+        mocks["downloader"].persisted_size = len(json_data)
+        mocks["pool"].details = {"size": len(json_data), "crc32c": "AAAAAA=="}
+        lpath = tmp_path / "output.txt"
+        with (
+            # _get_file_concurrent retries the ChecksumError; skip the real backoff.
+            mock.patch("gcsfs.retry.asyncio.sleep", new_callable=mock.AsyncMock),
+            pytest.raises(ChecksumError),
+        ):
+            await async_gcs._get_file(file_path, str(lpath), consistency="crc32c")
+
+        assert not lpath.exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bucket_layout", GRPC_READ_LAYOUTS)
+@pytest.mark.parametrize("consistency", ["md5", "crc32c"])
+async def test_get_file_request_stale_metadata_falls_back_to_size_check(
+    async_gcs,
+    gcs_bucket_mocks,
+    monkeypatch,
+    caplog,
+    tmp_path,
+    file_path,
+    bucket_layout,
+    consistency,
+):
+    """
+    Tests that hashes of stale metadata, which describe a shorter prefix than
+    the MRD's persisted_size, are not compared against the downloaded bytes.
+    """
+    _enable_crc32c_checker(monkeypatch)
+    stale = json_data[:10]
+
+    with gcs_bucket_mocks(json_data, bucket_type_val=bucket_layout) as mocks:
+        mocks["downloader"].persisted_size = len(json_data)
+        mocks["pool"].details = {
+            "size": len(stale),
+            "md5Hash": _md5_b64(stale),
+            "crc32c": _crc32c_b64(stale),
+        }
+        lpath = tmp_path / "output.txt"
+        with (
+            caplog.at_level(logging.WARNING, logger="gcsfs"),
+            mock.patch(
+                "gcsfs.extended_gcsfs.get_consistency_checker",
+                wraps=gcsfs.extended_gcsfs.get_consistency_checker,
+            ) as spy_checker,
+        ):
+            await async_gcs._get_file_request(
+                file_path, str(lpath), consistency=consistency
+            )
+
+        spy_checker.assert_called_once_with("size")
+        assert f"checking 'size' instead of {consistency!r}" in caplog.text
+        assert lpath.read_bytes() == json_data
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bucket_layout", GRPC_READ_LAYOUTS)
+@pytest.mark.parametrize("consistency", ["md5", "crc32c"])
+@pytest.mark.parametrize(
+    "stale_details",
+    [
+        pytest.param({"size": 10}, id="absent_hash"),
+        pytest.param({"size": 10, "md5Hash": None, "crc32c": None}, id="null_hash"),
+    ],
+)
+async def test_get_file_missing_hash_stale_metadata_raises_not_implemented(
+    async_gcs,
+    gcs_bucket_mocks,
+    monkeypatch,
+    tmp_path,
+    file_path,
+    bucket_layout,
+    consistency,
+    stale_details,
+):
+    """
+    Tests that public _get_file (default concurrency=4, <= 5 MiB) does not
+    bypass the missing-hash NotImplementedError guard when dircache/metadata
+    size lags behind persisted_size.
+    """
+    _enable_crc32c_checker(monkeypatch)
+
+    with gcs_bucket_mocks(json_data, bucket_type_val=bucket_layout) as mocks:
+        mocks["downloader"].persisted_size = len(json_data)
+        mocks["pool"].details = dict(stale_details)
+        lpath = tmp_path / "output.txt"
+        with pytest.raises(NotImplementedError, match=f"No {consistency} checksum"):
+            await async_gcs._get_file(file_path, str(lpath), consistency=consistency)
+
+        assert not lpath.exists()
+        mocks["downloader"].download_ranges.assert_not_awaited()
+        mocks["pool"].close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bucket_layout", GRPC_READ_LAYOUTS)
+@pytest.mark.parametrize("consistency", ["md5", "crc32c"])
+async def test_get_file_unfinalized_unknown_size_missing_hash_raises(
+    async_gcs,
+    gcs_bucket_mocks,
+    monkeypatch,
+    tmp_path,
+    file_path,
+    bucket_layout,
+    consistency,
+):
+    """
+    Tests that unfinalized reads with unknown stream size still raise
+    NotImplementedError when the requested hash is absent from metadata.
+    """
+    _enable_crc32c_checker(monkeypatch)
+
+    with gcs_bucket_mocks(json_data, bucket_type_val=bucket_layout) as mocks:
+        mocks["pool"].finalized = False
+        mocks["pool"].persisted_size = None
+        mocks["pool"].details = {"size": 0, "timeFinalized": None}
+        mocks["downloader"].persisted_size = None
+        lpath = tmp_path / "output.txt"
+        with pytest.raises(NotImplementedError, match=f"No {consistency} checksum"):
+            await async_gcs._get_file(file_path, str(lpath), consistency=consistency)
+
+        assert not lpath.exists()
+        mocks["downloader"].download_ranges.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bucket_layout", GRPC_READ_LAYOUTS)
+@pytest.mark.parametrize("consistency", ["size", "crc32c"])
+async def test_get_file_unfinalized_unknown_size_warns_when_skipping_consistency(
+    async_gcs,
+    gcs_bucket_mocks,
+    monkeypatch,
+    caplog,
+    tmp_path,
+    file_path,
+    bucket_layout,
+    consistency,
+):
+    """
+    Tests that unfinalized reads with unknown stream size log a warning when a
+    non-'none' consistency check cannot be run, and still download the object.
+    """
+    _enable_crc32c_checker(monkeypatch)
+
+    async def stream_ranges(read_requests, metadata=None):
+        for offset, length, buffer in read_requests:
+            end = None if length == 0 else offset + length
+            buffer.write(json_data[offset:end])
+
+    with gcs_bucket_mocks(json_data, bucket_type_val=bucket_layout) as mocks:
+        mocks["pool"].finalized = False
+        mocks["pool"].persisted_size = None
+        mocks["pool"].details = {
+            "size": 10,
+            "timeFinalized": None,
+            "crc32c": _crc32c_b64(json_data[:10]),
+        }
+        mocks["downloader"].persisted_size = None
+        mocks["downloader"].download_ranges.side_effect = stream_ranges
+        lpath = tmp_path / "output.txt"
+        with caplog.at_level(logging.WARNING, logger="gcsfs"):
+            await async_gcs._get_file(file_path, str(lpath), consistency=consistency)
+
+        assert (
+            f"Skipping {consistency!r} consistency check for unfinalized" in caplog.text
+        )
+        assert lpath.read_bytes() == json_data
+
+
 @pytest.mark.asyncio
 async def test_merge_zonal_not_supported(async_gcs, zonal_write_mocks):
     """Test _merge for Zonal buckets raises NotImplementedError."""
@@ -2538,6 +2849,7 @@ async def test_get_file_concurrent_downloads_persisted_size(
     mock_info = mock.AsyncMock(return_value=details)
 
     async def fake_cat_file(rpath, start=None, end=None, **kwargs):
+        assert "consistency" not in kwargs
         return data[start:end]
 
     # Act
@@ -2554,6 +2866,7 @@ async def test_get_file_concurrent_downloads_persisted_size(
             concurrency=2,
             chunk_size=3 * 1024 * 1024,
             max_prefetch_size=6 * 1024 * 1024,
+            consistency=consistency,
         )
 
     # Assert
@@ -2612,6 +2925,50 @@ async def test_get_file_concurrent_crc32c_mismatch_raises(
             max_prefetch_size=6 * 1024 * 1024,
         )
 
+    assert pool.closed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bucket_layout", GRPC_READ_LAYOUTS)
+@pytest.mark.parametrize("stale", [False, True])
+async def test_get_file_concurrent_missing_md5_raises_not_implemented(
+    tmp_path, bucket_layout, stale
+):
+    """Test _get_file_concurrent raises NotImplementedError when md5Hash is missing."""
+    from types import SimpleNamespace
+
+    from gcsfs.extended_gcsfs import ExtendedGcsFileSystem
+
+    size = 6 * 1024 * 1024
+    lpath = tmp_path / "out.bin"
+    details = {"size": 1024 * 1024 if stale else size, "generation": "123"}
+    pool = _make_fake_mrd_pool(persisted_size=size, details=details)
+    fs = ExtendedGcsFileSystem(
+        token="anon",
+        loop=asyncio.get_running_loop(),
+        skip_instance_cache=True,
+    )
+    fs._mrd_pool_cache = SimpleNamespace(get=mock.AsyncMock(return_value=pool))
+    mock_cat_file = mock.AsyncMock()
+
+    with (
+        mock.patch.object(
+            fs, "_lookup_bucket_layout", new=mock.AsyncMock(return_value=bucket_layout)
+        ),
+        mock.patch.object(fs, "_cat_file", new=mock_cat_file),
+        pytest.raises(NotImplementedError, match="No md5 checksum"),
+    ):
+        await fs._get_file_concurrent(
+            "zonal-bucket/obj.bin",
+            str(lpath),
+            concurrency=2,
+            chunk_size=3 * 1024 * 1024,
+            max_prefetch_size=6 * 1024 * 1024,
+            consistency="md5",
+        )
+
+    assert not lpath.exists()
+    mock_cat_file.assert_not_awaited()
     assert pool.closed
 
 

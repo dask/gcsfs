@@ -7,6 +7,12 @@ releasing in step with fsspec.
 Unreleased
 ----------
 
+* ``get()`` / ``get_file()`` on Zonal and RCU buckets now honours ``consistency``
+  (``"size"``, ``"md5"`` or ``"crc32c"``, from the call or the filesystem default)
+  on single-stream gRPC downloads. A hash mismatch raises ``ChecksumError`` and
+  the local file is removed. If the object metadata has no such hash,
+  ``NotImplementedError`` is raised instead of skipping the check; this is always
+  the case for ``"md5"`` on Zonal buckets, whose objects have no MD5.
 * Fix generation parsing for object names containing literal ``#``, ``?``,
   or URL-like text (#1129).
 * Reject generation-qualified overwrites instead of silently using live
