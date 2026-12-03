@@ -118,11 +118,12 @@ need `roles/compute.networkUser` on the selected network or subnetwork.
 | `delete-buckets` | Sweeps case buckets matching this run's unique prefix, disabling their caches first. |
 | `check-failure` | Fails the build after cleanup if an earlier step recorded a failure. |
 
-The setup script installs the copied checkout in editable mode, then the
-selected group's pinned `requirements.txt`, then `_REQUIREMENTS`. Installing the
-override last makes it possible to test an exact pip-installable `gcsfs` build
-instead of the copied checkout's version. The resolved environment and the
-normalized override are published with every result row.
+The setup script installs the copied checkout in editable mode, then
+`requirements-cpu.txt` (the CPU torch pin) with the selected group's pinned
+`requirements.txt`, then `_REQUIREMENTS`. Installing the override last makes it
+possible to test an exact pip-installable `gcsfs` build instead of the copied
+checkout's version. The resolved environment
+and the normalized override are published with every result row.
 
 ## Run substitutions
 
@@ -145,6 +146,7 @@ normalized override are published with every result row.
 | `_SWEEP_AXES` | empty | Whitespace-separated configuration-axis names. Empty runs all configured cases; any selection still includes the implicit baseline case. |
 | `_MODE` | `nightly` | `nightly` runs `_GROUP` as configured. `ci` runs the fixed per-PR suite in `scripts/run-ci.sh` and ignores `_GROUP`, `_BUCKET_TYPE`, `_FILTER`, `_SWEEP_AXES`, `_MODEL_ID`, and `_REQUIREMENTS`. |
 | `_CI_MODEL_ID` | empty | `_MODE=ci` only: `gs://` copy of `gpt2` that `_VM_SERVICE_ACCOUNT` can read. Empty uses `gs://huggingface-model-weights/gpt2`. |
+| `_RUN_SOURCE` | `manual` | `manual` or `scheduled` (`_MODE=nightly` only; `_MODE=ci` always uploads under `subsystembenchmarks-ci/`). Only `scheduled` runs upload under `subsystembenchmarks/` for BigQuery ingestion; manual runs upload under `subsystembenchmarks-manual/` so ad-hoc runs on `main` stay off the dashboard. |
 
 `PROJECT_ID`, `LOCATION`, `BUILD_ID`, `BRANCH_NAME`, and `COMMIT_SHA` are Cloud
 Build built-ins rather than custom substitutions.
@@ -175,12 +177,24 @@ or subset of configuration axes. Because `_SWEEP_AXES` contains spaces when
 selecting more than one axis, quote the complete `--substitutions` argument in
 shell invocations.
 
+Leave `_RUN_SOURCE` unset on the trigger definition itself (so ad-hoc Cloud
+Build UI and `gcloud builds triggers run` runs default to `manual` and stay out
+of BigQuery). For scheduled runs, pass `_RUN_SOURCE=scheduled` per invocation in
+the Cloud Scheduler regional `:run` request with `Content-Type: application/json`
+and body `{"source":{"substitutions":{"_RUN_SOURCE":"scheduled"}}}` (or pass
+`--substitutions=_RUN_SOURCE=scheduled` for an intentional one-off publish).
+Note that Cloud Build UI **Retry** on a scheduled build and Cloud Scheduler
+**Force run** both inherit `_RUN_SOURCE=scheduled`; use Triggers → Run or
+`gcloud builds triggers run` for ad-hoc debugging.
+
 ## Results and failure behavior
 
 The remote upload script copies the complete local `__run__` directory to:
 
 ```text
-gs://<_INFRA_PREFIX>-run-results/subsystembenchmarks/
+gs://<_INFRA_PREFIX>-run-results/subsystembenchmarks/        # _MODE=nightly, _RUN_SOURCE=scheduled (ingested)
+gs://<_INFRA_PREFIX>-run-results/subsystembenchmarks-manual/ # _MODE=nightly, _RUN_SOURCE=manual (default, not ingested)
+gs://<_INFRA_PREFIX>-run-results/subsystembenchmarks-ci/     # _MODE=ci (not ingested, regardless of _RUN_SOURCE)
 └── branch=<branch>/
     └── <YYYYMMDD>/
         └── <build_id>/
@@ -317,8 +331,9 @@ gcloud builds triggers create manual \
 artifact URI pattern. On every ingestion run, the pipeline:
 
 1. Ensures `_DATASET_NAME` exists in `LOCATION`.
-2. Recreates `staging_subsystem` as an external CSV table over the results
-   bucket, so checked-in schema changes take effect.
+2. Recreates `staging_subsystem` as an external CSV table over
+   `subsystembenchmarks/*.csv` (so only `_MODE=nightly`, `_RUN_SOURCE=scheduled`
+   artifacts are ingested, and checked-in schema changes take effect).
 3. Adds new staging columns to `history_subsystem` when necessary.
 4. Inserts rows from previously unseen artifacts, deriving `run_date`,
    `build_id`, `run_timestamp`, `source_uri`, and `branch_name` from each object
@@ -328,3 +343,171 @@ artifact URI pattern. On every ingestion run, the pipeline:
 `source_uri`, so rerunning ingestion does not append the same artifact twice.
 The complete evolving metric-column inventory lives in
 [`subsystembenchmarks_schema.json`](subsystembenchmarks_schema.json).
+
+## Running on GKE GPU and TPU clusters
+
+Every benchmark group can also run on two fixed GKE targets using the Helm
+chart in [`helm_chart/`](helm_chart/) and the launcher script
+[`scripts/run-gke.sh`](scripts/run-gke.sh):
+
+- **GPU:** A3 Ultra nodes (`a3-ultragpu-8g`, 8 NVIDIA H200 per node).
+- **TPU:** `tpu7x` node pools (4 chips x 2 TensorCores = 8 devices per node,
+  topology `2x2x1` for one node and `2x2x2` for two).
+
+All cluster-specific values (context, project, region, zone, namespace, queue,
+service account, placement policy) are passed as flags rather than hard-coded
+in the repository.
+
+### Prerequisites
+
+1. **Tools:** `gcloud`, `kubectl`, `helm` (v3 or v4), and a local Python
+   environment that can list the group's cases
+   (`python3 -m gcsfs.tests.perf.subsystembenchmarks.run --list-cases`).
+2. **Cluster credentials:**
+
+   ```bash
+   gcloud container clusters get-credentials <cluster> \
+     --location <cluster-location> --project <cluster-project>
+   ```
+
+   Add `--dns-endpoint` only for clusters reached through their DNS endpoint
+   (for example from a private Cloud Build pool); some shared clusters reject
+   it with HTTP 431.
+
+3. **IAM & bucket access.** Pods authenticate through GKE Workload Identity
+   as the Kubernetes service account passed with `--service-account`
+   (required on TPU; on GPU it defaults to the namespace's `default` service
+   account). Grant that principal (for example
+   `principal://iam.googleapis.com/projects/<project-number>/locations/global/workloadIdentityPools/<project>.svc.id.goog/subject/ns/<namespace>/sa/<ksa>`)
+   bucket create/delete access in `<bucket-project>`, write access to
+   `--results-uri`, `roles/monitoring.viewer` in `<bucket-project>` (for
+   `--require-amplification`), and `roles/storage.objectViewer` on the model
+   weight buckets. Pods run `run.py --preflight` before executing any
+   benchmark case, failing fast with the exact resource if bucket create/delete
+   or model read access is missing.
+4. **GPU RDMA:** the namespace needs a DRA `ResourceClaimTemplate` for the
+   node's RDMA NICs (GKE creates `default-rdma` for node pools with
+   accelerator network profile `auto`; override with the
+   `gpu.rdmaClaimTemplate` chart value).
+
+5. **Source revision:** push the commit you want the pods to clone and pass it
+   (a SHA or a branch) with `--commit` (defaults to local `HEAD`).
+   `run-gke.sh` expands an abbreviated SHA and checks that pods can fetch the
+   commit from `--repo` before queueing anything.
+
+### Pod setup
+
+- **GPU:** pods use pod networking (Workload Identity) and get the node's
+  RDMA NICs through the DRA claim, without privilege. NCCL comes from the node
+  (`/usr/local/nvidia/lib64`, installed by GKE's `nccl-rdma-installer`) and
+  its gIB net and tuner plugins from the image (`/opt/gcp/nccl-plugins`), so
+  2-node collectives run over GPUDirect-RDMA (`NET/gIB/GDRDMA`). Pods tolerate
+  `nvidia.com/gpu` and `cloud.google.com/impending-node-termination` and use a
+  250Gi `/dev/shm`.
+- **TPU:** JobSet labels set `kueue.x-k8s.io/priority-class` (`medium`, `low`,
+  or `very-low`), pods set the matching `priorityClassName` (the cluster needs
+  a `PriorityClass` of that name) and `declared-duration-minutes` (`1` to
+  `180`, default `180`). Release names are at most 20 characters. A placement policy
+  for 2-node slices is optional (`--tpu-placement-policy`); clusters that
+  inject one need none. Lightning cases are rejected on TPU.
+- **Images** are pinned by digest in `helm_chart/values.yaml`; each pod exports
+  its image in `SSB_IMAGE`, and node 0 publishes the resolved packages
+  (including `torch`, `torch_tpu` and `libtpu`) with every result row.
+- The JobSet controller creates the headless Service used for the leader's DNS
+  name. Every Job has an `activeDeadlineSeconds` equal to the remaining
+  `--deadline-seconds`, so pods do not outlive an interrupted run.
+- On pod termination (uninstall, Kueue preemption, deadline) the launcher
+  sends SIGINT to the benchmark so it deletes its case bucket within the 120 s
+  grace period; partial results are not uploaded.
+
+### Launching with `run-gke.sh`
+
+`run-gke.sh` lists the group's cases with `--list-cases`, then installs every
+Helm release (a JobSet) up front so Kueue queues them together and admits each
+as capacity frees; long queue waits are expected on the shared clusters. It
+then waits for all of them until `--deadline-seconds`:
+
+- **GPU:** one release per node count (for example, 1-node for
+  `world_size <= 8` cases and 2-node for the 16-rank DCP cases). No Ready nodes
+  are needed up front; set `--queue-name` so Kueue manages the wait. Use
+  `--max-cases-per-release` to split a group when the namespace limits how
+  long a workload may run.
+- **TPU:** exact case IDs in batches sized so each release finishes within its
+  declared duration (`--duration`, the `declared-duration-minutes` label; the
+  queue suspends a workload that runs longer). Set `--duration` no higher than
+  your namespace's own time limit. A batch holds
+  `(--duration - 30) / budget` cases, where the per-case budget is 25 minutes
+  for `checkpointing/pytorch_load`, 30 for `checkpointing/pytorch_reshard`, and
+  15 otherwise (from measured tpu7x case times); override with
+  `--max-cases-per-release`.
+- An empty or unparsable case list fails the run. A release counts as failed
+  when its JobSet fails, its Kueue workload is deactivated, or the JobSet
+  disappears; the other releases continue. A queued (suspended) JobSet, and a
+  workload Kueue evicts and requeues (preemption, pods-ready timeout), are
+  waited on, never resubmitted.
+- **Bucket prefixes:** when `--bucket-prefix` is omitted, each release defaults
+  to `ssb-<gpu|tpu>-<8hex>`.
+
+```bash
+# Dry-run: print rendered helm install commands without scheduling pods
+cloudbuild/subsystembenchmarks/scripts/run-gke.sh \
+  --accelerator gpu \
+  --kube-context <gpu-kube-context> \
+  --project <bucket-project> \
+  --location <gpu-region> \
+  --zone <gpu-zone> \
+  --group checkpointing/pytorch_save \
+  --results-uri gs://<your-results-bucket>/subsystembenchmarks-manual \
+  --dry-run
+
+# Run a group on the GPU cluster through a Kueue LocalQueue
+cloudbuild/subsystembenchmarks/scripts/run-gke.sh \
+  --accelerator gpu \
+  --kube-context <gpu-kube-context> \
+  --queue-name <local-queue> \
+  --project <bucket-project> \
+  --location <gpu-region> \
+  --zone <gpu-zone> \
+  --group checkpointing/pytorch_save \
+  --bucket-type regional \
+  --results-uri gs://<your-results-bucket>/subsystembenchmarks-manual
+
+# Run a TPU checkpoint group
+cloudbuild/subsystembenchmarks/scripts/run-gke.sh \
+  --accelerator tpu \
+  --kube-context <tpu-kube-context> \
+  --service-account <kubernetes-service-account> \
+  --project <bucket-project> \
+  --location <tpu-region> \
+  --zone <tpu-zone> \
+  --group checkpointing/pytorch_reshard \
+  --bucket-type regional \
+  --results-uri gs://<your-results-bucket>/subsystembenchmarks-manual
+```
+
+Node 0 uploads `/results` (`results.json` and `results.csv`) whenever
+`results.csv` exists, using the BigQuery ingestion layout. Manual runs should
+upload under `subsystembenchmarks-manual/` (as above); only scheduled runs
+belong under the `subsystembenchmarks/` prefix that ingestion reads:
+
+```text
+<results-uri>/branch=<branch>/<YYYYMMDD>/<run-id>/<release>/<YYYYMMDD-HHMMSS>/
+```
+
+### Cleanup
+
+`run-gke.sh` uninstalls each release with `helm uninstall --cascade foreground
+--wait --timeout 10m`, so its JobSet, Jobs and pods are gone when the uninstall
+returns. It does so as each release completes or fails, and for every remaining
+release (concurrently) when `--deadline-seconds` passes (default `84600` s =
+23.5 h) or on `SIGINT`/`SIGTERM` (exit codes 130/143), printing the pod logs
+first; further signals do not interrupt that cleanup. Uninstall errors are
+logged, not hidden. Release records live in ConfigMaps (`HELM_DRIVER` defaults
+to `configmap`). After a hard kill, verify that no releases, JobSets, or
+temporary `ssb-<gpu|tpu>-*` buckets remain:
+
+```bash
+HELM_DRIVER=configmap helm list --kube-context <context> -n <namespace>
+kubectl --context <context> -n <namespace> get jobsets
+gcloud storage buckets list --project <bucket-project> --filter='name:ssb-*'
+```

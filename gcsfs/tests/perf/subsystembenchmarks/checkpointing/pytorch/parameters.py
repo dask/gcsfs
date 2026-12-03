@@ -1,12 +1,12 @@
 import dataclasses
 from typing import Optional
 
+from gcsfs.tests.perf.subsystembenchmarks._common import accelerator
 from gcsfs.tests.perf.subsystembenchmarks.checkpointing.configurator import (
     _BUCKET,
     CheckpointParameters,
     _model_id_slug,
 )
-from gcsfs.tests.perf.subsystembenchmarks.checkpointing.pytorch.device import run_device
 from gcsfs.tests.perf.subsystembenchmarks.checkpointing.pytorch.layout import (
     STRATEGY_MESH_DIMS,
     Layout,
@@ -18,6 +18,10 @@ __all__ = ["STRATEGY_MESH_DIMS", "PyTorchCheckpointParameters"]
 @dataclasses.dataclass
 class PyTorchCheckpointParameters(CheckpointParameters):
     """Parameters for a native PyTorch checkpoint benchmark case."""
+
+    # DCP cases wider than one node run across `ceil(world_size / devices_per_node)`
+    # nodes with --nodes; other groups are single-node only.
+    MULTI_NODE = True
 
     data_parallel_replicate_size: int = 1
     pipeline_parallel_size: int = 1
@@ -40,7 +44,7 @@ class PyTorchCheckpointParameters(CheckpointParameters):
         src = self.source_layout()
         cols.update(
             {
-                "device": run_device(),
+                "device": accelerator.device_kind(),
                 "data_parallel_replicate_size": self.data_parallel_replicate_size,
                 "pipeline_parallel_size": self.pipeline_parallel_size,
                 "expert_parallel_size": self.expert_parallel_size,
@@ -73,6 +77,10 @@ class PyTorchCheckpointParameters(CheckpointParameters):
 
     def max_world_size(self) -> int:
         return max(self.target_layout().world_size, self.source_layout().world_size)
+
+    def phase_world_sizes(self) -> tuple[int, ...]:
+        """World sizes of the launches this case makes (target, then source)."""
+        return (self.target_layout().world_size, self.source_layout().world_size)
 
     def benchmark_name(self):
         op = "load" if "read" in self.scenario else "save"

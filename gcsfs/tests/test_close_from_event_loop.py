@@ -69,6 +69,7 @@ def test_read_file_finalized_on_loop_thread_releases_mrd_pool(
 
 
 def test_write_file_finalized_on_loop_thread_flushes_and_finalizes(fake_fs, io_loop):
+    fake_fs.split_path.return_value = ("b", "test-key", None)
     zf = ZonalFile(
         gcsfs=fake_fs, path="gs://b/test-key", mode="wb", finalize_on_close=True
     )

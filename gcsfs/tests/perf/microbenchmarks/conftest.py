@@ -61,6 +61,47 @@ def rcu_rapid_write_kwargs(bucket_type: str | None) -> dict:
     return {}
 
 
+def parallel_upload_kwargs(params) -> dict:
+    """Filesystem kwargs for a case that sets ``parallel_upload``.
+
+    A case that leaves it unset gets none, so it follows the gcsfs default. A
+    Zonal bucket uses a parallel upload only for a finalized write, so the case
+    that turns the option on also finalizes there.
+    """
+    parallel_upload = getattr(params, "parallel_upload", None)
+    if parallel_upload is None:
+        return {}
+    kwargs = {"parallel_upload": parallel_upload}
+    if parallel_upload and getattr(params, "bucket_type", None) == "zonal":
+        kwargs["finalize_on_close"] = True
+    return kwargs
+
+
+def _record_parallel_upload(params, gcs) -> None:
+    """Note on an upload case whether its writes use parallel uploads.
+
+    Mirrors the routing in ``_pipe_file`` and ``_put_file``: the option must be
+    on, writes on the gRPC path (Zonal, ``*_rcu_z``) must finalize, and the file
+    must reach ``parallel_upload_threshold``.
+    """
+    if not hasattr(params, "parallel_upload"):
+        return
+    used = bool(getattr(gcs, "parallel_upload", False))
+    bucket_type = getattr(params, "bucket_type", None)
+    finalize_on_close = getattr(gcs, "finalize_on_close", None)
+    if bucket_type == "zonal":
+        # Zonal writes stay unfinalized unless finalize_on_close is True.
+        used = used and bool(finalize_on_close)
+    elif _is_rcu_z(bucket_type):
+        # RCU writes finalize unless finalize_on_close is False.
+        used = used and (finalize_on_close is None or bool(finalize_on_close))
+    threshold = getattr(gcs, "parallel_upload_threshold", None)
+    file_size = getattr(params, "file_size_bytes", None)
+    if isinstance(threshold, int) and isinstance(file_size, int):
+        used = used and file_size >= threshold
+    params.parallel_upload_used = used
+
+
 def get_round_file_paths(params, default_file_paths, round_num: int):
     """Return the file paths to read in ``round_num`` (rotates on ``*_rcu_cold``)."""
     round_paths = getattr(params, "round_file_paths", None)
@@ -260,8 +301,13 @@ def _benchmark_io_fixture_helper(
     extended_gcs_factory, params, prefix_tag, create_files=False, gcs_kwargs=None
 ):
     bucket_type = getattr(params, "bucket_type", None)
-    gcs_kwargs = {**(gcs_kwargs or {}), **rcu_rapid_write_kwargs(bucket_type)}
+    gcs_kwargs = {
+        **(gcs_kwargs or {}),
+        **rcu_rapid_write_kwargs(bucket_type),
+        **parallel_upload_kwargs(params),
+    }
     gcs = extended_gcs_factory(**gcs_kwargs)
+    _record_parallel_upload(params, gcs)
 
     rounds = getattr(params, "rounds", 1)
     prefix = f"{params.bucket_name}/{prefix_tag}-{uuid.uuid4()}"
@@ -421,8 +467,10 @@ def gcsfs_benchmark_cat_ranges(extended_gcs_factory, request):
 
 def _benchmark_put_fixture_helper(extended_gcs_factory, params, prefix_tag):
     gcs = extended_gcs_factory(
-        **rcu_rapid_write_kwargs(getattr(params, "bucket_type", None))
+        **rcu_rapid_write_kwargs(getattr(params, "bucket_type", None)),
+        **parallel_upload_kwargs(params),
     )
+    _record_parallel_upload(params, gcs)
 
     prefix = f"{params.bucket_name}/{prefix_tag}-{uuid.uuid4()}"
     file_paths = [f"{prefix}/file_{i}" for i in range(params.files)]
@@ -765,6 +813,9 @@ def publish_benchmark_extra_info(
     benchmark.extra_info["engine"] = getattr(params, "engine", "N/A")
     benchmark.extra_info["method"] = getattr(params, "method", "N/A")
     benchmark.extra_info["concurrency"] = getattr(params, "concurrency", "N/A")
+    benchmark.extra_info["parallel_upload"] = getattr(
+        params, "parallel_upload_used", "N/A"
+    )
 
     # run.py derives the CSV headers from the first benchmark's extra_info, so
     # every group has to declare the request-count columns even when it does

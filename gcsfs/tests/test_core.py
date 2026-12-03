@@ -5669,7 +5669,10 @@ def test_gcsfile_open_with_generation_pins_size_and_reads(cache_type):
     """GCSFile opened with generation= pins both f.size and f.read() across cache modes."""
     from urllib.parse import parse_qs, urlsplit
 
-    fs = GCSFileSystem(token="anon", skip_instance_cache=True)
+    # An http:// endpoint skips the gRPC bucket-layout lookup, which is not mocked.
+    fs = GCSFileSystem(
+        token="anon", endpoint_url="http://localhost:4443", skip_instance_cache=True
+    )
     path = "bucket/file.bin"
     versions = {"111": b"v1-10bytes", "222": b"v2-longer-live-payload"}
     overwritten_after_open = False
@@ -5723,7 +5726,10 @@ def test_cat_file_negative_offsets_with_pinned_generation_differing_live_size(
 
     from gcsfs.retry import HttpError
 
-    fs = GCSFileSystem(token="anon", skip_instance_cache=True)
+    # An http:// endpoint skips the gRPC bucket-layout lookup, which is not mocked.
+    fs = GCSFileSystem(
+        token="anon", endpoint_url="http://localhost:4443", skip_instance_cache=True
+    )
     fs.MIN_CHUNK_SIZE_FOR_CONCURRENCY = 4
     path = "bucket/file.bin"
     v1 = b"0123456789ab"  # 12 bytes

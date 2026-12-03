@@ -1,13 +1,21 @@
 import functools
 
 import torch.distributed.checkpoint as dcp
-from torch.distributed.checkpoint.fsspec_filesystem import FsspecReader, FsspecWriter
 
-from gcsfs.tests.perf.subsystembenchmarks.checkpointing._dist import run_split
-from gcsfs.tests.perf.subsystembenchmarks.checkpointing.driver import CheckpointResult
+from gcsfs.tests.perf.subsystembenchmarks._common import nodes
+from gcsfs.tests.perf.subsystembenchmarks.checkpointing._dist import (
+    cpu_main_path,
+    run_split,
+)
+from gcsfs.tests.perf.subsystembenchmarks.checkpointing.driver import (
+    CheckpointResult,
+    ResourceSnapshot,
+)
+from gcsfs.tests.perf.subsystembenchmarks.checkpointing.pytorch import common
 from gcsfs.tests.perf.subsystembenchmarks.checkpointing.pytorch.common import (
     DCPDriver,
     build_state,
+    import_fsspec_filesystem,
     rank_session,
     spawn_with_stats,
     timed,
@@ -22,12 +30,14 @@ from gcsfs.tests.perf.subsystembenchmarks.checkpointing.pytorch.planners import 
     RecordingLoadPlanner,
 )
 from gcsfs.tests.perf.subsystembenchmarks.checkpointing.pytorch.reference import (
-    load_weights,
+    load_shared_weights,
 )
 from gcsfs.tests.perf.subsystembenchmarks.checkpointing.pytorch.state import (
     assert_loaded_state,
     expected_bytes_requested,
 )
+
+FsspecReader, FsspecWriter = import_fsspec_filesystem()
 
 
 def _rank_save_source(rank, world_size, port, prefix, params, q, *, weights):
@@ -76,7 +86,17 @@ class PyTorchCheckpointReadDriver(DCPDriver):
     def setup(self, prefix, params):
         source = params.source_layout()
         self.prepare(params, source, params.target_layout())
-        weights = load_weights(params.model_id)
+        if not cpu_main_path():
+            common.run_worker(
+                "save_source",
+                prefix,
+                params,
+                world_size=source.world_size,
+                rdzv_id=f"{params.name}-setup",
+                node_group=nodes.NodeGroup.from_env(),
+            )
+            return
+        weights = load_shared_weights(params.model_id)
         try:
             run_split(
                 prefix,
@@ -88,7 +108,9 @@ class PyTorchCheckpointReadDriver(DCPDriver):
             weights.clear()
 
     def run(self, prefix, params):
-        weights = load_weights(params.model_id)
+        if not cpu_main_path():
+            return self._run_torchrun(prefix, params)
+        weights = load_shared_weights(params.model_id)
         ranks = None
 
         def _close() -> None:
@@ -117,10 +139,39 @@ class PyTorchCheckpointReadDriver(DCPDriver):
                     "dcp_read_bytes_fetched_total": total_fetched,
                     "dcp_read_bytes_fetched_per_rank_max": max(fetched),
                 },
+                bytes_transferred=total_fetched,
                 verify=_verify,
                 close=_close,
-                bytes_transferred=total_fetched,
             )
         except BaseException:
             _close()
             raise
+
+    def _run_torchrun(self, prefix, params):
+        node_group = nodes.NodeGroup.from_env()
+        data = common.run_worker(
+            "load",
+            prefix,
+            params,
+            world_size=params.target_layout().world_size,
+            rdzv_id=f"{params.name}-load",
+            node_group=node_group,
+            expect_result=True,
+        )
+        if data is None:
+            return CheckpointResult(durations=[])
+
+        stats = data["stats"]
+        fetched = [s["bytes_fetched"] for s in stats]
+        total_fetched = sum(fetched)
+        return CheckpointResult(
+            durations=data["durations"],
+            extra_columns={
+                "dcp_read_items_per_rank_max": max(s["read_items"] for s in stats),
+                "dcp_read_bytes_fetched_total": total_fetched,
+                "dcp_read_bytes_fetched_per_rank_max": max(fetched),
+            },
+            bytes_transferred=total_fetched,
+            window=tuple(data["window"]),
+            resource_metrics=ResourceSnapshot(**data["resource_metrics"]),
+        )

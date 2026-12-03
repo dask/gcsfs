@@ -28,6 +28,27 @@ def make_params(model_id: str = "m", **fields):
     return PyTorchCheckpointParameters(model_id=model_id, **{**defaults, **fields})
 
 
+# Driver code paths on this CPU host: main's mp.spawn path, or the torchrun path
+# that GPU/TPU and multi-node runs take (forced here with CPU ranks).
+PATHS = ("mp_spawn", "torchrun")
+
+
+def select_path(monkeypatch, path: str) -> None:
+    import pytest
+
+    from gcsfs.tests.perf.subsystembenchmarks._common import launcher
+
+    if path == "torchrun":
+        monkeypatch.setattr(launcher, "use_torchrun", lambda *a, **k: True)
+        return
+    for name in ("run_torchrun", "run_subprocess"):
+        monkeypatch.setattr(
+            launcher,
+            name,
+            lambda *a, _n=name, **k: pytest.fail(f"CPU main path called {_n}"),
+        )
+
+
 def tiny_model_dir(
     tmp_path, kind: str = "llama", num_layers: int = 8, num_experts: int = 16
 ) -> str:
@@ -64,3 +85,66 @@ def tiny_model_dir(
     model = AutoModelForCausalLM.from_config(cfg, dtype=torch.float32)
     model.save_pretrained(tmp_path)
     return str(tmp_path)
+
+
+def _rank_entry(target_fn, rank, world_size, port, prefix, params, q, err_q):
+    import traceback
+
+    try:
+        target_fn(rank, world_size, port, prefix, params, q)
+    except BaseException as exc:
+        err_q.put((rank, type(exc).__name__, str(exc), traceback.format_exc()))
+        raise
+
+
+def run_test_ranks(prefix, params, target_fn, world_size: int) -> None:
+    """Run ``target_fn`` across ``world_size`` spawned CPU test processes."""
+    import multiprocessing as mp
+    import queue
+
+    from gcsfs.tests.perf.subsystembenchmarks.checkpointing._dist import (
+        find_free_port,
+    )
+
+    ctx = mp.get_context("spawn")
+    port = find_free_port()
+    q = ctx.Queue()
+    err_q = ctx.Queue()
+    procs = [
+        ctx.Process(
+            target=_rank_entry,
+            args=(target_fn, rank, world_size, port, prefix, params, q, err_q),
+        )
+        for rank in range(world_size)
+    ]
+    for p in procs:
+        p.start()
+    try:
+        for p in procs:
+            p.join()
+    except BaseException:
+        for p in procs:
+            if p.is_alive():
+                p.terminate()
+        for p in procs:
+            p.join(timeout=5)
+        raise
+
+    errors = []
+    while True:
+        try:
+            errors.append(err_q.get_nowait())
+        except queue.Empty:
+            break
+    if errors:
+        errors.sort(key=lambda item: item[0])
+        details = "\n\n".join(
+            f"rank {rank} raised {exc_type}: {exc_msg}\n{tb}"
+            for rank, exc_type, exc_msg, tb in errors
+        )
+        raise RuntimeError(details)
+    failed = [p for p in procs if p.exitcode != 0]
+    if failed:
+        raise RuntimeError(
+            f"test ranks exited non-zero: {[p.exitcode for p in failed]}"
+        )
