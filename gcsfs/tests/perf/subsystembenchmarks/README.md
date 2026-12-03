@@ -301,7 +301,7 @@ When running a multi-node job (`--nodes` > 1 or inherited `GCSFS_SUBSYSTEM_NODES
 | `GCSFS_SUBSYSTEM_ACCELERATOR_MODEL` | Accelerator model label for reporting metadata (for example `NVIDIA H200` or `tpu7x`); defaults to the device kind, and CPU runs report `none`. |
 | `GCSFS_SUBSYSTEM_TPU_SLICE_TOPOLOGY` | TPU slice topology for multi-node TPU `torchrun` launches (forwarded to `TORCH_TPU_TOPOLOGY`). |
 | `GCSFS_SUBSYSTEM_TPU_SLICE_ADDRESSES` | Comma-separated TPU slicebuilder addresses for multi-node TPU `torchrun` launches (forwarded to `TORCH_TPU_SLICEBUILDER_ADDRESSES`). |
-| `GLOO_SOCKET_IFNAME`, `NCCL_SOCKET_IFNAME`, `NCCL_SOCKET_FAMILY` | Network interface/family passed through to multi-node children; required on dual-stack hosts (e.g. `eth0` and `AF_INET`, set by the GKE chart) so gloo/NCCL do not bind an unroutable pod IPv6 address. |
+| `GLOO_SOCKET_IFNAME`, `NCCL_SOCKET_IFNAME`, `NCCL_SOCKET_FAMILY` | Network interface/family passed through to multi-node children; required on dual-stack hosts so gloo does not bind an unroutable pod IPv6 address (the GKE chart sets `GLOO_SOCKET_IFNAME=eth0`; NCCL's gIB plugin picks `eth0` for its out-of-band traffic). |
 
 ### RCU bucket types
 
