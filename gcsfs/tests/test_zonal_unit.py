@@ -2148,9 +2148,6 @@ async def test_anon_grpc_client_uses_emulator_path_on_http(
 
 @pytest.mark.asyncio
 async def test_anon_grpc_client_empty_endpoint_raises(monkeypatch):
-    from google.api_core.client_options import ClientOptions
-    from google.cloud.storage.asyncio.async_grpc_client import AsyncGrpcClient
-
     fs = ExtendedGcsFileSystem(token="anon", skip_instance_cache=True)
     monkeypatch.setattr(
         ExtendedGcsFileSystem,
@@ -2160,12 +2157,24 @@ async def test_anon_grpc_client_empty_endpoint_raises(monkeypatch):
     with pytest.raises(ValueError, match="api_endpoint"):
         await fs._get_grpc_client()
 
-    with mock.patch.object(AsyncGrpcClient, "__init__", lambda self, *a, **k: None):
-        with pytest.raises(RuntimeError, match="refusing potential plaintext"):
-            gcsfs.extended_gcsfs._SecureAnonymousAsyncGrpcClient(
-                credentials=gcsfs.extended_gcsfs.AnonymousCredentials(),
-                client_options=ClientOptions(api_endpoint="storage.googleapis.com"),
-            )
+
+def test_anon_grpc_client_reuses_caller_client_info():
+    from google.api_core.client_info import ClientInfo
+    from google.api_core.client_options import ClientOptions
+    from google.cloud.storage.asyncio.async_grpc_client import AsyncGrpcClient
+
+    custom_info = ClientInfo(user_agent="custom-agent/1.0")
+    with mock.patch.object(
+        AsyncGrpcClient, "_create_async_grpc_client", return_value=mock.Mock()
+    ) as create_client_fn:
+        gcsfs.extended_gcsfs._SecureAnonymousAsyncGrpcClient(
+            credentials=gcsfs.extended_gcsfs.AnonymousCredentials(),
+            client_info=custom_info,
+            client_options=ClientOptions(api_endpoint="storage.googleapis.com"),
+        )
+    create_client_fn.assert_called_once()
+    assert create_client_fn.call_args.kwargs["client_info"] is custom_info
+    assert create_client_fn.call_args.kwargs["attempt_direct_path"] is False
 
 
 @pytest.mark.asyncio

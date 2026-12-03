@@ -635,7 +635,7 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
             if (
                 self._use_client_cert
                 and "connector" not in kwargs
-                and self._location.startswith("https://")
+                and self._location.lower().startswith("https://")
             ):
                 # Loading the cert yields to the event loop, so concurrent
                 # callers share one load and then the session it creates.

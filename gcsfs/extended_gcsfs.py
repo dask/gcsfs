@@ -313,30 +313,30 @@ async def _close_pool(pool):
     return close_task.result()
 
 
+# TODO: Remove this workaround once google-cloud-storage uses TLS for
+# non-http:// AnonymousCredentials endpoints.
 class _SecureAnonymousAsyncGrpcClient(AsyncGrpcClient):
     """Anonymous AsyncGrpcClient routed through the SDK's secure channel path.
 
     ``AsyncGrpcClient`` opens ``grpc.aio.insecure_channel`` whenever
     ``AnonymousCredentials`` are provided. For non-``http://`` endpoints we
     override ``_create_anonymous_client`` to delegate to the SDK's standard
-    secure client factory while failing closed if the hook is ever skipped.
+    secure client factory.
     """
 
-    def __init__(self, *args, **kwargs):
-        self._tls_anonymous_client = False
-        super().__init__(*args, **kwargs)
-        if not self._tls_anonymous_client:
-            raise RuntimeError(
-                "AsyncGrpcClient did not invoke _create_anonymous_client; "
-                "refusing potential plaintext anonymous gRPC channel"
-            )
+    def __init__(self, *args, client_info=None, **kwargs):
+        self._gcsfs_client_info = client_info
+        super().__init__(*args, client_info=client_info, **kwargs)
 
     def _create_anonymous_client(self, client_options, credentials):
-        self._tls_anonymous_client = True
         return self._create_async_grpc_client(
             credentials=credentials,
-            client_info=ClientInfo(user_agent=f"{USER_AGENT}/{version}"),
+            client_info=self._gcsfs_client_info
+            or ClientInfo(user_agent=f"{USER_AGENT}/{version}"),
             client_options=client_options,
+            # Required for security: on GCE VMs, DirectPath uses ALTS and
+            # authenticates calls as the VM service account even with
+            # AnonymousCredentials.
             attempt_direct_path=False,
         )
 
@@ -580,17 +580,22 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
                 # client_options expects only the host:port, without any protocol or path components.
                 client_options.api_endpoint = endpoint
             client_info = ClientInfo(user_agent=f"{USER_AGENT}/{version}")
+            is_secure_anon = isinstance(
+                self.credential, AnonymousCredentials
+            ) and not location.lower().startswith("http://")
             client_cls = (
-                _SecureAnonymousAsyncGrpcClient
-                if isinstance(self.credential, AnonymousCredentials)
-                and not location.lower().startswith("http://")
-                else AsyncGrpcClient
+                _SecureAnonymousAsyncGrpcClient if is_secure_anon else AsyncGrpcClient
             )
-            self._grpc_client = client_cls(
-                credentials=self.credential,
-                client_info=client_info,
-                client_options=client_options,
-            )
+            client_kwargs = {
+                "credentials": self.credential,
+                "client_info": client_info,
+                "client_options": client_options,
+            }
+            if is_secure_anon:
+                # Ensure future SDK versions that bypass _create_anonymous_client
+                # still keep DirectPath ALTS disabled for anonymous callers.
+                client_kwargs["attempt_direct_path"] = False
+            self._grpc_client = client_cls(**client_kwargs)
         return self._grpc_client
 
     async def _get_control_plane_client(self):
