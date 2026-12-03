@@ -184,6 +184,8 @@ spec:
                 value: {{ .Values.zone | quote }}
               - name: SSB_MODEL_ID
                 value: {{ .Values.modelId | quote }}
+              - name: SSB_PARALLEL_UPLOAD
+                value: {{ .Values.parallelUpload | quote }}
               - name: SSB_RESULTS_URI
                 value: {{ .Values.resultsUri | quote }}
               - name: SSB_RESULTS_BRANCH

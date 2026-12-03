@@ -29,6 +29,7 @@ Optional:
   --sweep-axes AXES         Whitespace-separated sweep axes
   --bucket-type TYPE        Storage tier (default: regional)
   --model-id ID             Override model ID
+  --parallel-upload BOOL    Turn gcsfs parallel upload on (true) or off (false) for the run
   --bucket-prefix PREFIX    Override temporary per-case bucket prefix
   --repo URL                Git repo URL cloned by pods (default: origin HTTPS URL)
   --commit SHA              Commit SHA or branch cloned by pods (default: HEAD); must be
@@ -71,6 +72,7 @@ FILTER=""
 SWEEP_AXES=""
 BUCKET_TYPE="regional"
 MODEL_ID=""
+PARALLEL_UPLOAD=""
 BUCKET_PREFIX=""
 GCSFS_REPO=""
 GCSFS_COMMIT=""
@@ -129,6 +131,7 @@ while [[ $# -gt 0 ]]; do
     --sweep-axes) require_arg "$1" "$#"; SWEEP_AXES="$2"; shift 2 ;;
     --bucket-type) require_arg "$1" "$#"; BUCKET_TYPE="$2"; shift 2 ;;
     --model-id) require_arg "$1" "$#"; MODEL_ID="$2"; shift 2 ;;
+    --parallel-upload) require_arg "$1" "$#"; PARALLEL_UPLOAD="$2"; shift 2 ;;
     --bucket-prefix) require_arg "$1" "$#"; BUCKET_PREFIX="$2"; shift 2 ;;
     --repo) require_arg "$1" "$#"; GCSFS_REPO="$2"; shift 2 ;;
     --commit) require_arg "$1" "$#"; GCSFS_COMMIT="$2"; shift 2 ;;
@@ -302,6 +305,10 @@ fi
 if [[ -n "$MODEL_ID" ]]; then
   LIST_ARGS+=(--model-id "$MODEL_ID")
 fi
+# The switch changes which cases a run builds, so the plan needs it too.
+if [[ -n "$PARALLEL_UPLOAD" ]]; then
+  LIST_ARGS+=(--parallel-upload "$PARALLEL_UPLOAD")
+fi
 
 CASES_JSON=$(cd "$REPO_ROOT" && PYTHONPATH="${REPO_ROOT}${PYTHONPATH:+:${PYTHONPATH}}" "$PY" "${LIST_ARGS[@]}") || {
   echo "ERROR: listing cases for group=${GROUP} failed" >&2
@@ -365,6 +372,7 @@ build_helm_cmd() {
     --set-string "bucketType=$(helm_escape "${BUCKET_TYPE}")"
     --set-string "zone=$(helm_escape "${ZONE}")"
     --set-string "modelId=$(helm_escape "${MODEL_ID}")"
+    --set-string "parallelUpload=$(helm_escape "${PARALLEL_UPLOAD}")"
     --set-string "resultsUri=$(helm_escape "${RESULTS_URI}")"
     --set-string "resultsBranch=$(helm_escape "${BRANCH}")"
     --set-string "runId=$(helm_escape "${RUN_ID}")"

@@ -355,6 +355,21 @@ def test_chart_plumbs_labels_namespace_and_run_values():
     assert env["SSB_REQUIRE_AMPLIFICATION"] == "1"
 
 
+@needs_helm
+@pytest.mark.parametrize(
+    ("args", "expected"),
+    [
+        ((), ""),
+        (("--set-string", "parallelUpload=true"), "true"),
+        # A YAML boolean false is falsy in templates; it must still reach the pod.
+        (("--set", "parallelUpload=false"), "false"),
+    ],
+)
+def test_chart_passes_parallel_upload_switch_to_pods(args, expected):
+    docs = _render_ok("ssb-pl-1n-abcd", *args)
+    assert _env(docs)["SSB_PARALLEL_UPLOAD"] == expected
+
+
 def test_chart_defaults_to_upstream_gcsfs_repo():
     values = yaml.safe_load(open(os.path.join(_CHART_DIR, "values.yaml")))
     assert values["gcsfsRepo"] == "https://github.com/fsspec/gcsfs.git"
@@ -569,6 +584,47 @@ def test_launcher_rejects_unknown_accelerator(tmp_path):
     proc = subprocess.run(["bash", _LAUNCHER], env=env, capture_output=True, text=True)
     assert proc.returncode == 1
     assert "must be gpu or tpu" in proc.stderr
+
+
+def _launcher_run_args(**pod_env):
+    """Returns the run.py arguments the launcher builds from the pod env.
+
+    The rest of the launcher needs a pod (venv, checkout, pip), so this runs
+    only the part that assembles RUN_ARGS.
+    """
+    text = open(_LAUNCHER).read()
+    block = text[text.index("RUN_ARGS=(\n") : text.index("RUN_RC=0\n")]
+    proc = subprocess.run(
+        ["bash", "-c", f'set -euo pipefail\n{block}printf "%s\\n" "${{RUN_ARGS[@]}}"'],
+        env=dict(
+            PATH=os.environ["PATH"],
+            DEVICE_FLAG="cuda",
+            SSB_GROUP="checkpointing/pytorch_lightning",
+            SSB_BUCKET_PREFIX="ssb-gpu-abcd1234",
+            SSB_PROJECT="my-project",
+            SSB_LOCATION="us-central1",
+            **pod_env,
+        ),
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    return proc.stdout.splitlines()
+
+
+@pytest.mark.parametrize(
+    ("switch", "passed"),
+    [
+        # The chart always sets the env var; empty must not reach run.py.
+        ("", []),
+        ("true", ["true"]),
+    ],
+)
+def test_launcher_passes_parallel_upload_switch_to_run_py(switch, passed):
+    args = _launcher_run_args(SSB_PARALLEL_UPLOAD=switch)
+    assert [
+        args[i + 1] for i, arg in enumerate(args) if arg == "--parallel-upload"
+    ] == passed
 
 
 def test_launcher_has_no_probe_or_fallback_paths():
@@ -941,6 +997,32 @@ def test_run_gke_forwards_service_account_for_gpu(tmp_path):
     assert proc.returncode == 0, proc.stdout + proc.stderr
     ((_, values),) = _dry_run_releases(proc.stdout)
     assert values["serviceAccount"] == "bench-ksa"
+
+
+@pytest.mark.parametrize(
+    ("extra", "value", "listed"),
+    [
+        ([], "", []),
+        (["--parallel-upload", "true"], "true", ["true"]),
+    ],
+)
+def test_run_gke_passes_parallel_upload_switch_to_listing_and_pods(
+    tmp_path, extra, value, listed
+):
+    """The switch changes the case list, so the plan is listed with it too."""
+    proc, _ = _run_gke(
+        tmp_path,
+        [*_GPU_ARGS, "--group", "checkpointing/pytorch_lightning", "--dry-run", *extra],
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    ((_, values),) = _dry_run_releases(proc.stdout)
+    assert values["parallelUpload"] == value
+    list_args = (tmp_path / "state" / "list_args.txt").read_text().split()
+    assert [
+        list_args[i + 1]
+        for i, arg in enumerate(list_args)
+        if arg == "--parallel-upload"
+    ] == listed
 
 
 def _git_out(*args):
