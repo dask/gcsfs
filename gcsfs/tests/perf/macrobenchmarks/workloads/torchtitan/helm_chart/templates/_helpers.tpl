@@ -1,15 +1,21 @@
 {{- define "torchtitan.validate" -}}
-{{- $useDra := not (empty .Values.gpu.rdmaClaimTemplate) -}}
-{{- if and $useDra (not (empty .Values.network.gibVersion)) -}}
-  {{- fail "gpu.rdmaClaimTemplate and network.gibVersion cannot both be set; clear gpu.rdmaClaimTemplate=\"\" for legacy gIB" -}}
+{{- $acc := toString .Values.accelerator -}}
+{{- if not (has $acc (list "gpu" "tpu")) -}}
+  {{- fail (printf "accelerator must be 'gpu' or 'tpu', got %q" $acc) -}}
 {{- end -}}
-{{- if and $useDra .Values.network.hostNetwork -}}
-  {{- fail "network.hostNetwork=true pods cannot claim the DRA RDMA devices. Set network.hostNetwork=false, or clear gpu.rdmaClaimTemplate=\"\" for legacy gIB" -}}
-{{- end -}}
-{{- $ranks := int .Values.workload.ranksPerNode -}}
-{{- $gpusPerNode := int .Values.gpu.gpusPerNode -}}
-{{- if and .Values.kueueQueue (gt (int .Values.workload.nodes) 1) (lt $ranks $gpusPerNode) -}}
-  {{- fail (printf "kueueQueue with workload.nodes > 1 needs full nodes (workload.ranksPerNode=%d is below gpu.gpusPerNode=%d). Kueue topology-aware scheduling packs partial-node pods onto one host and ignores pod anti-affinity" $ranks $gpusPerNode) -}}
+{{- if eq $acc "gpu" -}}
+  {{- $useDra := not (empty .Values.gpu.rdmaClaimTemplate) -}}
+  {{- if and $useDra (not (empty .Values.network.gibVersion)) -}}
+    {{- fail "gpu.rdmaClaimTemplate and network.gibVersion cannot both be set; clear gpu.rdmaClaimTemplate=\"\" for legacy gIB" -}}
+  {{- end -}}
+  {{- if and $useDra .Values.network.hostNetwork -}}
+    {{- fail "network.hostNetwork=true pods cannot claim the DRA RDMA devices. Set network.hostNetwork=false, or clear gpu.rdmaClaimTemplate=\"\" for legacy gIB" -}}
+  {{- end -}}
+  {{- $ranks := int .Values.workload.ranksPerNode -}}
+  {{- $gpusPerNode := int .Values.gpu.gpusPerNode -}}
+  {{- if and .Values.kueueQueue (gt (int .Values.workload.nodes) 1) (lt $ranks $gpusPerNode) -}}
+    {{- fail (printf "kueueQueue with workload.nodes > 1 needs full nodes (workload.ranksPerNode=%d is below gpu.gpusPerNode=%d). Kueue topology-aware scheduling packs partial-node pods onto one host and ignores pod anti-affinity" $ranks $gpusPerNode) -}}
+  {{- end -}}
 {{- end -}}
 {{- $nodeSelector := .Values.nodeSelector | default dict -}}
 {{- $zoneKey := "topology.kubernetes.io/zone" -}}
@@ -17,6 +23,49 @@
   {{- if ne (toString (index $nodeSelector $zoneKey)) (toString .Values.zone) -}}
     {{- fail (printf "zone=%q conflicts with nodeSelector %s=%q" (toString .Values.zone) $zoneKey (toString (index $nodeSelector $zoneKey))) -}}
   {{- end -}}
+{{- end -}}
+{{- if eq $acc "tpu" -}}
+  {{- if gt (len .Release.Name) 20 -}}
+    {{- fail (printf "TPU JobSet release name must be <= 20 characters (got %d: %q)" (len .Release.Name) .Release.Name) -}}
+  {{- end -}}
+  {{- if not .Values.serviceAccount -}}
+    {{- fail "serviceAccount must be set when accelerator=tpu" -}}
+  {{- end -}}
+  {{- $ranks := int .Values.workload.ranksPerNode -}}
+  {{- $chips := int .Values.tpu.chipsPerNode -}}
+  {{- if or (lt $chips 1) (not (has (toString $ranks) (list (toString $chips) (toString (mul 2 $chips))))) -}}
+    {{- fail (printf "TPU workload.ranksPerNode must equal tpu.chipsPerNode or 2x it (one rank per chip or per TensorCore), got ranksPerNode=%d chipsPerNode=%d" $ranks $chips) -}}
+  {{- end -}}
+  {{- if .Values.network.gibVersion -}}
+    {{- fail "network.gibVersion is only supported when accelerator=gpu" -}}
+  {{- end -}}
+  {{- $prio := toString .Values.tpu.priority -}}
+  {{- if not (has $prio (list "medium" "low" "very-low")) -}}
+    {{- fail (printf "tpu.priority must be one of medium, low, very-low (got %q)" $prio) -}}
+  {{- end -}}
+  {{- $duration := int .Values.tpu.durationMinutes -}}
+  {{- if or (lt $duration 1) (gt $duration 180) -}}
+    {{- fail (printf "tpu.durationMinutes must be in [1, 180] (the TPU queue limit), got %v" .Values.tpu.durationMinutes) -}}
+  {{- end -}}
+  {{- if not (index .Values.tpu.topology (toString (int .Values.workload.nodes))) -}}
+    {{- fail (printf "no tpu.topology entry configured for workload.nodes=%v" .Values.workload.nodes) -}}
+  {{- end -}}
+{{- end -}}
+{{- end -}}
+
+{{- define "torchtitan.tpuTopology" -}}
+{{- index .Values.tpu.topology (toString (int .Values.workload.nodes)) -}}
+{{- end -}}
+
+{{/* TorchTPU slice hint: chip topology dims, plus TensorCores per chip when ranks run per core (2x2x4 with 8 ranks on 4 chips -> 2,2,4,2). Validation guarantees ranksPerNode is chipsPerNode or 2x it. */}}
+{{- define "torchtitan.tpuTopologyHint" -}}
+{{- $dims := include "torchtitan.tpuTopology" . | replace "x" "," -}}
+{{- $ranks := int .Values.workload.ranksPerNode -}}
+{{- $chips := int .Values.tpu.chipsPerNode -}}
+{{- if gt $ranks $chips -}}
+  {{- printf "%s,%d" $dims (div $ranks $chips) -}}
+{{- else -}}
+  {{- $dims -}}
 {{- end -}}
 {{- end -}}
 

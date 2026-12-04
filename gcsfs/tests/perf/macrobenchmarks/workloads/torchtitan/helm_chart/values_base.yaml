@@ -1,7 +1,8 @@
+accelerator: gpu
 # Optional Kueue LocalQueue label (kueue.x-k8s.io/queue-name).
 kueueQueue: ""
-# Kubernetes service account the pods run as (Workload Identity). Empty uses
-# the namespace's default service account.
+# Kubernetes service account the pods run as (Workload Identity). Required when
+# accelerator=tpu. On GPU, empty uses the namespace's default service account.
 serviceAccount: ""
 # Optional GCP zone to pin pods (topology.kubernetes.io/zone) for zonal or cache buckets.
 zone: ""
@@ -10,6 +11,7 @@ activeDeadlineSeconds: 14400
 
 image:
   gpu: "nvcr.io/nvidia/pytorch:26.08-py3@sha256:3becd068f49bd2ad38f90db5f9a4803019a76933a24e63d821376c44e7a9200a"
+  tpu: "us-docker.pkg.dev/ml-oss-artifacts-published/torch-tpu-public-release-container/torch-tpu:0.3.0-rc1@sha256:e38ffa89c52abe12757301a755a2e881bba74793f84a7cd670a0d96e25607ecc"
 
 gpu:
   # GPUs per node. With kueueQueue, multi-node runs must use full nodes
@@ -20,6 +22,23 @@ gpu:
   # networking, preserving Workload Identity). Set to "" to disable DRA, for
   # example when opting into legacy network.gibVersion on older clusters.
   rdmaClaimTemplate: "default-rdma"
+
+tpu:
+  accelerator: "tpu7x"
+  chipsPerNode: 4
+  priority: "low"
+  durationMinutes: 180
+  # Optional for multi-node releases. Leave empty when the cluster injects one.
+  multiNodePlacementPolicy: ""
+  # google-pytorch/torchtitan repo cloned at pod start when the image does not
+  # already bundle torchtitan.experiments.tpu.
+  torchtitanRepo: "https://github.com/google-pytorch/torchtitan.git"
+  torchtitanRef: "main"
+  topology:
+    "1": "2x2x1"
+    "2": "2x2x2"
+    "4": "2x2x4"
+    "8": "2x4x4"
 
 network:
   # Set true only with legacy gibVersion on clusters without DRA.
@@ -33,7 +52,7 @@ network:
   gibVersion: ""
   masterPort: "29500"
 
-# Optional extra nodeSelector entries merged with the zone selector.
+# Optional extra nodeSelector entries merged with accelerator/zone selectors.
 nodeSelector: {}
 
 gcsfs:
@@ -45,10 +64,10 @@ gcsfs:
   ckptLoadPath: ""
 
 workload:
-  # Optional container image override. Empty uses image.gpu.
+  # Optional container image override. Empty uses image.gpu or image.tpu.
   image: ""
   nodes: 2
-  # 8 H200 GPUs per a3-ultragpu-8g node.
+  # 8 H200 GPUs per a3-ultragpu-8g node, or 4 tpu7x chips x 2 TensorCores per node.
   ranksPerNode: 8
   singlePodPerNode: true
   # /dev/shm size (in-memory emptyDir).
@@ -67,8 +86,9 @@ workload:
   # needs a vocab-2048 tokenizer such as TorchTitan's tests/assets/tokenizer).
   modelFlavor: "70B"
   seqLen: "2048"
-  # TorchTitan attention backend. Empty uses the recipe default "flex"
-  # (upstream's "varlen" needs FlashAttention 3).
+  # TorchTitan attention backend. Empty uses the recipe default: "flex" on GPU
+  # (upstream's "varlen" needs FlashAttention 3) and "sdpa" on TPU
+  # (SplashAttention on 70B).
   attnBackend: ""
 
   steps: 50
@@ -83,13 +103,13 @@ workload:
   # Rows kept per rank by Grain's streaming window shuffle.
   shuffleBufferSize: 1000
 
-  # Upstream pytorch/torchtitan main tracks PyTorch nightly, so torch and
-  # torchao are installed from this index over the image's build.
+  # GPU only: upstream pytorch/torchtitan main tracks PyTorch nightly, so torch
+  # and torchao are installed from this index over the GPU image's build.
   torchNightlyIndex: "https://download.pytorch.org/whl/nightly/cu132"
 
-  # Parallelism and checkpointing strategy. Empty uses the recipe default
-  # "model_parallel_sharded".
-  #   - "fsdp_sharded": 1D FSDP2 + sharded DCP
+  # Parallelism and checkpointing strategy. Empty uses the recipe default:
+  # "model_parallel_sharded" on GPU and "fsdp_sharded" (SimpleFSDP) on TPU.
+  #   - "fsdp_sharded": 1D FSDP2 (GPU) or SimpleFSDP (TPU) + sharded DCP
   #   - "model_parallel_sharded": Up to 5D parallelism (PP + HSDP + CP + TP) + sharded DCP
   #     WORLD_SIZE = pipelineParallelSize * dpReplicateSize * dataParallelSize * contextParallelSize * tensorParallelSize
   trainingStrategy: ""

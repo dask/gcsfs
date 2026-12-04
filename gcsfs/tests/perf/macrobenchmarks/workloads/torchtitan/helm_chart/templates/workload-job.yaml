@@ -1,12 +1,20 @@
 {{- include "torchtitan.validate" . -}}
+{{- $acc := toString .Values.accelerator -}}
 {{- $nodes := int .Values.workload.nodes -}}
 {{- $ranksPerNode := int .Values.workload.ranksPerNode -}}
 {{- $worldSize := mul $nodes $ranksPerNode -}}
-{{- $useDra := not (empty .Values.gpu.rdmaClaimTemplate) -}}
-{{- $useGib := not (empty .Values.network.gibVersion) -}}
+{{- $useDra := and (eq $acc "gpu") (not (empty .Values.gpu.rdmaClaimTemplate)) -}}
+{{- $useGib := and (eq $acc "gpu") (not (empty .Values.network.gibVersion)) -}}
 {{- $spreadPods := and .Values.workload.singlePodPerNode (gt $nodes 1) -}}
 {{- $deadline := int (.Values.activeDeadlineSeconds | default 0) -}}
 {{- $nodeSelector := deepCopy (.Values.nodeSelector | default dict) -}}
+{{- if eq $acc "tpu" }}
+{{- $_ := set $nodeSelector "cloud.google.com/gke-tpu-accelerator" (toString .Values.tpu.accelerator) -}}
+{{- $_ := set $nodeSelector "cloud.google.com/gke-tpu-topology" (include "torchtitan.tpuTopology" .) -}}
+{{- if and (gt $nodes 1) .Values.tpu.multiNodePlacementPolicy }}
+{{- $_ := set $nodeSelector "cloud.google.com/placement-policy-name" (toString .Values.tpu.multiNodePlacementPolicy) -}}
+{{- end }}
+{{- end }}
 {{- with .Values.zone }}
 {{- $_ := set $nodeSelector "topology.kubernetes.io/zone" (toString .) -}}
 {{- end }}
@@ -16,9 +24,14 @@ kind: JobSet
 metadata:
   name: {{ .Release.Name | quote }}
   namespace: {{ .Release.Namespace | quote }}
-  {{- if .Values.kueueQueue }}
+  {{- if or (eq $acc "tpu") .Values.kueueQueue }}
   labels:
+    {{- if .Values.kueueQueue }}
     kueue.x-k8s.io/queue-name: {{ .Values.kueueQueue | quote }}
+    {{- end }}
+    {{- if eq $acc "tpu" }}
+    kueue.x-k8s.io/priority-class: {{ .Values.tpu.priority | quote }}
+    {{- end }}
   {{- end }}
 spec:
   # The JobSet controller creates the headless Service and sets each pod's
@@ -40,9 +53,13 @@ spec:
         ttlSecondsAfterFinished: 43200
         template:
           metadata:
+            {{- if eq $acc "tpu" }}
+            labels:
+              declared-duration-minutes: {{ .Values.tpu.durationMinutes | toString | quote }}
+            {{- end }}
             annotations:
               kubectl.kubernetes.io/default-container: workload
-              {{- if .Values.kueueQueue }}
+              {{- if and (eq $acc "gpu") .Values.kueueQueue }}
               kueue.x-k8s.io/podset-preferred-topology: kubernetes.io/hostname
               {{- end }}
           spec:
@@ -56,7 +73,10 @@ spec:
             {{- if .Values.network.createHeadlessService }}
             subdomain: {{ .Release.Name | quote }}
             {{- end }}
-            {{- if $useDra }}
+            {{- if eq $acc "tpu" }}
+            # Match the Kueue priority label; otherwise the cluster default applies.
+            priorityClassName: {{ .Values.tpu.priority | quote }}
+            {{- else if $useDra }}
             # Pod networking keeps Workload Identity. RDMA NICs come from DRA;
             # NCCL and its gIB net plugin come from the node and image.
             resourceClaims:
@@ -79,12 +99,18 @@ spec:
                       jobset.sigs.k8s.io/jobset-name: {{ .Release.Name | quote }}
             {{- end }}
             tolerations:
+            {{- if eq $acc "tpu" }}
+            - key: "google.com/tpu"
+              operator: "Exists"
+              effect: "NoSchedule"
+            {{- else }}
             - key: "nvidia.com/gpu"
               operator: "Exists"
             - key: "cloud.google.com/impending-node-termination"
               operator: "Exists"
             - key: "components.gke.io/gke-managed-components"
               operator: "Exists"
+            {{- end }}
             {{- if $useGib }}
             initContainers:
             - name: nccl-plugin-installer
@@ -128,13 +154,15 @@ spec:
             {{- end }}
             containers:
             - name: workload
-              image: {{ .Values.workload.image | default .Values.image.gpu | quote }}
+              image: {{ .Values.workload.image | default (ternary .Values.image.tpu .Values.image.gpu (eq $acc "tpu")) | quote }}
               imagePullPolicy: IfNotPresent
               {{- if $useGib }}
               securityContext:
                 privileged: true
               {{- end }}
               env:
+              - name: ACCELERATOR
+                value: {{ $acc | quote }}
               - name: JOB_TIMESTAMP
                 value: "{{ now | date "20060102-150405" }}"
               - name: JOB_UUID
@@ -147,14 +175,17 @@ spec:
                 value: {{ $worldSize | toString | quote }}
               - name: NNODES
                 value: {{ $nodes | toString | quote }}
-              - name: GPUS_PER_NODE
+              - name: RANKS_PER_NODE
                 value: {{ $ranksPerNode | toString | quote }}
               - name: NODE_RANK
                 valueFrom:
                   fieldRef:
                     fieldPath: metadata.annotations['batch.kubernetes.io/job-completion-index']
+              {{- if or (eq $acc "gpu") (gt $nodes 1) }}
               - name: GLOO_SOCKET_IFNAME
                 value: "eth0"
+              {{- end }}
+              {{- if eq $acc "gpu" }}
               - name: TORCH_NIGHTLY_INDEX
                 value: {{ .Values.workload.torchNightlyIndex | quote }}
               {{- if $useGib }}
@@ -163,6 +194,14 @@ spec:
               {{- end }}
               - name: NCCL_DEBUG
                 value: WARN
+              {{- else }}
+              - name: TPU_TOPOLOGY_HINT
+                value: {{ include "torchtitan.tpuTopologyHint" . | quote }}
+              - name: TPU_TORCHTITAN_REPO
+                value: {{ .Values.tpu.torchtitanRepo | quote }}
+              - name: TPU_TORCHTITAN_REF
+                value: {{ .Values.tpu.torchtitanRef | quote }}
+              {{- end }}
               - name: TORCH_DISTRIBUTED_TIMEOUT_SECONDS
                 value: {{ .Values.workload.torchDistributedTimeoutSeconds | toString | quote }}
               - name: DATASET_PATH
@@ -230,6 +269,12 @@ spec:
                 trap "" SIGCONT
                 exec bash /etc/workload-launcher/launcher.sh
               resources:
+                {{- if eq $acc "tpu" }}
+                requests:
+                  google.com/tpu: {{ .Values.tpu.chipsPerNode }}
+                limits:
+                  google.com/tpu: {{ .Values.tpu.chipsPerNode }}
+                {{- else }}
                 requests:
                   nvidia.com/gpu: {{ $ranksPerNode }}
                 limits:
@@ -237,6 +282,7 @@ spec:
                 {{- if $useDra }}
                 claims:
                 - name: rdma
+                {{- end }}
                 {{- end }}
               volumeMounts:
               {{- if $useGib }}
