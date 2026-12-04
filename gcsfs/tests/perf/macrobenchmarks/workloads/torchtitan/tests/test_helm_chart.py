@@ -1,4 +1,4 @@
-"""Torch-free checks for the TorchTitan Helm chart and launcher.
+"""Torch-free checks for the TorchTitan Helm chart, launcher, and common helpers.
 
 Kept separate from ``test_torchtitan_workload.py`` (which needs TorchTitan
 ``main`` + Grain and is skipped in CI) so these always run under
@@ -7,10 +7,12 @@ Kept separate from ``test_torchtitan_workload.py`` (which needs TorchTitan
 
 from __future__ import annotations
 
+import logging
 import os
 import re
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -18,11 +20,15 @@ import yaml
 
 HELM_CHART_DIR = Path(__file__).resolve().parents[1] / "helm_chart"
 LAUNCHER = HELM_CHART_DIR / "launcher.sh"
+if str(HELM_CHART_DIR) not in sys.path:
+    sys.path.insert(0, str(HELM_CHART_DIR))
+
+import torchtitan_common as common  # noqa: E402
 
 
 def _render(*sets: str) -> list[dict]:
-    helm_bin = shutil.which("helm")
-    if not helm_bin:
+    helm_bin = shutil.which("helm") or os.environ.get("HELM_BIN", "")
+    if not helm_bin or not os.path.isfile(helm_bin):
         pytest.skip("helm binary not available")
     cmd = [
         helm_bin,
@@ -65,7 +71,8 @@ class TestHelmChartRendering:
         assert {"JobSet", "ConfigMap", "Service"} <= kinds
 
         config = _config_map(resources, "-config")
-        compile(config["data"]["torchtitan_train.py"], "torchtitan_train.py", "exec")
+        for filename in ("torchtitan_common.py", "torchtitan_train.py"):
+            compile(config["data"][filename], filename, "exec")
         assert (
             "torchtitan @ git+https://github.com/pytorch/torchtitan.git@main"
             in config["data"]["requirements.txt"]
@@ -157,3 +164,130 @@ class TestLauncherFailFast:
         assert result.returncode == 1
         assert message in result.stderr
         assert "pip install" not in result.stderr
+
+
+class TestCommonHelpers:
+    def test_compute_parallelism_degrees_5d(self):
+        degrees = common.compute_parallelism_degrees(
+            world_size=32,
+            training_strategy="model_parallel_sharded",
+            tp_size=2,
+            dp_replicate_size=2,
+            cp_size=2,
+            pp_size=2,
+        )
+        assert (
+            degrees.pp,
+            degrees.dp_replicate,
+            degrees.dp_shard,
+            degrees.cp,
+            degrees.tp,
+        ) == (2, 2, 2, 2, 2)
+        assert degrees.dp_degree == 4
+
+    def test_compute_parallelism_degrees_fsdp_ignores_mp(self):
+        degrees = common.compute_parallelism_degrees(
+            world_size=16,
+            training_strategy="fsdp_sharded",
+            tp_size=4,
+            cp_size=2,
+            pp_size=2,
+        )
+        assert degrees.dp_shard == 16
+        assert (degrees.tp, degrees.cp, degrees.pp, degrees.dp_replicate) == (
+            1,
+            1,
+            1,
+            1,
+        )
+
+    def test_maybe_exclude_incompatible_dataloader(self, capsys):
+        excluded: list[str] = []
+        assert (
+            common.maybe_exclude_incompatible_dataloader(
+                checkpoint_id="gs://b/step-1",
+                current_dp_degree=4,
+                exclude_from_loading=excluded,
+                dp_ranks_fn=lambda _: {0, 1, 2, 3},
+            )
+            is False
+        )
+        assert excluded == []
+
+        assert (
+            common.maybe_exclude_incompatible_dataloader(
+                checkpoint_id="gs://b/step-1",
+                current_dp_degree=8,
+                exclude_from_loading=excluded,
+                dp_ranks_fn=lambda _: {0, 1, 2, 3},
+            )
+            is True
+        )
+        assert excluded == ["dataloader"]
+        assert "Skipping dataloader state restore" in capsys.readouterr().out
+
+    def test_delete_bridge_and_timed_batches(self, capsys):
+        common.install_delete_bridge()
+        common.install_delete_bridge()
+        logger = logging.getLogger(common.CHECKPOINTER_LOGGER)
+        old_level = logger.level
+        logger.setLevel(logging.INFO)
+        try:
+            logger.info(common.DELETED_MSG, "gs://b/ckpts/run/step-15", 2.25)
+        finally:
+            logger.setLevel(old_level)
+
+        items = list(common.iter_timed_batches(["mb0", "mb1"]))
+        assert items == ["mb0", "mb1"]
+        out = capsys.readouterr().out
+        assert out.count("Finished deleting checkpoint") == 1
+        assert "step-15 in 2.2500 seconds for global_step 15 from rank 0" in out
+        assert "Fetch : 0 : Action : setup_train_dataloader" in out
+        assert "Fetch : 2 : Action : [_TrainingEpochLoop].train_dataloader_next" in out
+
+    def test_benchmark_metrics_mixin(self, monkeypatch, capsys):
+        monkeypatch.delenv("RANK", raising=False)
+        calls: list = []
+
+        class _UpstreamTrainer:
+            gradient_accumulation_steps = 2
+            num_pp_microbatches = 1
+
+            def train_step(self, data_iterator):
+                calls.append("train_step")
+
+            def train(self):
+                calls.append("train")
+
+        class _Metrics:
+            def log_async(
+                self, step, loss, max_loss, grad_norm, extra=None, *, num_flops
+            ):
+                calls.append(("log", step, loss, num_flops))
+
+        class _Trainer(common.BenchmarkMetricsMixin, _UpstreamTrainer):
+            def _benchmark_step(self):
+                return 7
+
+        metrics = _Metrics()
+        trainer = _Trainer()
+        trainer._init_benchmark_metrics(
+            tokens_per_microbatch=4096,
+            max_context_length=2048,
+            dp_degree=4,
+            metrics_processor=metrics,
+            log_method="log_async",
+        )
+        assert trainer._samples_per_step == 2 * 2 * 1 * 4
+
+        metrics.log_async(7, 1.25, 1.5, 0.1, num_flops=3.0)
+        assert list(trainer._timed_batches(["mb0"])) == ["mb0"]
+        trainer.train_step(iter(()))
+        trainer.train()
+
+        assert calls == [("log", 7, 1.25, 3.0), "train_step", "train"]
+        out = capsys.readouterr().out
+        assert "Global Rank: 0 | Step: 7 | Loss: 1.2500 |" in out
+        assert "Throughput: " in out
+        assert "|  [_TrainingEpochLoop].train_dataloader_next     |" in out
+        assert trainer._fetch_count == 1
