@@ -375,7 +375,7 @@ class GcsfsTpuTrainer(common.BenchmarkMetricsMixin, tpu_train.TPUTrainer):
 
         def _timed_load(step: int = -1) -> bool:
             if not getattr(ckpt, "enable", False):
-                return False
+                return orig_load(step=step)
             load_path, resolved_step = _resolve_load_target(ckpt, step=step)
             if load_path and resolved_step != 0:
                 self._skip_incompatible_dataloader_state(load_path)
@@ -393,7 +393,7 @@ class GcsfsTpuTrainer(common.BenchmarkMetricsMixin, tpu_train.TPUTrainer):
 
         def _timed_save(curr_step: int, last_step: bool = False) -> bool:
             if not getattr(ckpt, "enable", False):
-                return False
+                return orig_save(curr_step, last_step=last_step)
             start_wall = time.time()
             start = time.perf_counter()
             saved = orig_save(curr_step, last_step=last_step)

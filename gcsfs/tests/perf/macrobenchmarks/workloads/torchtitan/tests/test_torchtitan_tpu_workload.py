@@ -167,6 +167,15 @@ def _tpu_trainer(folder: Path, *, initial_load_path: str | None = None):
 
 
 class TestTpuMetricsAndHooks:
+    def test_disabled_checkpointing_delegates_to_upstream(self, tmp_path, capsys):
+        ckpt = _tpu_trainer(tmp_path / "ckpts").checkpointer
+        ckpt.enable = False
+        # The stubbed upstream load/save return True, so a True result means
+        # the hooks delegated instead of short-circuiting.
+        assert ckpt.load() is True
+        assert ckpt.save(1) is True
+        assert "Checkpoint" not in capsys.readouterr().out
+
     def test_emitted_lines_parse_into_summary_row(self, tmp_path, monkeypatch, capsys):
         monkeypatch.setattr(tpu_train.TPUTrainer, "train_step", lambda self, it: None)
         monkeypatch.setattr(
