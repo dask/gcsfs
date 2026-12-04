@@ -192,10 +192,9 @@ await the client creation before making any GCS call.
     asyncio.run(run_program())  # or call from your async code
 
 Await ``aclose_session()`` on the HTTP session's event loop after outstanding
-requests finish and before stopping it. Garbage collection is best-effort:
-a callback queued on a caller-owned loop may not run if the loop stops
-before draining its callbacks. Use a new filesystem for later requests.
-This method closes only the HTTP session, not borrowed connectors.
+requests finish and before stopping the loop. Do not rely on garbage collection
+to close a session during loop shutdown. Use a new filesystem for later
+requests. This method closes only the HTTP session, not borrowed connectors.
 
 Concurrent async operations are also used internally for bulk operations
 such as ``pipe/cat``, ``get/put``, ``cp/mv/rm``. The async calls are

@@ -1,11 +1,11 @@
-"""Offline regression for gcsfs session close routing (no connections opened)."""
+"""Offline HTTP-session lifecycle regressions (no connections opened)."""
 
 import asyncio
+import contextlib
 import gc
 import queue
 import threading
 import weakref
-from contextlib import contextmanager
 
 import aiohttp
 import fsspec.asyn
@@ -14,7 +14,7 @@ import pytest
 from gcsfs.core import GCSFileSystem
 
 
-@contextmanager
+@contextlib.contextmanager
 def running_loop():
     loop = asyncio.new_event_loop()
     ready = threading.Event()
@@ -38,52 +38,69 @@ def on(loop, fn):
     return asyncio.run_coroutine_threadsafe(invoke(), loop).result(2)
 
 
-@pytest.mark.parametrize("caller", ["ordinary-thread", "foreign-loop", "owner-loop"])
-def test_finalizer_closes_real_session_on_owner_not_other_loops(monkeypatch, caller):
-    seen = queue.Queue()
-    original = aiohttp.ClientSession.close
+@pytest.fixture(autouse=True)
+def _guard_offline(monkeypatch):
+    monkeypatch.setenv("GCSFS_NO_TELEMETRY", "1")
 
-    async def close(session):
-        running = asyncio.get_running_loop()
-        await original(session)
-        seen.put(running)
+    async def unexpected_request(*args, **kwargs):
+        pytest.fail("HTTP requests are not allowed in these tests")
 
-    monkeypatch.setattr(aiohttp.ClientSession, "close", close)
-    shared = fsspec.asyn.get_loop()
-    with running_loop() as owner, running_loop() as foreign:
+    monkeypatch.setattr(aiohttp.ClientSession, "_request", unexpected_request)
 
-        async def start():
-            fs = GCSFileSystem(
-                asynchronous=True, token="anon", skip_instance_cache=True
-            )
-            return fs, await fs._set_session()
 
-        fs, session = on(owner, start)
-        assert owner is not shared and owner is not foreign
-        assert session._loop is owner and fs.loop is None and not session.closed
-        fs_ref = weakref.ref(fs)
-        holder = [fs]
-        del fs
+def test_aclose_session_without_an_http_session_is_a_noop():
+    fs = GCSFileSystem(asynchronous=True, token="anon", skip_instance_cache=True)
+    asyncio.run(fs.aclose_session())
+    assert fs._session is None
 
-        def collect():
-            holder.clear()
-            gc.collect()
 
-        async def async_collect():
-            collect()
+@pytest.mark.parametrize("borrowed", [False, True])
+def test_finalizer_during_last_owner_turn_preserves_shutdown_fallback(
+    monkeypatch, borrowed
+):
+    """The owner is running, but it won't execute another queued callback."""
+    monkeypatch.setattr(fsspec.asyn, "loop", [None])
+    owner = asyncio.new_event_loop()
 
-        if caller == "ordinary-thread":
-            collect()
-        else:
-            on(owner if caller == "owner-loop" else foreign, async_collect)
-        assert fs_ref() is None
+    async def start():
+        connector = aiohttp.TCPConnector()
+        fs = GCSFileSystem(
+            asynchronous=True,
+            token="anon",
+            skip_instance_cache=True,
+            session_kwargs={"connector": connector, "connector_owner": not borrowed},
+        )
+        return fs, await fs._set_session(), connector
+
+    fs, session, connector = owner.run_until_complete(start())
+    fs_ref = weakref.ref(fs)
+    stopping = threading.Event()
+    release = threading.Event()
+
+    def stop_now():
+        owner.stop()
+        stopping.set()
+        release.wait(10)
+
+    owner.call_soon(stop_now)
+    thread = threading.Thread(target=owner.run_forever, daemon=True)
+    thread.start()
+    try:
         try:
-            actual = seen.get(timeout=2)
-            assert actual is owner, "session closed on a foreign event loop"
+            assert stopping.wait(2) and owner.is_running()
+            del fs
+            gc.collect()
+            assert fs_ref() is None
         finally:
-            if not session.closed:
-                on(owner, lambda: original(session))
+            release.set()
+            thread.join(2)
+            assert not thread.is_alive()
+            owner.close()
         assert session.closed
+        assert connector.closed == (not borrowed)
+    finally:
+        session.detach()
+        connector._close()
 
 
 def test_already_closed_is_noop_and_default_sync_close_stays_synchronous(monkeypatch):
