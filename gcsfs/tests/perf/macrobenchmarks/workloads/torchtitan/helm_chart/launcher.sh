@@ -336,9 +336,13 @@ commit = None
 tt_version = _pkg_version("torchtitan") or "source"
 clone_dir = os.environ.get("TORCHTITAN_CLONE_DIR", "")
 if clone_dir and os.path.isdir(os.path.join(clone_dir, ".git")):
-    commit = subprocess.check_output(
-        ["git", "-C", clone_dir, "rev-parse", "HEAD"], text=True
-    ).strip()
+    # The commit is logged metadata only, so a git failure must not stop the run.
+    try:
+        commit = subprocess.check_output(
+            ["git", "-C", clone_dir, "rev-parse", "HEAD"], text=True
+        ).strip()
+    except (OSError, subprocess.CalledProcessError) as err:
+        print(f"WARNING: could not read the TorchTitan commit: {err}", flush=True)
 else:
     try:
         direct = importlib.metadata.distribution("torchtitan").read_text("direct_url.json")
