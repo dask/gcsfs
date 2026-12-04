@@ -172,6 +172,16 @@ class TestHelmChartRendering:
         assert env["ATTN_BACKEND"] == "varlen"
         assert env["TRAINING_STRATEGY"] == "fsdp_sharded"
 
+    @pytest.mark.parametrize(("value", "expected"), [("14400", 14400), ("0", None)])
+    def test_active_deadline_is_optional(self, value, expected):
+        jobset = next(
+            r
+            for r in _render(f"activeDeadlineSeconds={value}")
+            if r.get("kind") == "JobSet"
+        )
+        job_spec = jobset["spec"]["replicatedJobs"][0]["template"]["spec"]
+        assert job_spec.get("activeDeadlineSeconds") == expected
+
     @pytest.mark.parametrize(
         ("release", "sets", "message"),
         [

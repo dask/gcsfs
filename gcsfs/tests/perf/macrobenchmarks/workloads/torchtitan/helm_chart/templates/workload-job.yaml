@@ -29,7 +29,9 @@ spec:
         completions: {{ $nodes }}
         backoffLimit: 0
         completionMode: Indexed
-        activeDeadlineSeconds: {{ int .Values.activeDeadlineSeconds }}
+        {{- with .Values.activeDeadlineSeconds }}
+        activeDeadlineSeconds: {{ int . }}
+        {{- end }}
         ttlSecondsAfterFinished: 43200
         template:
           metadata:

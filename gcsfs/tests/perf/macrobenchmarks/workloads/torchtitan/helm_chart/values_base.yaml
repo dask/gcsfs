@@ -5,7 +5,7 @@ kueueQueue: ""
 serviceAccount: ""
 # Optional GCP zone to pin pods (topology.kubernetes.io/zone) for zonal or cache buckets.
 zone: ""
-# Job activeDeadlineSeconds (must be >= 1).
+# Job activeDeadlineSeconds. Empty or 0 omits the deadline.
 activeDeadlineSeconds: 14400
 
 image:

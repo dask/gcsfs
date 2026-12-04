@@ -6,7 +6,7 @@ set -euo pipefail
 # then stops its ranks), and return the child's exit status.
 run_forwarding_signals() {
   "$@" &
-  _tt_child_pid=$!
+  local _tt_child_pid=$!
   trap 'kill -TERM "$_tt_child_pid" 2>/dev/null || true' TERM INT
   local rc
   while :; do
@@ -126,7 +126,8 @@ pip install -r /etc/workload-config/requirements.txt
 # Installed separately, pip only warns about datasets' fsspec cap (streaming still works).
 if [[ -n "${REQUIREMENTS:-}" ]]; then
   echo "Installing custom requirements: ${REQUIREMENTS}"
-  read -r -a REQ_SPECS <<< "${REQUIREMENTS}"
+  # Helm values may hold one spec per line, so treat newlines as separators.
+  read -r -a REQ_SPECS <<< "${REQUIREMENTS//$'\n'/ }"
   pip install --no-cache-dir -- "${REQ_SPECS[@]}"
   pip install --no-cache-dir --no-deps --force-reinstall -- "${REQ_SPECS[@]}"
 else
