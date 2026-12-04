@@ -1052,38 +1052,65 @@ def test_open_write_modes_use_zonal_file_on_rcu_with_rcu_rapid_write(
 
 
 @pytest.mark.parametrize(
-    "kwargs, warns",
+    "write_path",
+    ["open_wb", "pipe_file", "put_file", "simple_upload", "initiate_upload"],
+)
+@pytest.mark.parametrize(
+    "kwargs, expected",
     [
-        ({"metadata": {"k": "v"}}, True),
-        ({"fixed_key_metadata": {"cache_control": "no-cache"}}, True),
-        ({"content_type": "text/plain"}, True),
-        ({"content_type": "application/octet-stream"}, False),
-        ({"kms_key_name": ""}, False),
-        ({}, False),
+        (
+            {
+                "content_type": "text/csv",
+                "metadata": {"owner": "team-a"},
+                "fixed_key_metadata": {"cache_control": "no-cache"},
+            },
+            ("text/csv", {"owner": "team-a"}, {"cache_control": "no-cache"}),
+        ),
+        ({"content_type": "application/octet-stream"}, (None, None, None)),
     ],
-    ids=[
-        "metadata",
-        "fixed_key_metadata",
-        "content_type",
-        "default_content_type",
-        "empty_kms_key_name",
-        "no_params",
-    ],
+    ids=["metadata", "default_content_type"],
 )
 @pytest.mark.parametrize("zonal_write_mocks", RAPID_WRITE_LAYOUTS, indirect=True)
-def test_zonal_file_write_mode_warns_on_ignored_upload_params(
-    extended_gcsfs, zonal_write_mocks, file_path, caplog, kwargs, warns
+def test_zonal_writes_forward_object_metadata(
+    extended_gcsfs, zonal_write_mocks, file_path, tmp_path, write_path, kwargs, expected
 ):
-    """Write modes warn when an upload parameter the appendable writer ignores is set."""
-    with caplog.at_level(logging.WARNING, logger="gcsfs.zonal_file"):
+    """Each gRPC write path forwards content_type, metadata and
+    fixed_key_metadata to init_aaow. The default content type alone is not
+    forwarded, so the writer opens without a resource."""
+    if zonal_write_mocks is None:
+        pytest.skip("Checks the mocked init_aaow.")
+    from gcsfs.extended_gcsfs import initiate_upload, simple_upload
+
+    bucket, key, _ = extended_gcsfs.split_path(file_path)
+    if write_path == "open_wb":
         with extended_gcsfs.open(file_path, "wb", finalize_on_close=True, **kwargs):
             pass
-    warned = any(
-        "These parameters will be ignored" in r.message and r.levelname == "WARNING"
-        for r in caplog.records
-    )
-    assert warned is warns
-    assert not any("kms_key_name" in r.message for r in caplog.records)
+    elif write_path == "pipe_file":
+        extended_gcsfs.pipe_file(file_path, b"data", **kwargs)
+    elif write_path == "put_file":
+        lpath = tmp_path / "data"
+        lpath.write_bytes(b"data")
+        extended_gcsfs.put_file(str(lpath), file_path, **kwargs)
+    elif write_path == "simple_upload":
+        upload_kwargs = dict(kwargs)
+        upload_kwargs["metadatain"] = upload_kwargs.pop("metadata", None)
+        fsspec.asyn.sync(
+            extended_gcsfs.loop,
+            simple_upload,
+            extended_gcsfs,
+            bucket,
+            key,
+            b"data",
+            **upload_kwargs,
+        )
+    else:
+        fsspec.asyn.sync(
+            extended_gcsfs.loop, initiate_upload, extended_gcsfs, bucket, key, **kwargs
+        )
+    call = zonal_write_mocks["init_aaow"].await_args
+    assert call.args[1:3] == (bucket, key)
+    sent = ("content_type", "metadata", "fixed_key_metadata")
+    assert tuple(call.kwargs.get(name) for name in sent) == expected
 
 
 @pytest.mark.parametrize("mode", ["wb", "ab", "xb"])

@@ -35,6 +35,7 @@ def _build_blob(
     fixed_key_metadata,
     storage_class,
     kms_key_name,
+    generation=None,
 ):
     """Returns the ``Blob`` describing the object to create.
 
@@ -43,7 +44,7 @@ def _build_blob(
     ``fixed_key_metadata`` keys other than the ones in
     ``SUPPORTED_FIXED_KEY_METADATA`` are ignored.
     """
-    blob = Blob(key, Bucket(None, bucket))
+    blob = Blob(key, Bucket(None, bucket), generation=generation)
     if content_type is not None:
         blob.content_type = content_type
     if metadata:

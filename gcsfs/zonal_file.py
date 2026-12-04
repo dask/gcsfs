@@ -151,15 +151,6 @@ class ZonalFile(GCSFile):
             # Reject an unknown cache type before checking out a pool and stream.
             if resolved_cache_type not in caches:
                 raise KeyError(resolved_cache_type)
-        elif (
-            metadata
-            or fixed_key_metadata
-            or (content_type and content_type != "application/octet-stream")
-        ):
-            logger.warning(
-                "Zonal and RCU buckets do not support content_type, metadata, "
-                "or fixed_key_metadata during upload. These parameters will be ignored."
-            )
 
         # asyn.sync() does not cancel the checkout when the caller is interrupted
         # (e.g. by Ctrl-C), so whichever side sees the abort closes the pool.
@@ -302,6 +293,9 @@ class ZonalFile(GCSFile):
                         flush_interval_bytes,
                         if_generation_match=0 if gen is None else None,
                         kms_key_name=key,
+                        content_type=self.content_type,
+                        metadata=self.metadata,
+                        fixed_key_metadata=self.fixed_key_metadata,
                     )
                 except FileExistsError:
                     if attempt:
@@ -327,6 +321,9 @@ class ZonalFile(GCSFile):
             flush_interval_bytes,
             if_generation_match=self.if_generation_match,
             kms_key_name=kms_key_name,
+            content_type=self.content_type,
+            metadata=self.metadata,
+            fixed_key_metadata=self.fixed_key_metadata,
         )
 
     def _ensure_aaow(self):

@@ -1085,10 +1085,7 @@ def test_resolve_cache_config(monkeypatch):
 @pytest.mark.parametrize(
     "unsupported_kwarg",
     [
-        {"metadatain": {"key": "value"}},
-        {"fixed_key_metadata": {"key": "value"}},
         {"consistency": "md5"},
-        {"content_type": "text/plain"},
     ],
 )
 async def test_simple_upload_zonal_unsupported_params(
@@ -1106,34 +1103,6 @@ async def test_simple_upload_zonal_unsupported_params(
             **unsupported_kwarg,
         )
 
-    assert any(
-        "will be ignored" in r.message and r.levelname == "WARNING"
-        for r in caplog.records
-    )
-    assert not any("kms_key_name" in r.message for r in caplog.records)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "unsupported_kwarg",
-    [
-        {"metadata": {"key": "value"}},
-        {"fixed_key_metadata": {"key": "value"}},
-        {"content_type": "text/plain"},
-    ],
-)
-async def test_initiate_upload_zonal_unsupported_params(
-    async_gcs, zonal_write_mocks, unsupported_kwarg, caplog, file_path
-):
-    """Test initiate_upload for Zonal buckets warns on unsupported parameters."""
-    bucket, object_name, _ = async_gcs.split_path(file_path)
-    with caplog.at_level(logging.WARNING, logger="gcsfs"):
-        await initiate_upload(
-            fs=async_gcs,
-            bucket=bucket,
-            key=object_name,
-            **unsupported_kwarg,
-        )
     assert any(
         "will be ignored" in r.message and r.levelname == "WARNING"
         for r in caplog.records
@@ -1393,10 +1362,7 @@ async def test_upload_chunk_zonal_wrong_type(async_gcs):
 @pytest.mark.parametrize(
     "unsupported_kwarg",
     [
-        {"metadata": {"key": "value"}},
-        {"fixed_key_metadata": {"key": "value"}},
         {"consistency": "md5"},
-        {"content_type": "text/plain"},
     ],
 )
 async def test_put_file_zonal_unsupported_params(
@@ -1409,30 +1375,6 @@ async def test_put_file_zonal_unsupported_params(
 
         with caplog.at_level(logging.WARNING, logger="gcsfs"):
             await async_gcs._put_file(lpath, file_path, **unsupported_kwarg)
-
-    assert any(
-        "will be ignored" in r.message and r.levelname == "WARNING"
-        for r in caplog.records
-    )
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "unsupported_kwarg",
-    [
-        {"metadata": {"key": "value"}},
-        {"fixed_key_metadata": {"key": "value"}},
-        {"content_type": "text/plain"},
-    ],
-)
-async def test_pipe_file_zonal_unsupported_params(
-    async_gcs, zonal_write_mocks, unsupported_kwarg, caplog, file_path
-):
-    """Test _pipe_file for Zonal buckets warns on unsupported parameters."""
-    data = b"data"
-
-    with caplog.at_level(logging.WARNING, logger="gcsfs"):
-        await async_gcs._pipe_file(file_path, data, **unsupported_kwarg)
 
     assert any(
         "will be ignored" in r.message and r.levelname == "WARNING"

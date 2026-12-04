@@ -472,6 +472,95 @@ async def test_init_aaow_kms_key_name_unsupported_sdk():
         mock_writer_class.from_blob.assert_not_called()
 
 
+_OBJECT_METADATA = {
+    "content_type": "text/csv",
+    "metadata": {"owner": "team-a"},
+    "fixed_key_metadata": {"cache_control": "no-cache"},
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "if_generation_match, expected_generation", [(0, 0), (None, None)]
+)
+@pytest.mark.parametrize("storage_class", [None, "RAPID"])
+async def test_init_aaow_object_metadata_uses_released_from_blob(
+    if_generation_match, expected_generation, storage_class
+):
+    """Object metadata goes through from_blob without Preconditions and without
+    a generation argument, so released SDKs accept the call. Create-only puts
+    generation=0 on the Blob."""
+    with (
+        mock.patch.object(zb_hns_utils, "Preconditions", None),
+        mock.patch(
+            "gcsfs.zb_hns_utils.AsyncAppendableObjectWriter", autospec=True
+        ) as mock_writer_class,
+    ):
+        mock_writer_class.from_blob.return_value = mock.AsyncMock()
+        await zb_hns_utils.init_aaow(
+            mock_grpc_client,
+            bucket_name,
+            object_name,
+            if_generation_match=if_generation_match,
+            storage_class=storage_class,
+            **_OBJECT_METADATA,
+        )
+
+    mock_writer_class.assert_not_called()
+    call_kwargs = mock_writer_class.from_blob.call_args.kwargs
+    blob = call_kwargs.pop("blob")
+    assert call_kwargs == {"client": mock_grpc_client, "writer_options": {}}
+    assert (blob.bucket.name, blob.name) == (bucket_name, object_name)
+    assert blob.generation == expected_generation
+    assert blob.storage_class == storage_class
+    assert (blob.content_type, blob.metadata, blob.cache_control) == (
+        "text/csv",
+        {"owner": "team-a"},
+        "no-cache",
+    )
+
+
+@pytest.mark.asyncio
+async def test_init_aaow_object_metadata_dropped_for_existing_generation():
+    """Appending to an existing generation drops the object metadata."""
+    with mock.patch(
+        "gcsfs.zb_hns_utils.AsyncAppendableObjectWriter", new_callable=mock.Mock
+    ) as mock_writer_class:
+        mock_writer_class.return_value = mock.AsyncMock()
+        await zb_hns_utils.init_aaow(
+            mock_grpc_client, bucket_name, object_name, generation, **_OBJECT_METADATA
+        )
+
+    mock_writer_class.from_blob.assert_not_called()
+    assert mock_writer_class.call_args.kwargs["generation"] == generation
+
+
+@pytest.mark.asyncio
+async def test_init_aaow_kms_key_name_keeps_object_metadata():
+    """With kms_key_name, the object metadata is set on the KMS Blob."""
+    kms_key = "projects/p/locations/l/keyRings/r/cryptoKeys/k"
+    with (
+        mock.patch.object(zb_hns_utils, "Preconditions", _Preconditions),
+        mock.patch(
+            "gcsfs.zb_hns_utils.AsyncAppendableObjectWriter", new_callable=mock.Mock
+        ) as mock_writer_class,
+    ):
+        mock_writer_class.from_blob.return_value = mock.AsyncMock()
+        await zb_hns_utils.init_aaow(
+            mock_grpc_client,
+            bucket_name,
+            object_name,
+            if_generation_match=0,
+            kms_key_name=kms_key,
+            **_OBJECT_METADATA,
+        )
+
+    call_kwargs = mock_writer_class.from_blob.call_args.kwargs
+    assert call_kwargs["generation"] == 0
+    assert call_kwargs["blob"].kms_key_name == kms_key
+    assert call_kwargs["blob"].metadata == {"owner": "team-a"}
+
+
 @pytest.mark.asyncio
 async def test_init_aaow_with_flush_interval_bytes():
     """

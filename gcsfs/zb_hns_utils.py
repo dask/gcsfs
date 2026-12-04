@@ -14,7 +14,6 @@ from io import BytesIO
 
 from fsspec.asyn import FSTimeoutError
 from google.api_core.exceptions import FailedPrecondition, NotFound
-from google.cloud.storage import Blob, Bucket
 from google.cloud.storage.asyncio.async_appendable_object_writer import (
     _DEFAULT_FLUSH_INTERVAL_BYTES,
     AsyncAppendableObjectWriter,
@@ -280,6 +279,9 @@ async def init_aaow(
     if_generation_match=None,
     storage_class=None,
     kms_key_name=None,
+    content_type=None,
+    metadata=None,
+    fixed_key_metadata=None,
 ):
     """
     Creates and opens the AsyncAppendableObjectWriter.
@@ -302,6 +304,10 @@ async def init_aaow(
     ``Preconditions``). Combining ``kms_key_name`` with a positive
     ``generation`` raises ``ValueError`` because ``AppendObjectSpec`` resumes an
     existing object without reading ``Blob`` metadata.
+
+    ``content_type``, ``metadata`` and ``fixed_key_metadata`` are set on the
+    ``Blob`` of a newly created or overwritten object. Appends to an existing
+    generation ignore them.
     """
     writer_options = {}
     # Only pass flush_interval_bytes if the user explicitly provided a
@@ -333,20 +339,40 @@ async def init_aaow(
                 "release whose AsyncAppendableObjectWriter accepts Preconditions"
             )
         kwargs["preconditions"] = Preconditions(if_generation_match=if_generation_match)
-    if kms_key_name:
-        if Preconditions is None:
+    has_metadata = bool(content_type or metadata or fixed_key_metadata)
+    if has_metadata and generation not in (None, 0, "0"):
+        # AppendObjectSpec resumes the existing object and ignores the resource.
+        logger.debug(
+            "content_type, metadata and fixed_key_metadata are ignored when "
+            "appending to an existing object."
+        )
+        has_metadata = False
+    if kms_key_name or has_metadata:
+        if kms_key_name and Preconditions is None:
             raise NotImplementedError(
                 "kms_key_name on Zonal buckets requires a google-cloud-storage "
                 "release whose AsyncAppendableObjectWriter.from_blob accepts Preconditions."
             )
-        bucket = Bucket(client=None, name=bucket_name)
-        blob = Blob(name=object_name, bucket=bucket, kms_key_name=kms_key_name)
-        if storage_class is not None:
-            blob.storage_class = storage_class
+        # parallel_upload imports gcsfs.core, which imports this module.
+        from gcsfs.parallel_upload import _build_blob
+
+        # Released from_blob takes no generation argument and passes
+        # blob.generation to the writer, so create-only puts 0 on the Blob.
+        blob = _build_blob(
+            bucket_name,
+            object_name,
+            content_type,
+            metadata,
+            fixed_key_metadata,
+            storage_class,
+            kms_key_name,
+            generation,
+        )
+        if kms_key_name:
+            kwargs["generation"] = generation
         writer = AsyncAppendableObjectWriter.from_blob(
             client=grpc_client,
             blob=blob,
-            generation=generation,
             writer_options=writer_options,
             **kwargs,
         )
