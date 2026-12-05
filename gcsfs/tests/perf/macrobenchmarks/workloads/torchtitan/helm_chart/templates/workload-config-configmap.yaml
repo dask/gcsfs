@@ -3,6 +3,8 @@ kind: ConfigMap
 metadata:
   name: "{{ .Release.Name }}-config"
 data:
+  torchtitan_common.py: |
+{{ .Files.Get "torchtitan_common.py" | indent 4 }}
   torchtitan_train.py: |
 {{ .Files.Get "torchtitan_train.py" | indent 4 }}
   requirements.txt: |
