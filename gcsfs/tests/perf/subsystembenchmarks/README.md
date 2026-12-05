@@ -282,9 +282,9 @@ For checkpointing groups:
 | `--list-cases` | off | Print the JSON list of enabled, non-skipped cases as `{"id", "nodes"}` and exit 0. |
 | `--preflight` | off | Before running cases, create and delete a bucket of `--bucket-type`, and list and read one file (or object metadata for 0-byte objects) of every selected case's `gs://` `model_id`. |
 | `--results-dir` | `__run__/<timestamp>` | Directory for `results.json` and `results.csv`; concurrent runs need distinct directories. |
-| `--amplification-wait` | `300` | Seconds to wait before querying Cloud Monitoring. |
+| `--amplification-wait` | `420` | Seconds to wait before querying Cloud Monitoring. |
 | `--amplification-retry-wait` | `60` | Seconds to wait before one retry of missing metrics. |
-| `--require-amplification` | off | Fail if eligible rows still lack amplification metrics. |
+| `--require-amplification` | off | Fail if the scrape errors for any bucket, or if no eligible row gets amplification metrics. Rows whose Monitoring points were dropped stay blank and are logged. |
 
 ### Multi-node environment variables
 

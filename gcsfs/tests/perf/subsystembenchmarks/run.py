@@ -20,6 +20,9 @@ from gcsfs.tests.perf.subsystembenchmarks._common import (
     preflight,
     report,
 )
+from gcsfs.tests.perf.subsystembenchmarks.dataloading.amplification import (
+    DEFAULT_SCRAPE_WAIT_SECONDS,
+)
 from gcsfs.tests.perf.subsystembenchmarks.dataloading.bucket import (
     BUCKET_TYPES,
     BucketSpec,
@@ -172,7 +175,7 @@ def _build_parser():
     parser.add_argument(
         "--amplification-wait",
         type=int,
-        default=300,
+        default=DEFAULT_SCRAPE_WAIT_SECONDS,
         help="seconds to wait before the read-amplification scrape",
     )
     parser.add_argument(
@@ -184,7 +187,7 @@ def _build_parser():
     parser.add_argument(
         "--require-amplification",
         action="store_true",
-        help="fail when eligible rows still lack amplification metrics",
+        help="fail when no eligible row gets amplification metrics",
     )
     parser.add_argument(
         "--results-dir",
@@ -261,10 +264,22 @@ def enrich_amplification_with_retry(csv_path, project, client, *, retry_wait, sl
     return result
 
 
-def require_complete_amplification(result):
-    if result.missing_buckets:
+def require_any_amplification(result):
+    """Fail on a scrape error, or when the scrape enriched nothing.
+
+    Cloud Monitoring occasionally drops a DELTA point, and a dropped point never
+    comes back on retry, so a few missing rows are expected. Those rows stay blank
+    and are logged. A scrape that raised for a bucket, or no enriched row at all,
+    means the scrape itself is broken.
+    """
+    if result.failed_buckets:
         raise RuntimeError(
-            "read-amplification metrics missing for buckets: "
+            "read-amplification scrape errored for buckets: "
+            + ", ".join(result.failed_buckets)
+        )
+    if result.eligible and not result.enriched:
+        raise RuntimeError(
+            "read-amplification metrics missing for every bucket: "
             + ", ".join(result.missing_buckets)
         )
 
@@ -301,7 +316,7 @@ def _scrape_amplification(csv_path, args):
                 ", ".join(result.missing_buckets),
             )
         if args.require_amplification:
-            require_complete_amplification(result)
+            require_any_amplification(result)
         return result
     except Exception as exc:
         if args.require_amplification:
