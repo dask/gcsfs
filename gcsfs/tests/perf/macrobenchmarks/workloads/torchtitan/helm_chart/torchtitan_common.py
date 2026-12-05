@@ -10,6 +10,7 @@ import importlib
 import logging
 import os
 import re
+import sys
 import time
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
@@ -77,6 +78,18 @@ def synchronize_device(device: Any = None) -> None:
 
 def keep_sample(sample: Any) -> bool:
     return sample is not None
+
+
+def emit_line(text: str) -> None:
+    """Write ``text`` plus its newline to stdout in one write, then flush.
+
+    torchrun starts workers with ``python -u``, where ``print`` writes the text
+    and the newline separately, so lines from concurrent ranks can merge and
+    break ``hf.py`` parsing. One write per line keeps each line whole, as the
+    Lightning workload's logging ``StreamHandler`` does.
+    """
+    sys.stdout.write(text + "\n")
+    sys.stdout.flush()
 
 
 @dataclass(frozen=True, slots=True)
@@ -190,10 +203,9 @@ def maybe_exclude_incompatible_dataloader(
     if dataloader_key not in exclude_from_loading:
         exclude_from_loading.append(dataloader_key)
     if global_rank() == 0:
-        print(
+        emit_line(
             f"WARNING: Skipping dataloader state restore: checkpoint has state for "
             f"{len(saved_ranks)} DP ranks, current DP degree is {current_dp_degree}.",
-            flush=True,
         )
     return True
 
@@ -206,10 +218,9 @@ class CheckpointDeleteLogBridge(logging.Filter):
             path, seconds = record.args[0], float(record.args[1])
             match = _STEP_DIR_RE.search(str(path))
             step = int(match.group(1)) if match else -1
-            print(
+            emit_line(
                 f"Finished deleting checkpoint {path} in {seconds:.4f} seconds "
                 f"for global_step {step} from rank {global_rank()}",
-                flush=True,
             )
         return True
 
@@ -233,11 +244,10 @@ def print_dataset_build(
     duration_s: float, dataset_path: str, *, rank: int | None = None
 ) -> None:
     resolved_rank = global_rank() if rank is None else rank
-    print(
+    emit_line(
         f"Dataset Build : Rank : {resolved_rank} : "
         f"Duration : {duration_s:.4f} seconds : "
         f"Path: {dataset_path}",
-        flush=True,
     )
 
 
@@ -250,11 +260,10 @@ def print_data_wait(
     rank: int | None = None,
 ) -> None:
     resolved_rank = global_rank() if rank is None else rank
-    print(
+    emit_line(
         f"Data Wait : Rank : {resolved_rank} : Fetch : {fetch_index} : "
         f"Action : {action} : "
         f"Duration : {duration_s:.6f} seconds : Total : {total_s:.6f} seconds",
-        flush=True,
     )
 
 
@@ -312,11 +321,10 @@ def print_step_metrics(
     # Loss may be a device tensor; read it only on the rank that prints.
     loss_value = float(loss.item() if hasattr(loss, "item") else loss)
     throughput = samples_per_step / duration_s if duration_s > 0 else 0.0
-    print(
+    emit_line(
         f"Global Rank: 0 | Step: {step} | "
         f"Loss: {abs(loss_value):.4f} | Step Time: {duration_s:.4f}s | "
         f"Throughput: {throughput:.2f} samples/s",
-        flush=True,
     )
 
 
@@ -330,16 +338,14 @@ def print_checkpoint_restore(
 ) -> None:
     resolved_rank = global_rank() if rank is None else rank
     resolved_end = time.time() if end_wall is None else end_wall
-    print(
+    emit_line(
         f"Checkpoint Restore Start : Rank : {resolved_rank} : "
         f"Start time: {start_wall:.4f} seconds : Path: {load_path}",
-        flush=True,
     )
-    print(
+    emit_line(
         f"Finished restoring checkpoint : Rank : {resolved_rank} : "
         f"Duration: {duration_s:.4f} seconds : "
         f"End Time: {resolved_end:.4f} seconds : Path: {load_path}",
-        flush=True,
     )
 
 
@@ -352,15 +358,13 @@ def print_checkpoint_save(
     rank: int | None = None,
 ) -> None:
     resolved_rank = global_rank() if rank is None else rank
-    print(
+    emit_line(
         f"Checkpoint Save : Rank: {resolved_rank} : Step: {step} : "
         f"Start time: {start_wall:.4f} seconds: Path: {ckpt_dir}",
-        flush=True,
     )
-    print(
+    emit_line(
         f"Finished saving checkpoint to {ckpt_dir} in {duration_s:.4f} seconds "
         f"for global_step {step} from rank {resolved_rank}",
-        flush=True,
     )
 
 
@@ -374,10 +378,9 @@ def print_checkpoint_size(step: int, ckpt_dir: str) -> None:
     except Exception as exc:
         logging.warning("Could not measure checkpoint size: %s", exc)
     else:
-        print(
+        emit_line(
             f"Checkpoint Size : Rank : 0 : Step : {step} : "
             f"Bytes : {total_bytes} : Path: {ckpt_dir}",
-            flush=True,
         )
 
 
@@ -397,7 +400,7 @@ def print_dataloader_summary(
         f"|  {mean_wait:<17.6f} |  {fetch_count:<17d} "
         f"|  {fetch_wait_s:<17.6f} |  {blocked_pct:<17.2f} |"
     )
-    print(f"{sep}\n{header}\n{sep}\n{row}\n{sep}", flush=True)
+    emit_line(f"{sep}\n{header}\n{sep}\n{row}\n{sep}")
 
 
 def print_cuda_memory_summary(*, rank: int | None = None) -> None:
@@ -407,11 +410,10 @@ def print_cuda_memory_summary(*, rank: int | None = None) -> None:
         return
     resolved_rank = global_rank() if rank is None else rank
     if torch.cuda.is_available() and resolved_rank == 0:
-        print(
+        emit_line(
             f"GPU Memory : Rank : 0 : "
             f"Max Allocated : {torch.cuda.max_memory_allocated() / 1024**3:.2f} GiB : "
             f"Max Reserved : {torch.cuda.max_memory_reserved() / 1024**3:.2f} GiB",
-            flush=True,
         )
 
 

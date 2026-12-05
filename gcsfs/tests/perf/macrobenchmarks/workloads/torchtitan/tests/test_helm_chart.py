@@ -167,6 +167,66 @@ class TestLauncherFailFast:
 
 
 class TestCommonHelpers:
+    def test_metric_emitters_write_each_line_once(self, monkeypatch):
+        writes: list[str] = []
+
+        class _Recorder:
+            def write(self, text: str) -> int:
+                writes.append(text)
+                return len(text)
+
+            def flush(self) -> None:
+                pass
+
+        monkeypatch.delenv("RANK", raising=False)
+        monkeypatch.setattr(sys, "stdout", _Recorder())
+        common.print_dataset_build(1.5, "gs://b/dataset16")
+        common.print_data_wait(3, "setup_train_dataloader", 0.1, 0.2)
+        common.print_step_metrics(2, 1.25, 1.0, 8)
+        common.print_checkpoint_restore(1.0, 2.0, "gs://b/ckpts/run/step-1")
+        common.print_checkpoint_save(2, 1.0, 3.0, "gs://b/ckpts/run/step-2")
+        common.CheckpointDeleteLogBridge().filter(
+            logging.LogRecord(
+                common.CHECKPOINTER_LOGGER,
+                logging.INFO,
+                __file__,
+                0,
+                common.DELETED_MSG,
+                ("gs://b/ckpts/run/step-1", 0.5),
+                None,
+            )
+        )
+        # One write per line: restore and save emit two lines each. print()
+        # would write the text and the newline separately.
+        assert len(writes) == 8
+        assert all(w.endswith("\n") and w.count("\n") == 1 for w in writes)
+
+    def test_concurrent_ranks_keep_metric_lines_whole(self):
+        # torchrun runs every rank with `python -u` on one shared stdout pipe.
+        child = (
+            "import sys\n"
+            f"sys.path.insert(0, {str(HELM_CHART_DIR)!r})\n"
+            "import torchtitan_common as common\n"
+            "for i in range(500):\n"
+            "    common.print_data_wait(i, 'setup_train_dataloader', 0.1, 0.2,"
+            " rank=int(sys.argv[1]))\n"
+        )
+        ranks = " & ".join(f'"$PY" -u -c "$CHILD" {rank}' for rank in range(8))
+        result = subprocess.run(
+            ["bash", "-c", f"{ranks}; wait"],
+            env={"PY": sys.executable, "CHILD": child},
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=True,
+        )
+        lines = result.stdout.splitlines()
+        assert len(lines) == 8 * 500
+        assert all(
+            line.startswith("Data Wait : Rank : ") and line.count("Data Wait") == 1
+            for line in lines
+        )
+
     def test_compute_parallelism_degrees_5d(self):
         degrees = common.compute_parallelism_degrees(
             world_size=32,
