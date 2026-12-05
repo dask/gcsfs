@@ -53,7 +53,12 @@ from .telemetry.wrapper import (
     wrap_file_methods,
 )
 from .utils import as_byte_buffer, is_empty_range
-from .zb_hns_utils import DEFAULT_CONCURRENCY, MAX_PREFETCH_SIZE, _on_loop_thread
+from .zb_hns_utils import (
+    DEFAULT_CONCURRENCY,
+    MAX_PREFETCH_SIZE,
+    SUPPORTED_FIXED_KEY_METADATA,
+    _on_loop_thread,
+)
 
 logger = logging.getLogger("gcsfs")
 
@@ -118,14 +123,6 @@ def _validate_rm_concurrency(concurrency):
             f"concurrency must be a positive integer or None, got {concurrency!r}"
         )
 
-
-SUPPORTED_FIXED_KEY_METADATA = {
-    "content_encoding": "contentEncoding",
-    "cache_control": "cacheControl",
-    "content_disposition": "contentDisposition",
-    "content_language": "contentLanguage",
-    "custom_time": "customTime",
-}
 
 # Define allowed parameters for the GCS list API
 _VALID_LIST_PARAMS = {

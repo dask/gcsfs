@@ -396,9 +396,8 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
             default, writes to RCU buckets use the HTTP upload path and create
             ``STANDARD`` objects, as on a bucket without the cache. Reads use
             gRPC either way. A ``RAPID`` object stays in one zone until GCS
-            copies it to regional storage; these writes ignore
-            ``content_type``, ``metadata`` and ``fixed_key_metadata``, and
-            reject ``kms_key_name`` with ``NotImplementedError``. Can also be set with
+            copies it to regional storage; these writes reject
+            ``kms_key_name`` with ``NotImplementedError``. Can also be set with
             ``FSSPEC_GCS_RCU_RAPID_WRITE=true`` or
             ``fsspec.config.conf.setdefault("gcs", {})["rcu_rapid_write"] = True``.
             Has no effect on Zonal buckets, which always use the appendable
@@ -1109,16 +1108,12 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
         }
         if kms_key_name:
             init_kwargs["kms_key_name"] = kms_key_name
-        if (
-            metadata
-            or fixed_key_metadata
-            or (content_type and content_type != "application/octet-stream")
-        ):
-            init_kwargs.update(
-                content_type=content_type,
-                metadata=metadata,
-                fixed_key_metadata=fixed_key_metadata,
-            )
+        if content_type is not None:
+            init_kwargs["content_type"] = content_type
+        if metadata:
+            init_kwargs["metadata"] = metadata
+        if fixed_key_metadata:
+            init_kwargs["fixed_key_metadata"] = fixed_key_metadata
         try:
             return await zb_hns_utils.init_aaow(
                 self.grpc_client,
@@ -2908,7 +2903,7 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
         consistency: str, optional
             Ignored by appendable and parallel uploads.
         content_type: str, optional
-            Sets the new object's content type.
+            Sets the new object's content type. Guessed from ``lpath`` when unset.
         chunksize: int, optional
             The size of chunks to upload data in.
         callback: fsspec.callbacks.Callback, optional
@@ -2991,6 +2986,10 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
             finalize_on_close = self._resolve_finalize_on_close(
                 layout, kwargs.get("finalize_on_close")
             )
+            if content_type is None:
+                content_type = (
+                    mimetypes.guess_type(lpath)[0] or "application/octet-stream"
+                )
             with open(lpath, "rb") as f:
                 try:
                     writer = await self._init_aaow(
