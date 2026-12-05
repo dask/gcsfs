@@ -117,10 +117,9 @@ def resolve_parallelism(
     ):
         updates["enable_tpu_topo_mesh"] = False
         if common.global_rank() == 0:
-            print(
+            common.emit_line(
                 "WARNING: Disabling enable_tpu_topo_mesh: this torch's DeviceMesh "
-                "lacks preserve_rank_order (needs torch>=2.15).",
-                flush=True,
+                "lacks preserve_rank_order (needs torch>=2.15)."
             )
     return dataclasses.replace(template, **updates)
 
