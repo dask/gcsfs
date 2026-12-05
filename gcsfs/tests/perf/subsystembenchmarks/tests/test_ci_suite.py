@@ -652,6 +652,95 @@ def test_cloudbuild_nightly_mode_names_and_checks_the_bucket_type(tmp_path):
     assert "unknown _BUCKET_TYPE" in err
 
 
+def test_cloudbuild_declares_parallel_upload_substitution():
+    cb = yaml.safe_load(_cloudbuild_yaml())
+    assert cb["substitutions"]["_PARALLEL_UPLOAD"] == ""
+    (step,) = [s for s in cb["steps"] if s["id"] == "init-variables"]
+    assert "_PARALLEL_UPLOAD=${_PARALLEL_UPLOAD}" in step["env"]
+
+
+@pytest.mark.parametrize(
+    "value, exported", [("", "''"), ("true", "true"), ("false", "false")]
+)
+def test_cloudbuild_nightly_exports_parallel_upload(tmp_path, value, exported):
+    exports, err = _init_variables(
+        tmp_path, _GROUP="checkpointing/pytorch_lightning", _PARALLEL_UPLOAD=value
+    )
+    assert exports is not None, err
+    assert exports["PARALLEL_UPLOAD"] == exported
+
+
+@pytest.mark.parametrize(
+    "subs",
+    [
+        {"_GROUP": "dataloading/huggingface_datasets"},
+        {"_GROUP": "checkpointing/pytorch_lightning", "_BUCKET_TYPE": "hns_rcu_warm"},
+        {
+            "_GROUP": "checkpointing/pytorch_lightning",
+            "_BUCKET_TYPE": "standard_rcu_cold",
+        },
+    ],
+)
+def test_cloudbuild_nightly_rejects_parallel_upload_runs_without_saves(tmp_path, subs):
+    """Fails before the VM is created, like run.py would on the VM."""
+    exports, err = _init_variables(tmp_path, _PARALLEL_UPLOAD="true", **subs)
+    assert exports is None
+    assert "_PARALLEL_UPLOAD=true" in err
+
+
+def test_cloudbuild_nightly_rejects_unknown_parallel_upload(tmp_path):
+    exports, err = _init_variables(tmp_path, _PARALLEL_UPLOAD="bogus")
+    assert exports is None
+    assert "_PARALLEL_UPLOAD" in err
+
+
+def test_cloudbuild_ci_mode_ignores_parallel_upload(tmp_path):
+    exports, err = _init_variables(tmp_path, _MODE="ci", _PARALLEL_UPLOAD="bogus")
+    assert exports is not None, err
+    assert exports["PARALLEL_UPLOAD"] == "''"
+
+
+@pytest.mark.parametrize("value", ["", "true"])
+def test_run_benchmarks_passes_parallel_upload_only_when_set(tmp_path, value):
+    home = tmp_path / "home"
+    activate = home / "gcsfs" / "env" / "bin" / "activate"
+    activate.parent.mkdir(parents=True)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    argv_log = tmp_path / "python_argv"
+    (bin_dir / "python").write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" > {argv_log}\n')
+    (bin_dir / "python").chmod(0o755)
+    activate.write_text(f'export PATH="{bin_dir}:$PATH"\n')
+    build_vars = {
+        "GROUP": "checkpointing/pytorch_lightning",
+        "SWEEP_AXES": "",
+        "FILTER": "",
+        "BUCKET_PREFIX": "p",
+        "BUCKET_TYPE": "regional",
+        "PROJECT_ID": "proj",
+        "REGION": "us-central1",
+        "ZONE": "us-central1-a",
+        "MODEL_ID": "",
+        "PARALLEL_UPLOAD": value,
+    }
+    (home / "ssb_cloudbuild.env").write_text(
+        "".join(f"export {k}={shlex.quote(v)}\n" for k, v in build_vars.items())
+    )
+    script = os.path.join(
+        _REPO_ROOT, "cloudbuild", "subsystembenchmarks", "scripts", "run-benchmarks.sh"
+    )
+
+    subprocess.run(
+        ["bash", script],
+        env={"HOME": str(home), "PATH": os.environ["PATH"]},
+        check=True,
+        capture_output=True,
+    )
+
+    flags = [a for a in argv_log.read_text().splitlines() if "--parallel-upload" in a]
+    assert flags == ([f"--parallel-upload={value}"] if value else [])
+
+
 def test_cloudbuild_reaps_leaked_ci_and_nightly_case_buckets_only():
     script = _cloudbuild_step_script("cleanup-leaked-resources")
     pattern = re.search(r"=~ (\^\$\{_INFRA_PREFIX\}\S+) \]\]", script).group(1)

@@ -67,6 +67,10 @@ substitutions:
   # _WORKLOAD=adk-agent only: iterative-workspace, genmedia-pipeline or
   # hitl-handoff. Needs _SEED_CHECKPOINT=false.
   _SCENARIO: "iterative-workspace"
+  # _WORKLOAD=hf-datasets-pytorch-lightning only: "" (gcsfs default), true or
+  # false turns gcsfs parallel upload on or off for the measured run. true needs
+  # _TRAINING_STRATEGY ddp, fsdp_full or model_parallel_full.
+  _PARALLEL_UPLOAD: ""
 
 # Each step's logic lives in scripts/<step>.sh; the step bodies below are just
 # the env wiring (Cloud Build substitutions reach the scripts as environment
@@ -112,6 +116,7 @@ steps:
       - "_WORKLOAD_TIMEOUT_SECONDS=${_WORKLOAD_TIMEOUT_SECONDS}"
       - "_RCU_WARMUP_SETTLE_SECONDS=${_RCU_WARMUP_SETTLE_SECONDS}"
       - "_RUN_SOURCE=${_RUN_SOURCE}"
+      - "_PARALLEL_UPLOAD=${_PARALLEL_UPLOAD}"
     args: ["cloudbuild/macrobenchmarks/scripts/init_variables.sh"]
     waitFor: ["-"]
 
@@ -258,6 +263,7 @@ steps:
       - "_DATALOADER_PREFETCH_FACTOR=${_DATALOADER_PREFETCH_FACTOR}"
       - "_TORCH_DISTRIBUTED_TIMEOUT_SECONDS=${_TORCH_DISTRIBUTED_TIMEOUT_SECONDS}"
       - "_WORKLOAD_TIMEOUT_SECONDS=${_WORKLOAD_TIMEOUT_SECONDS}"
+      - "_PARALLEL_UPLOAD=${_PARALLEL_UPLOAD}"
     args: ["cloudbuild/macrobenchmarks/scripts/run_workload.sh"]
     waitFor: ["rcu-prepare-reads"]
 
@@ -297,6 +303,7 @@ steps:
       - "_SHUFFLE_BUFFER_SIZE=${_SHUFFLE_BUFFER_SIZE}"
       - "_SHUFFLE_MAX_BUFFER_INPUT_SHARDS=${_SHUFFLE_MAX_BUFFER_INPUT_SHARDS}"
       - "_DATALOADER_PREFETCH_FACTOR=${_DATALOADER_PREFETCH_FACTOR}"
+      - "_PARALLEL_UPLOAD=${_PARALLEL_UPLOAD}"
     args: ["cloudbuild/macrobenchmarks/scripts/scrape_metrics.sh"]
     waitFor: ["run-workload"]
 

@@ -272,6 +272,9 @@ fi
 if [[ -n "${SSB_MODEL_ID:-}" ]]; then
   RUN_ARGS+=(--model-id "${SSB_MODEL_ID}")
 fi
+if [[ -n "${SSB_PARALLEL_UPLOAD:-}" ]]; then
+  RUN_ARGS+=(--parallel-upload "${SSB_PARALLEL_UPLOAD}")
+fi
 if [[ "${SSB_REQUIRE_AMPLIFICATION:-0}" == "1" ]]; then
   RUN_ARGS+=(--require-amplification)
 fi

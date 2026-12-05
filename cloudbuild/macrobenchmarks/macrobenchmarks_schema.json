@@ -26,6 +26,7 @@
       {"name": "training_strategy", "type": "STRING", "description": "Parallel training strategy: ddp, fsdp_sharded, fsdp_full, model_parallel_sharded, or model_parallel_full (the model_parallel_* values use ModelParallelStrategy with the tensor_parallel_size/data_parallel_size columns)."},
       {"name": "tensor_parallel_size", "type": "INTEGER", "description": "ModelParallelStrategy tensor-parallel degree (TP); ranks the model is tensor-sharded across within the device mesh. N/A for non-model_parallel runs."},
       {"name": "data_parallel_size", "type": "INTEGER", "description": "ModelParallelStrategy data-parallel degree (DP = world_size / TP); FSDP2 replica groups across the device mesh. N/A for non-model_parallel runs."},
+      {"name": "parallel_upload", "type": "BOOLEAN", "description": "Whether _PARALLEL_UPLOAD turned gcsfs parallel upload on (true) or off (false) for the measured run. N/A when the run follows the gcsfs default."},
       {"name": "simulated_step_compute_seconds", "type": "FLOAT", "description": "Configured per-step simulated compute time in seconds (the training_step sleep standing in for GPU forward+backward)."},
       {"name": "per_device_train_batch_size", "type": "INTEGER", "description": "Per-rank micro-batch size fed to the dataloader."},
       {"name": "gradient_accumulation_steps", "type": "INTEGER", "description": "Number of micro-batches accumulated per optimizer step."},

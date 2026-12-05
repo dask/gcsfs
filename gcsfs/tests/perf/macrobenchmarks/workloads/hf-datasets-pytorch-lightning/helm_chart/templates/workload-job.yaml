@@ -115,6 +115,15 @@ spec:
               - name: FSSPEC_GCS_RCU_RAPID_WRITE
                 value: "true"
               {{- end }}
+              {{- $parallelUpload := $root.Values.gcsfs.parallelUpload }}
+              {{- if and (not (kindIs "invalid" $parallelUpload)) (ne (toString $parallelUpload) "") }}
+              - name: FSSPEC_GCS_PARALLEL_UPLOAD
+                value: {{ $parallelUpload | toString | quote }}
+              {{- end }}
+              {{- if $root.Values.gcsfs.finalizeOnClose }}
+              - name: FSSPEC_GCS_FINALIZE_ON_CLOSE
+                value: "true"
+              {{- end }}
               - name: CHECKPOINT_WRITE_INTERVAL
                 value: "{{ $root.Values.workload.ckptWriterInterval }}"
               - name: CKPT_TO_KEEP

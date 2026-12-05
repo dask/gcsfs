@@ -23,8 +23,18 @@ echo "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "${WORKSPACE_DIR}/start_time.txt"
 # checkpoint writes stay RAPID, while *_rcu_warm and *_rcu_cold write STANDARD
 # over HTTP by default.
 shared_workload_helm_args
+# Parallel upload is set on the measured run only, so both arms restore the same
+# seed checkpoint. Zonal writes use parallel upload only when finalized.
+PARALLEL_UPLOAD_ARGS=()
+if [ -n "${_PARALLEL_UPLOAD:-}" ]; then
+  PARALLEL_UPLOAD_ARGS+=(--set-string gcsfs.parallelUpload="${_PARALLEL_UPLOAD}")
+  if [ "${_PARALLEL_UPLOAD}" = "true" ] && [ "${_BUCKET_TYPE}" = "zonal" ]; then
+    PARALLEL_UPLOAD_ARGS+=(--set gcsfs.finalizeOnClose=true)
+  fi
+fi
 helm install "$RUN_ID" "$CHART" -f "$CHART/values_base.yaml" \
   "${SHARED_HELM_ARGS[@]}" \
+  "${PARALLEL_UPLOAD_ARGS[@]}" \
   --set gcsfs.ckptWritePath="gs://$CHECKPOINT_BUCKET/checkpoints" \
   --set-string gcsfs.ckptLoadPath="${EFFECTIVE_LOAD_PATH}" \
   --set workload.steps="${_STEPS}" \

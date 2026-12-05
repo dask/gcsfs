@@ -124,3 +124,41 @@ def test_rcu_warm_and_cold_runs_drop_checkpoint_saves(
 ):
     monkeypatch.setenv("GCSFS_SUBSYSTEM_BUCKET_TYPE", bucket_type)
     assert {c.scenario for c in _cases()} == scenarios
+
+
+def test_parallel_upload_true_runs_only_single_file_saves(monkeypatch):
+    """Only Lightning's single-file saves use parallel upload, so a run with it
+    on skips loads and sharded saves and distinguishes its case IDs."""
+    monkeypatch.delenv("GCSFS_SUBSYSTEM_PARALLEL_UPLOAD", raising=False)
+    off_names = {
+        c.strategy: c.name
+        for c in _cases()
+        if c.scenario == "checkpoint_write"
+        and c.strategy in {"single", "ddp", "fsdp_full", "model_parallel_full"}
+    }
+    monkeypatch.setenv("GCSFS_SUBSYSTEM_PARALLEL_UPLOAD", "true")
+    cases = _cases()
+    assert {c.scenario for c in cases} == {"checkpoint_write"}
+    assert {c.strategy for c in cases} == set(off_names)
+    assert {c.strategy: c.name for c in cases} == {
+        strategy: f"{name}-parallel-upload" for strategy, name in off_names.items()
+    }
+
+
+@pytest.mark.parametrize("value", ["false", None])
+def test_parallel_upload_false_or_unset_keeps_every_case(monkeypatch, value):
+    monkeypatch.delenv("GCSFS_SUBSYSTEM_PARALLEL_UPLOAD", raising=False)
+    every_case = [c.name for c in _cases()]
+    if value is not None:
+        monkeypatch.setenv("GCSFS_SUBSYSTEM_PARALLEL_UPLOAD", value)
+    assert [c.name for c in _cases()] == every_case
+
+
+def test_public_gcsfs_parallel_upload_env_does_not_filter_cases(monkeypatch):
+    """Exporting FSSPEC_GCS_PARALLEL_UPLOAD in a developer shell must not change
+    case generation."""
+    monkeypatch.delenv("GCSFS_SUBSYSTEM_PARALLEL_UPLOAD", raising=False)
+    monkeypatch.delenv("FSSPEC_GCS_PARALLEL_UPLOAD", raising=False)
+    every_case = [c.name for c in _cases()]
+    monkeypatch.setenv("FSSPEC_GCS_PARALLEL_UPLOAD", "true")
+    assert [c.name for c in _cases()] == every_case

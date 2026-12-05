@@ -13,6 +13,9 @@ location: ""
 bucketType: "regional"
 zone: ""
 modelId: ""
+# "true" or "false" turns gcsfs parallel upload on or off for the run; empty
+# follows the gcsfs default.
+parallelUpload: ""
 resultsUri: ""
 resultsBranch: ""
 runId: ""

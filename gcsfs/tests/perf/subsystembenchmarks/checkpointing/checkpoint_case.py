@@ -6,6 +6,9 @@ import fsspec
 import psutil
 
 from gcsfs.tests.perf.subsystembenchmarks._common import nodes
+from gcsfs.tests.perf.subsystembenchmarks.checkpointing.configurator import (
+    parallel_upload_switch,
+)
 from gcsfs.tests.perf.subsystembenchmarks.checkpointing.driver import CheckpointDriver
 from gcsfs.tests.perf.subsystembenchmarks.dataloading import rcu
 from gcsfs.tests.perf.subsystembenchmarks.dataloading.driver import assert_fsspec_gcsfs
@@ -54,6 +57,27 @@ def run_in_child(target, *args) -> None:
         raise RuntimeError(
             f"driver.{target.__name__} failed with exitcode {p.exitcode}"
         )
+
+
+def _parallel_upload_used(fs, bucket_type, size_bytes) -> bool:
+    """Whether gcsfs uploads a save of ``size_bytes`` with a parallel upload.
+
+    Mirrors the routing in ``_pipe_file``: the option must be on, writes on the
+    gRPC path (Zonal, ``*_rcu_z``) must finalize, and the save must reach
+    ``parallel_upload_threshold``.
+    """
+    used = bool(getattr(fs, "parallel_upload", False))
+    finalize_on_close = getattr(fs, "finalize_on_close", None)
+    if bucket_type == "zonal":
+        # Zonal writes stay unfinalized unless finalize_on_close is True.
+        used = used and bool(finalize_on_close)
+    elif rcu.rcu_state(bucket_type) == "z":
+        # RCU writes finalize unless finalize_on_close is False.
+        used = used and (finalize_on_close is None or bool(finalize_on_close))
+    threshold = getattr(fs, "parallel_upload_threshold", None)
+    if isinstance(threshold, int) and not isinstance(threshold, bool):
+        used = used and size_bytes >= threshold
+    return used
 
 
 def run_checkpoint_case(
@@ -180,6 +204,10 @@ def run_checkpoint_case(
             }
         )
         benchmark.extra_info.update(params.extra_columns())
+        if parallel_upload_switch() and "write" in params.scenario:
+            benchmark.extra_info["parallel_upload"] = _parallel_upload_used(
+                fs, params.bucket_type, physical_size_bytes
+            )
         if result.extra_columns:
             benchmark.extra_info.update(result.extra_columns)
             if "dcp_read_bytes_fetched_total" in result.extra_columns:
