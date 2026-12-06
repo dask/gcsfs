@@ -9,17 +9,26 @@ from lightning.pytorch.trainer.call import _call_configure_model
 from lightning.pytorch.trainer.states import TrainerFn
 from torch.utils.data import DataLoader
 
+from gcsfs.tests.perf.subsystembenchmarks.checkpointing._dist import (
+    MAX_RANKS,
+    cpu_main_path,
+    run_split,
+    setup_distributed_env,
+)
 from gcsfs.tests.perf.subsystembenchmarks.checkpointing.driver import (
     CheckpointDriver,
     CheckpointResult,
+)
+from gcsfs.tests.perf.subsystembenchmarks.checkpointing.model_staging import (
+    stage_gcs_model,
 )
 from gcsfs.tests.perf.subsystembenchmarks.checkpointing.pytorch_lightning.common import (
     DummyDataset,
     DummyModel,
     get_strategy,
     is_distributed_strategy,
-    run_split,
-    setup_distributed_env,
+    run_single_worker,
+    run_worker,
 )
 
 
@@ -94,7 +103,8 @@ def _setup_read_trainer(prefix, params, world_size=1, strategy=None):
 
 
 def _load_step(trainer, ckpt_path):
-    trainer.strategy.load_checkpoint(ckpt_path)
+    # FSDP/ModelParallel otherwise torch.load(weights_only=False) the GCS objects.
+    trainer.strategy.load_checkpoint(ckpt_path, weights_only=True)
 
 
 def _rank_load(rank, world_size, port, prefix, params, q):
@@ -122,6 +132,10 @@ def _rank_load(rank, world_size, port, prefix, params, q):
 
 class PLCheckpointReadDriver(CheckpointDriver):
     def setup(self, prefix, params):
+        if not cpu_main_path():
+            self._setup_accelerator(prefix, params)
+            return
+
         if is_distributed_strategy(params.strategy):
             setup_world_size = (
                 getattr(params, "setup_world_size", None) or params.world_size
@@ -146,6 +160,9 @@ class PLCheckpointReadDriver(CheckpointDriver):
             )
 
     def run(self, prefix, params):
+        if not cpu_main_path():
+            return self._run_accelerator(prefix, params)
+
         if is_distributed_strategy(params.strategy):
             durations = run_split(prefix, params, _rank_load)
             return CheckpointResult(durations=durations)
@@ -161,3 +178,36 @@ class PLCheckpointReadDriver(CheckpointDriver):
             durations.append(end - begin)
 
         return CheckpointResult(durations=durations)
+
+    def read_count(self, params) -> int:
+        if params.strategy in ("ddp", "fsdp_full", "model_parallel_full"):
+            return min(params.world_size, MAX_RANKS)
+        return 1
+
+    def _setup_accelerator(self, prefix, params):
+        stage_gcs_model(params.model_id)
+        if is_distributed_strategy(params.strategy):
+            run_worker(
+                "setup_load",
+                prefix,
+                params,
+                world_size=getattr(params, "setup_world_size", None)
+                or params.world_size,
+                rdzv_id=f"{params.name}-setup",
+            )
+        else:
+            run_single_worker("single_setup_load", prefix, params)
+
+    def _run_accelerator(self, prefix, params):
+        if is_distributed_strategy(params.strategy):
+            data = run_worker(
+                "load",
+                prefix,
+                params,
+                world_size=params.world_size,
+                rdzv_id=f"{params.name}-load",
+                expect_result=True,
+            )
+        else:
+            data = run_single_worker("single_load", prefix, params, expect_result=True)
+        return CheckpointResult(durations=data["durations"])

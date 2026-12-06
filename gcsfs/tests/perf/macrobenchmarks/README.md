@@ -1,112 +1,301 @@
 # GCSFS Macrobenchmarks
 
-## Introduction
+A macrobenchmark is an end-to-end, training-shaped run on GKE that measures
+one `gcsfs` build under realistic storage I/O:
 
-The GCSFS macrobenchmark is an end-to-end, training-shaped performance test. It
-runs a **Llama 3.1 8B PyTorch-Lightning CPU simulation** that reproduces the
-Google Cloud Storage IO pattern of a real distributed fine-tuning job -- a
-streaming parquet dataset read plus periodic full-state-dict checkpoint writes
-and restores -- **without requiring GPUs**. Every gs:// access flows through
-`gcsfs`/`fsspec`, so the benchmark measures how a *specific `gcsfs` build*
-behaves under a realistic ML workload.
+- streaming Parquet dataset reads,
+- periodic checkpoint writes,
+- checkpoint restore, and
+- deletion of old checkpoints.
 
-The simulation loads the **real** Llama 3.1 8B weights (held frozen) so the
-serialized checkpoints are production-sized, and replaces GPU compute with a
-configurable `time.sleep(...)` per training step. This isolates storage IO --
-the thing under test -- from accelerator compute.
+Dataset reads and checkpoint transfers to and from `gs://` go through
+`gcsfs`/`fsspec`.
 
-> **This README describes the workload itself (what it is and what it
-> measures).** To actually run the benchmark and collect metrics, use the Cloud
-> Build automation documented in
-> [`cloudbuild/macrobenchmarks/README.md`](../../../../cloudbuild/macrobenchmarks/README.md).
+To run it, use Cloud Build; see
+[`cloudbuild/macrobenchmarks/README.md`](../../../../cloudbuild/macrobenchmarks/README.md).
 
-## Workload architecture
+## Workloads
 
-A run is a Kubernetes JobSet on a GKE cluster, deployed by a Helm chart. The
-execution chain, from the outside in:
+Choose a workload with the Cloud Build substitution `_WORKLOAD`.
 
-1. **Helm chart** (`workloads/hf-pytorch-lightning-cpu/helm_chart/`) renders the
-   Kubernetes objects and injects the run's configuration (steps, checkpoint
-   interval, batch size, training strategy, gs:// paths, ...) from
-   `values_base.yaml` plus `--set` overrides.
-2. **JobSet** schedules one pod per node onto the dedicated node pool (pinned via
-   `nodeSelector`), wiring up the multi-node rendezvous (`MASTER_ADDR`,
-   `MASTER_PORT`, `NODE_RANK`, ...).
-3. **`launcher.sh`** runs inside each pod: it installs the requested Python
-   packages (including the `gcsfs` build under test), pre-downloads the model if
-   `MODEL_ID` is a `gs://` path, and finally invokes `torchrun`.
-4. **`torchrun`** starts the per-node ranks (processes that stand in for GPU
-   chips) and launches the simulation.
-5. **`llama_3_1_8b_cpu_sim.py`** is the actual workload: it streams the parquet
-   dataset (sharded per rank), holds the frozen Llama model, sleeps for the
-   simulated compute time each step, and writes/restores full-state-dict
-   checkpoints through `gcsfs`.
+| Workload | Stack | Compute |
+| :-- | :-- | :-- |
+| `hf-datasets-pytorch-lightning` (Cloud Build `_WORKLOAD` default) | Hugging Face Datasets streaming → PyTorch Lightning, launched with `torchrun` | CPU only. See below. |
+| `ray-data-ray-train-pytorch` (Cloud Build `_WORKLOAD`) | Ray Data → Ray Train `TorchTrainer` | CPU by default. GPU with `workload.gpu=true`. |
+| `torchtitan` (Helm deployment on GPU cluster) | Upstream TorchTitan `main` `Trainer` (up to 5D parallelism: `PP` + `HSDP` + `CP` + `TP`) with a Grain dataloader streaming Parquet over `gcsfs` and TorchTitan's DCP checkpointer writing to `gs://` | Multi-node GPU training & checkpointing benchmark for **Llama 3.1 70B**. |
+| `adk-agent` (Cloud Build `_WORKLOAD`, with `_SCENARIO`) | ADK `FsspecArtifactService` over `gcsfs`, driven by `adk_bench.py` | CPU only, one pod. See below. |
+
+**Lightning workload**
+
+- The chart requests no GPUs, so training runs on CPU. The script uses a GPU
+  only when `torch.cuda.is_available()` is true.
+- Llama-3.1-8B is loaded and frozen. A small `Linear(8, 8)` layer provides
+  the loss.
+- With `ddp` (the default), the optimizer holds only the frozen model, so no
+  weights change.
+- Each step sleeps for `SIMULATED_STEP_COMPUTE_SECONDS` in place of real
+  compute.
+- The legacy name `hf-pytorch-lightning-cpu` is still accepted for
+  `_WORKLOAD`, and it is still the `workload_name` recorded in BigQuery.
+
+**Ray workload**
+
+- CPU mode (the default): Llama-3.1-8B is loaded and frozen. A small probe
+  model provides the loss. Each step sleeps for
+  `SIMULATED_STEP_COMPUTE_SECONDS`.
+- GPU mode (`workload.gpu=true`): real Llama training.
+
+**TorchTitan workload**
+
+- Deployed directly via Helm onto a GPU cluster (e.g., `a3-ultragpu-8g` / H200);
+  rejected by the CPU-only Cloud Build `init_variables.sh` pipeline.
+- Always runs the **latest TorchTitan `main`** (not pinned). `launcher.sh`
+  replaces the image's `torch`/`torchao` with PyTorch nightlies (`main` tracks
+  nightly) and logs the exact versions and TorchTitan commit in a
+  `Workload Versions : ...` line.
+- Runs upstream `python -m torchtitan.train` with the recipe
+  `torchtitan_train.llama3_70b_gcsfs`, which starts from upstream
+  `llama3_70b()` and only swaps in the `gs://` dataset, the `gs://` checkpoint
+  folder, the parallelism layout, and the run length. Thin `Trainer` /
+  `TrainingEngine` / `GrainDataLoader` subclasses print the metric lines
+  parsed by `metrics/parsers/hf.py`.
+- Data: Grain `HuggingFaceStreamingSource` (`datasets` streaming via `gcsfs`) →
+  tokenize → upstream concatenate-then-split packing into `SEQ_LEN` rows.
+  Each rank reads through one Grain iterator thread (no `DataLoader` worker
+  processes).
+- Uses the `flex` attention backend; upstream's default `varlen` needs
+  FlashAttention 3 in the image.
+- Trains **Llama 3.1 70B** with FP32 master weights and FP32 AdamW states and
+  BF16 compute (FSDP2 mixed precision).
+
+CPU results measure I/O behavior, not model compute speed.
+
+**ADK workload (`adk-agent`)**
+
+- Benchmarks ADK's `FsspecArtifactService` on `gs://`. It is not a training
+  workload: there is no dataset, model or checkpoint restore.
+- `adk_bench.py` calls the artifact service directly and replays the call
+  sequences of three `google/adk-recipes` patterns. `_SCENARIO` picks one:
+  - `iterative-workspace`: 32 sessions of 50 turns of small artifacts
+    (4–256 KB), with `LoadArtifactsTool`'s list before every model request,
+    version listing and one session rewind.
+  - `genmedia-pipeline`: 8 sessions saving and loading 2–100 MB images and a
+    video, then deleting the intermediate images.
+  - `hitl-handoff`: 32 sessions that upload 50–200 documents through the
+    `SaveFilesAsArtifactsPlugin` pattern, then resume in a fresh process.
+- Each scenario starts with a serial probe that counts gcsfs HTTP JSON API
+  requests per op with `microbenchmarks/request_counter.py` (shipped into the
+  chart as a symlink). Storage Control gRPC calls (HNS and zonal folder ops)
+  and Rapid data gRPC calls are not counted.
+- Correctness checks (payload hashes, metadata, versions, keys, rewind,
+  deletes, concurrent saves) run outside the timed calls. Any failure fails
+  the pod, and the build uploads no row.
+- Simulated model think time is excluded from op latency.
+
+## How a run executes
+
+Cloud Build runs these steps:
+
+1. Validate the substitutions.
+2. In parallel:
+   - clean up resources leaked by earlier builds,
+   - create the per-run buckets and copy the dataset into one of them, and
+   - create a GKE cluster.
+3. Optionally make a seed checkpoint (see below). For the Rapid Cache Ultra
+   bucket types, the steps before and after it also put the dataset and the
+   seed in the state the type measures (see the Cloud Build README).
+4. Install the workload's Helm chart.
+5. Scrape the metrics.
+6. Clean up. Fail the build if an earlier step recorded a failure.
+
+Inside the cluster:
+
+1. **Helm chart**: renders an indexed JobSet from `values_base.yaml` plus
+   `--set` overrides.
+2. **`launcher.sh`** (in every pod):
+   - installs the requirements, including the `gcsfs` build under test;
+   - stages the model (the order and the supported model sources differ per
+     chart);
+   - then starts training:
+     - Lightning: `torchrun` starts `ranksPerNode` processes per pod.
+     - Ray: pod 0 starts the Ray head and the driver, and the other pods join
+       as Ray workers. Ray Train starts `nodes × ranksPerNode` training
+       workers.
+
+The defaults are `nodes: 2` and `ranksPerNode: 4`, which gives 8 ranks.
 
 ## Training strategies
 
-`TRAINING_STRATEGY` selects the parallel-training strategy, which changes the
-checkpoint IO shape. A resume must point at a checkpoint produced by the *same*
-strategy -- cross-strategy restore is unsupported.
+`_TRAINING_STRATEGY` selects the parallelism, which sets the checkpoint shape.
 
-| Strategy       | Model sharding | Checkpoint IO exercised |
-| :------------- | :------------- | :---------------------- |
-| `ddp`          | Replicated on every rank | Single consolidated checkpoint written by rank 0. |
-| `fsdp_sharded` | Sharded across ranks | Per-rank sharded/distributed checkpoint (every rank writes its shard). |
-| `fsdp_full`    | Sharded across ranks | Consolidated to a single rank-0-written checkpoint at save time, like `ddp`. |
-| `model_parallel_sharded` | Sharded across ranks (2D mesh) | Per-rank sharded/distributed checkpoint (every rank writes its shard). |
-| `model_parallel_full` | Sharded across ranks (2D mesh) | Consolidated to a single rank-0-written checkpoint at save time. |
+| Strategy | Lightning | Ray | TorchTitan | Checkpoint |
+| :-- | :-- | :-- | :-- | :-- |
+| `ddp` | DDP | DDP | Unsupported (70B requires sharding) | One file, written by rank 0 |
+| `fsdp_full` | FSDP (`FSDPStrategy`) | FSDP2 | Unsupported (70B uses sharded DCP) | One file, written by rank 0 |
+| `fsdp_sharded` | FSDP (`FSDPStrategy`) | FSDP2 | 1D FSDP2 | One shard per rank |
+| `model_parallel_full` | `ModelParallelStrategy` | FSDP2 + tensor parallel | Unsupported (70B uses sharded DCP) | One file, written by rank 0 |
+| `model_parallel_sharded` | `ModelParallelStrategy` | FSDP2 + tensor parallel | Up to 5D Parallelism (`PP`, `dp_replicate`, `dp_shard`, `CP`, `TP`) | One shard per rank |
 
-## What this benchmark measures
+## Checkpoints
 
-The run emits one flat summary row per execution. Metrics are grouped into the
-families below. (MFU/TFLOPs are intentionally **excluded** -- this benchmark is
-about storage IO, not compute efficiency.) The concrete BigQuery column names
-for each family live in the automation README's schema section.
+The following Cloud Build settings apply across the workloads:
 
-| Metric family        | What it captures | What it isolates about GCS |
-| :------------------- | :--------------- | :------------------------- |
-| **Step time**        | Mean per-step duration, plus total/average over a "training window" (all steps) and a "stable window" (after warm-up). | End-to-end training throughput, which folds in dataloader stalls. |
-| **Checkpoint write** | Wall-time to persist the full state dict, aggregated across the run (min/avg/percentiles/p100). | Write throughput of large sequential objects to GCS. |
-| **Checkpoint restore** | Wall-time to `torch.load` a checkpoint back on resume, including the initial restore. | Read throughput / latency of the restore path. |
-| **Checkpoint delete** | Wall-time to prune old checkpoints when `checkpoints_to_keep` is exceeded. | Delete / object-lifecycle latency. |
-| **Data loading**     | Accelerator-blocked time and percentage -- how long the trainer stalled waiting on the dataloader. | Whether GCS dataset reads keep up with the training loop. |
-| **System / resource** | Per-pod peak/mean CPU cores, memory bytes, and network send/receive rates. | Host-side pressure the IO path generates. |
-| **Read amplification** | Bytes actually read from GCS vs. logical checkpoint/dataset size (amplification ratio). | Read-efficiency of `gcsfs` -- redundant or over-fetched bytes. |
+- `_CHECKPOINT_INTERVAL` sets how often a checkpoint is saved.
+- `_CKPT_TO_KEEP` sets how many checkpoints are kept. Older ones are deleted
+  from GCS.
+- `_SEED_CHECKPOINT=true` (the default) first runs a 1-step seed job that
+  writes a checkpoint, and the measured run then restores from it.
+- `_CHECKPOINT_LOAD_PATH`, if set, is restored instead of the seed checkpoint.
 
-## Repository layout
+The workloads save and restore as follows:
 
+| | Lightning | Ray | TorchTitan |
+| :-- | :-- | :-- | :-- |
+| Save | Synchronous, through Lightning `ModelCheckpoint`. | Written to a local temp directory, then uploaded asynchronously by Ray Train. At most one upload is in flight at a time. | TorchTitan's `CheckpointManager` (synchronous sharded DCP) to `gs://<ckptWritePath>/<release>-<install timestamp>/step-N` via `fsspec`/`gcsfs` (a per-install folder, so re-installing a release starts fresh instead of auto-resuming); the final save is a full checkpoint (`last_save_model_only=False`). `ckptToKeep` must be 0 (keep all) or ≥ 2. TorchTitan's background purge thread deletes old checkpoints before each save, keeping `ckptToKeep - 1`, so deletes need at least `ckptToKeep + 1` saves (defaults: saves at steps 15/30/45/50; step-15 and step-30 are deleted). |
+| Restore | Full resume through `trainer.fit(ckpt_path=...)`. | Warm start: model, optimizer, and scheduler state are restored, but step and epoch restart at 0. | Full resume from `ckptLoadPath` (`initial_load_path`, `initial_load_model_only=False`): model, optimizer, LR scheduler, Grain dataloader, and train state; training continues at the restored step + 1. |
+| Compatibility | No explicit check. | These must match the new run: schema version, format, strategy, world size, TP/DP sizes, and SHA-256 hashes of the model `config.json` and tokenizer files. | DCP reshards model and optimizer state across topologies. Upstream `GrainDataLoader` refuses to resume after a DP-degree change, so when the checkpoint's dataloader state was saved at a different DP degree the workload excludes it from loading (with a warning) and the data stream restarts. |
+
+## Metrics
+
+Each run produces one summary row. For column names, see
+[`macrobenchmarks_schema.json`](../../../../cloudbuild/macrobenchmarks/macrobenchmarks_schema.json).
+
+| Family | Covers |
+| :-- | :-- |
+| Step time | Per-step duration, over all steps and over a stable window that skips the first 10 steps. |
+| Checkpoint write / restore / delete | Duration statistics for each, checkpoint size, and write and restore throughput. |
+| Data loading | Time the trainer waited for input batches. |
+| System | The highest per-pod peak and mean CPU, memory, and network, plus peak CPU and memory as a fraction of node allocatable capacity. |
+| Read amplification | GCS bytes served ÷ ideal bytes (see below). |
+
+- **Ray checkpoint write time** covers only the upload to GCS, taking the
+  slowest rank. It does not include serializing to local staging.
+- **Dataset read amplification** = GCS bytes read from the dataset bucket ÷
+  (steps × global batch size × dataset bytes per sample).
+- **Checkpoint read amplification** = GCS bytes read from the per-run
+  checkpoint bucket ÷ size of the restored checkpoint. Reads from an external
+  `_CHECKPOINT_LOAD_PATH` bucket are not counted.
+- These columns are best effort and can be empty: system,
+  read-amplification, and restore-throughput.
+- MFU/TFLOPs are not reported.
+- `adk-agent` rows (`workload_name` `adk-<scenario>`) use the same table. They
+  fill the run-config and system columns plus the `artifact_*` and workload
+  validation columns: per-op latency mean/p50/p95/p99, requests per op,
+  throughput, artifact-bucket read bytes and requests, and validation counts.
+  Training columns stay empty.
+
+## Inputs
+
+- **`_DATASET_PATH`**: a `gs://` directory with `*.parquet` files, each with a
+  `text` column.
+  - Only top-level `*.parquet` files are read.
+  - The whole directory is copied into a per-run bucket.
+  - Dataset read amplification estimates bytes per sample from the largest
+    object in that bucket, so keep only the Parquet files there.
+  - For `torchtitan`, TorchTitan's streaming source calls
+    `split_dataset_by_node`, which shards by Parquet file when the file count
+    is divisible by the DP degree and otherwise falls back to example-level
+    interleaving (every rank reads every file). Use a file count divisible by
+    the DP degree.
+- **`_MODEL_ID`**: defaults to `gs://huggingface-model-weights/Llama-3.1-8B`.
+  - A `gs://` model is copied to the pod with `gcloud storage cp`, not
+    `gcsfs` (or staged once per node for tokenizer metadata in `torchtitan`).
+  - A Hugging Face repo ID also works, together with `_HF_TOKEN` (not for
+    `torchtitan`, which requires a `gs://` tokenizer location).
+- **`_REQUIREMENTS`**: the `gcsfs` build under test. This is required. It is
+  installed with `--no-cache-dir`.
+
+## Node-local cache
+
+All three charts mount the node directory `workload.hostCachePath` (default
+`/var/lib/gcsfs-macrobench`) at `/workload/cache` in each pod. The measured
+run on a node can then reuse what the seed run on that node downloaded. It
+caches:
+
+- pip wheels,
+- the model / tokenizer metadata, when the launcher stages it, and
+- the gcloud SDK, when the image lacks `gcloud`.
+
+Cloud Build deletes the cluster at the end of each build (unless
+`_SKIP_CLEANUP=true`), and the cache is deleted with it.
+
+To turn the cache off, set the Helm value `workload.hostCachePath=""`. Cloud
+Build does not expose this setting.
+
+## GPU
+
+Cloud Build's default `create_cluster.sh` provisions CPU nodes (`c4-standard-192`)
+and never sets `workload.gpu`, so default Cloud Build runs are CPU only.
+
+- **Ray (`ray-data-ray-train-pytorch`)**: supports `workload.gpu=true` when deployed
+  with Helm onto a GPU node pool. It then requests `ranksPerNode` GPUs per pod and
+  adds a `nvidia.com/gpu` `NoSchedule` toleration.
+- **TorchTitan (`torchtitan`)**: is a GPU-native workload for **Llama 3.1 70B**
+  that requests `ranksPerNode` GPUs per pod (default 8 GPUs/node across 2 nodes = 16 GPUs)
+  and configures GPUDirect-RDMA (`nccl-plugin-gib`) when deployed on A3 Ultra / H200 clusters.
+  The image (`nvcr.io/nvidia/pytorch:26.08-py3` by default) only provides CUDA and the
+  system libraries; `torch`/`torchao` are replaced with nightlies from
+  `workload.torchNightlyIndex` because the image's build lacks APIs TorchTitan `main` imports.
+
+## Layout
+
+```text
+workloads/
+├── hf-datasets-pytorch-lightning/helm_chart/
+│   ├── Chart.yaml
+│   ├── values_base.yaml
+│   ├── train_pytorch_lightning.py
+│   ├── launcher.sh
+│   ├── requirements.txt
+│   └── templates/          # JobSet, headless Service, ConfigMaps
+├── ray-data-ray-train-pytorch/
+│   ├── helm_chart/
+│   │   ├── Chart.yaml
+│   │   ├── values_base.yaml
+│   │   ├── llama_3_1_8b_ray_train.py
+│   │   ├── metric_logging.py
+│   │   ├── launcher.sh
+│   │   ├── requirements.txt
+│   │   ├── requirements-cpu.txt
+│   │   └── templates/      # JobSet, headless Service, ConfigMaps
+│   └── tests/
+└── torchtitan/
+│   ├── helm_chart/
+│   │   ├── Chart.yaml
+│   │   ├── values_base.yaml
+│   │   ├── torchtitan_train.py   # recipe + instrumented Trainer subclasses
+│   │   ├── launcher.sh
+│   │   ├── requirements.txt
+│   │   └── templates/      # JobSet, headless Service, ConfigMaps
+│   └── tests/
+└── adk-agent/
+    ├── helm_chart/
+    │   ├── Chart.yaml
+    │   ├── values_base.yaml
+    │   ├── adk_bench.py          # scenario driver and correctness checks
+    │   ├── request_counter.py    # symlink to microbenchmarks/request_counter.py
+    │   ├── launcher.sh
+    │   ├── requirements.txt
+    │   └── templates/      # JobSet, ConfigMaps
+    └── tests/
 ```
-workloads/hf-pytorch-lightning-cpu/helm_chart/
-├── Chart.yaml
-├── values_base.yaml            # Default knobs; overridden per run via `--set`.
-├── llama_3_1_8b_cpu_sim.py     # The workload: dataset stream + checkpoint IO.
-├── launcher.sh                 # Per-pod entrypoint: installs deps, runs torchrun.
-├── requirements.txt            # Base Python deps (the run's `_REQUIREMENTS` install last).
-└── templates/
-    ├── workload-job.yaml                    # The JobSet definition.
-    ├── workload-svc.yaml                    # Headless service for rendezvous.
-    ├── workload-config-configmap.yaml       # Mounts the sim script.
-    └── workload-launcher-configmap.yaml     # Mounts launcher.sh.
+
+### Deploying the TorchTitan GPU workload (`torchtitan`)
+
+To deploy the TorchTitan Llama 3.1 70B GPU workload (e.g., on `a3-ultragpu-8g` / H200 GKE nodes, supporting up to 5D parallelism where `WORLD_SIZE = pipelineParallelSize * dpReplicateSize * dataParallelSize * contextParallelSize * tensorParallelSize`):
+
+```bash
+helm install torchtitan-llama70b \
+  gcsfs/tests/perf/macrobenchmarks/workloads/torchtitan/helm_chart \
+  -f gcsfs/tests/perf/macrobenchmarks/workloads/torchtitan/helm_chart/values_base.yaml \
+  --set gcsfs.datasetPath=gs://<bucket>/<parquet-dataset-dir> \
+  --set gcsfs.ckptWritePath=gs://<bucket>/checkpoints \
+  --set workload.modelFlavor=70B \
+  --set workload.nodes=2 \
+  --set workload.ranksPerNode=8 \
+  --set workload.tensorParallelSize=4 \
+  --set workload.dataParallelSize=4 \
+  --set workload.dpReplicateSize=1 \
+  --set workload.contextParallelSize=1 \
+  --set workload.pipelineParallelSize=1
 ```
-
-## Dataset and model requirements
-
-The pipeline copies your inputs into per-run buckets, but you must stage them
-first:
-
-* **Dataset** (`_DATASET_PATH`): a GCS directory of `*.parquet` shards, each
-  containing a `text` column. The workload loads them with
-  `datasets.load_dataset("parquet", data_files="gs://.../*.parquet",
-  streaming=True)` and tokenizes the `text` field with the Llama tokenizer.
-* **Model** (`_MODEL_ID`): the gated Llama 3.1 8B weights, supplied either as a
-  HuggingFace repo id (requires `_HF_TOKEN`) or -- to avoid the gated download on
-  every rank -- a `gs://` directory holding a pre-staged copy of the weights and
-  tokenizer files.
-
-## Running it
-
-Standing up the GKE cluster, running the workload, scraping the metrics, and
-ingesting them into BigQuery is all driven by Cloud Build. See
-[`cloudbuild/macrobenchmarks/README.md`](../../../../cloudbuild/macrobenchmarks/README.md)
-for prerequisites, the full substitutions reference, trigger setup, and where
-the metrics land.

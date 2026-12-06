@@ -52,6 +52,20 @@ class ChecksumError(Exception):
     pass
 
 
+class GenerationMismatchError(OSError):
+    """Raised when a write with ``if_generation_match=N`` (N > 0) finds that the
+    object's current generation is not N (it was overwritten or deleted)."""
+
+    def __init__(self, path, generation):
+        super().__init__(f"{path}: object generation is not {generation}")
+        self.path = path
+        self.generation = generation
+
+    def __reduce__(self):
+        """This makes the Exception pickleable."""
+        return GenerationMismatchError, (self.path, self.generation)
+
+
 class NonRetryableError(Exception):
     """Raised when the underlying error can not be retried, or continued further."""
 
@@ -117,15 +131,16 @@ def validate_response(status, content, path, args=None):
         msg = ""
         if content:
             if hasattr(content, "decode"):
-                content = content.decode()
+                content = content.decode("utf-8", errors="replace")
             try:
                 error = json.loads(content)["error"]
                 # Sometimes the error message is a string.
                 if isinstance(error, str):
                     msg = error
                 else:
-                    msg = error["message"]
-            except json.decoder.JSONDecodeError:
+                    msg = error.get("message", "")
+            except (json.decoder.JSONDecodeError, KeyError, TypeError, AttributeError):
+                error = None
                 msg = content
 
         if status == 403:
@@ -134,10 +149,12 @@ def validate_response(status, content, path, args=None):
             raise FileExistsError(path)
         elif status == 502:
             raise requests.exceptions.ProxyError()
-        elif "invalid" in str(msg):
+        elif status != 401 and "invalid" in str(msg):
+            # 401 is excluded so auth errors like "Invalid Credentials: invalid_token"
+            # surface as HttpError and remain retriable via is_retriable().
             raise ValueError(f"Bad Request: {path}\n{msg}")
-        elif error and not isinstance(error, str):
-            raise HttpError(error)
+        elif error and isinstance(error, dict):
+            raise HttpError({"code": status, **error})
         elif status:
             raise HttpError({"code": status, "message": msg})  # text-like
         else:
@@ -188,7 +205,7 @@ async def retry_request(func, retries=6, *args, **kwargs):
             raise e
 
 
-def _is_transient_exception(exception):
+def is_transient_exception(exception):
     is_transient = isinstance(
         exception,
         (
@@ -229,4 +246,4 @@ def get_storage_control_retry_config(base_config=None, **kwargs) -> AsyncRetry:
     overrides = {k: v for k, v in kwargs.items() if k in valid_keys and v is not None}
     retry_kwargs.update(overrides)
 
-    return AsyncRetry(predicate=_is_transient_exception, **retry_kwargs)
+    return AsyncRetry(predicate=is_transient_exception, **retry_kwargs)

@@ -4,6 +4,186 @@ Changelog
 Note: in some releases, there are no changes, because we always guarantee
 releasing in step with fsspec.
 
+Unreleased
+----------
+
+* ``get()`` / ``get_file()`` on Zonal and RCU buckets now honours ``consistency``
+  (``"size"``, ``"md5"`` or ``"crc32c"``, from the call or the filesystem default)
+  on single-stream gRPC downloads. A hash mismatch raises ``ChecksumError`` and
+  the local file is removed. If the object metadata has no such hash,
+  ``NotImplementedError`` is raised instead of skipping the check; this is always
+  the case for ``"md5"`` on Zonal buckets, whose objects have no MD5.
+* Fix generation parsing for object names containing literal ``#``, ``?``,
+  or URL-like text (#1129).
+* Reject generation-qualified overwrites instead of silently using live
+  objects. Zonal append is unchanged (#1129).
+* **gcsfs now requires** ``requests>=2.33.0`` (released 2026-03-25). Older
+  releases have known security advisories (CVE-2024-35195, CVE-2024-47081 and
+  CVE-2026-25645), and ``google-api-core>=2.31.0`` already requires this
+  version, so most installs are unaffected. If your environment pins an older
+  ``requests``, or ``urllib3<1.26`` or ``certifi<2023.5.7`` (which
+  ``requests`` 2.33.0 no longer accepts), upgrade them with
+  ``pip install -U "requests>=2.33.0"`` (the ``requests`` API is unchanged
+  across 2.x), or stay on gcsfs 2026.10.x until you can.
+* **The storage control gRPC channel (bucket-layout lookup and HNS folder
+  operations) now sends keepalive pings** (every 30 s while a call is open,
+  20 s to answer). A connection that dies silently in the middle of a call is
+  now replaced within that call, instead of every later call on it (the
+  bucket-layout lookup on the first operation on each bucket, and HNS ``mv``,
+  ``makedirs``, ``rm``, ``info``) timing out after its 60 s retry budget until
+  the operating system gives up on the socket, which can take about 15 minutes.
+* **HTTP requests no longer wait forever for a response.** ``requests_timeout``
+  now defaults to a 30 s connect and 60 s read timeout with no total limit, so
+  a request whose response never arrives fails and is retried instead of
+  hanging the call, while long uploads and downloads that keep receiving data
+  are unaffected. A ``timeout`` in ``session_kwargs`` is now honored when
+  ``requests_timeout`` is not given (#633). Pass
+  ``requests_timeout=aiohttp.ClientTimeout()`` to restore the old unbounded
+  behavior.
+* **Bucket layout lookup failures no longer change HNS results or slow down
+  emulators.** Previously any failed ``get_storage_layout`` lookup silently
+  fell back to flat-bucket behavior and was repeated on every operation:
+  against fake-gcs-server and other ``http://`` endpoints each operation
+  spent 30-100 s retrying a lookup that can never succeed there, and on HNS
+  buckets a transient failure made ``mv`` of a folder move nothing,
+  ``makedirs`` and ``rmdir`` do nothing, and ``rm -r`` leave folders behind.
+  Now ``http://`` endpoints skip the lookup; other non-default endpoints try
+  once until a lookup succeeds on that instance (after which they follow the
+  default endpoint's rules); on an endpoint known to serve Storage Control,
+  only an explicit list of non-retryable errors (``PermissionDenied``,
+  anonymous ``Unauthenticated``, ``InvalidArgument``, ``FailedPrecondition``,
+  and ``MethodNotImplemented``) falls back, plus ``Unauthenticated`` for a
+  caller with a client certificate (mTLS) until a lookup succeeds on the
+  instance, since the gRPC lookup presents no certificate and certificate-bound
+  tokens are accepted only over mTLS. Fallbacks are stored separately
+  from real answers and re-checked after 5 minutes (or immediately on
+  ``invalidate_storage_layout_cache()``); missing buckets are never remembered.
+  Any other error — transient failures after retries, rejected credentials for
+  a non-anonymous caller, or unexpected statuses such as ``Cancelled`` and
+  ``Aborted`` — raises instead of falling back: during a Storage Control
+  outage, the first operation on a bucket fails after about 60 s instead of
+  silently using flat semantics (#1110).
+* With ``token=None`` and no default credentials, the gRPC clients of
+  ``ExtendedGcsFileSystem`` now use anonymous credentials, as they already
+  did for ``token="anon"``, instead of looking for default credentials
+  themselves on every bucket-layout lookup (#1109).
+* An empty ``GOOGLE_CLOUD_UNIVERSE_DOMAIN`` is treated as unset
+  (``googleapis.com``), as in google-cloud-storage. Before, requests went to
+  ``https://storage.``, and the gRPC clients of ``ExtendedGcsFileSystem``
+  failed to start.
+* Creating or deleting a bucket through ``ExtendedGcsFileSystem`` now forgets
+  its cached layout. Before, a bucket deleted and created again with another
+  layout kept the old one on the same filesystem instance; for example, a
+  bucket recreated as HNS stayed cached as flat and ``makedirs`` created no
+  folder.
+* ``sign()`` now works with credentials that have no private key, such as
+  Compute Engine and GKE Workload Identity credentials. When the credentials
+  cannot sign, the URL is signed through the IAM Credentials ``signBlob`` API
+  using the service account's email and access token; the service account
+  needs the ``roles/iam.serviceAccountTokenCreator`` role on itself.
+  ``service_account_email`` and ``access_token`` can also be passed explicitly,
+  and explicitly passed ``credentials`` are used as given (#653).
+* **Recursive** ``rm()`` **now limits how many batch delete requests are in
+  flight**: at most 4 by default on standard buckets and 15 on HNS (including
+  zonal) buckets (new ``concurrency`` argument, e.g.
+  ``fs.rm(path, recursive=True, concurrency=10)``). Deletes count as writes,
+  so these defaults stay well below the initial write rate of each bucket type
+  (see the
+  `request rate guidelines <https://cloud.google.com/storage/docs/request-rate>`_
+  and the `HNS overview <https://cloud.google.com/storage/docs/hns-overview>`_),
+  leaving headroom for other writes to the same bucket. Pass a higher
+  ``concurrency`` for buckets that have already scaled up.
+* Restored the ``USE_EXPERIMENTAL_ADAPTIVE_PREFETCHING`` environment variable and the
+  ``use_experimental_adaptive_prefetching`` ``open()`` argument. Setting either to false
+  when ``cache_type`` is not set turns off the default ``adaptive`` cache and falls back
+  to ``readahead``, as in 2026.8.x (#1172).
+* **Automatic usage telemetry for HTTP and gRPC requests.** ``gcsfs`` now
+  attaches a web-safe base64-encoded ``GcsfsFeatures`` protobuf payload in the
+  ``x-goog-storage-gcsfs-features`` header (for both HTTP requests and gRPC
+  Storage Control RPCs / Rapid and Rapid Cache Ultra stream opens), recording
+  only:
+
+  - the outermost recognized calling framework (19 libraries: ``pandas``,
+    ``polars``, ``dask``, ``ray``, ``spark``, ``pyarrow``, ``duckdb``,
+    ``xarray``, ``fastparquet``, ``torch``, ``torchdata``, ``lightning``,
+    ``datasets``, ``transformers``, ``orbax``, ``tensorstore``,
+    ``tensorflow``, ``jax``, and the Agent Development Kit ``google.adk`` as
+    ``adk``; other ``google`` packages such as ``google-auth`` and
+    ``google-cloud-storage`` are not reported as a framework),
+  - the top-level public filesystem method name or post-open file operation
+    (``file_read``, ``file_write``, etc.),
+  - whether five allowlisted method flags (``recursive``, ``detail``,
+    ``withdirs``, ``prefix``, ``cache_options``) are enabled (truthy,
+    including defaults) on the outermost call, never raw argument values, and
+  - the compute environment category (``gce``, ``gke``, or ``oth``), detected
+    once per process without blocking storage calls (GCP hardware is recognized
+    on Linux and Windows; other operating systems report ``oth``).
+
+  The ``User-Agent`` header carries no usage-attribution tokens (only
+  ``python-gcsfs/<version>`` and, on HTTP reads, the existing
+  ``cache_type/<type>[:e|:d]`` token). No user data, paths, argument values,
+  credentials, or cluster/instance names are ever collected. Telemetry can be
+  disabled immediately at any time by setting ``DO_NOT_TRACK=1`` or
+  ``GCSFS_NO_TELEMETRY=true``. See :doc:`telemetry` for details (#1097, #1098,
+  #1054, #1128, #1140, #1145, #1148, #1155, #1160, #1161, #1162, #1164, #1165,
+  #1176, #1193, #1220).
+* **Zero-copy gRPC reads for Rapid and Rapid Cache Ultra buckets.** When opening
+  a gRPC read stream (``init_mrd``), ``gcsfs`` sets
+  ``GCS_PYTHON_CLIENT_ZERO_COPY_BIDI_READ=1`` if unset (set ``=0`` to keep the
+  SDK's generated parser) and passes ``accepts_memoryview=True`` to
+  ``AsyncMultiRangeDownloader.download_ranges`` when the installed
+  ``google-cloud-storage`` supports that keyword, while the read sinks
+  (``PartialView`` and ``DirectMemmoveBuffer``) copy directly from any
+  contiguous bytes-like object (raising ``ValueError`` for non-contiguous
+  views) (#1195).
+
+2026.10.0
+---------
+
+**New Features**
+
+**Mutual TLS (mTLS) for HTTP requests when a client certificate is configured.** When ``google-auth`` is configured to use a client certificate (``GOOGLE_API_USE_CLIENT_CERTIFICATE=true``, or a certificate config with a ``workload`` section) and a default client certificate source exists, GCSFS now presents that certificate on its HTTP session and, for the default ``googleapis.com`` universe, defaults to ``https://storage.mtls.googleapis.com``, as ``google-cloud-storage`` does. This is needed for access tokens bound to a client certificate (e.g. Agent Identity), which GCS accepts only over mTLS.
+
+* ``endpoint_url`` and ``STORAGE_EMULATOR_HOST`` still take precedence over the mTLS endpoint. If ``session_kwargs`` provides a ``connector``, it is used as-is and the certificate is not presented.
+* Set ``GOOGLE_API_USE_MTLS_ENDPOINT=never`` to keep the regular endpoint (the certificate is still presented).
+* No behavior change when no client certificate is configured.
+* **Known limitations:** gRPC connections (used for Rapid bucket reads/writes, bucket-type detection, and hierarchical namespace folder operations) do not present the client certificate and stay on the regular endpoint. The certificate is loaded when the HTTP session is created and is not reloaded if it rotates.
+
+(#1080)
+
+**Migrate adaptive prefetcher to native fsspec** ``AdaptiveReadaheadCache``: The internal ``gcsfs.prefetcher`` module has been removed from GCSFS and upstreamed into ``fsspec>=2026.9.0``, and GCSFS now uses ``cache_type="adaptive"`` as its default streaming read caching policy. The prefetcher is still enabled by default when ``cache_type`` is not set, and ``max_prefetch_size`` and ``concurrency`` passed to ``open()`` still apply. To use a different cache or disable prefetching, pass ``cache_type`` explicitly (e.g. ``cache_type="none"``). For configuration options, architecture, and benchmarks, see https://github.com/fsspec/gcsfs/blob/main/docs/source/prefetcher.rst
+
+* Removed experimental configuration flags ``USE_EXPERIMENTAL_ADAPTIVE_PREFETCHING`` and ``use_experimental_adaptive_prefetching``. **(Warning)** They are now silently ignored: if you used them to turn prefetching off, set ``cache_type`` explicitly instead.
+* Bumped minimum ``fsspec`` dependency to ``>=2026.9.0``.
+
+(#993)
+
+**Bug Fixes & Improvements**
+
+* **401 Invalid Credentials responses are now retried in single-request** ``get_file()`` **downloads.** The error body was previously not read before validation, so the retry check never saw the "Invalid Credentials" message. Additionally, 401 responses whose message contains lowercase "invalid" (e.g. ``invalid_token``) now raise ``HttpError`` instead of ``ValueError``, so requests that GCSFS retries are retried on them when the message contains "Invalid Credentials". (#1084)
+* **Fixed errors and deadlocks when files are closed from the event loop thread or by the garbage collector.** Previously this could raise ``NotImplementedError`` or deadlock the fsspec I/O event loop. Files closed in those situations are now torn down on a dedicated background worker thread; errors during these deferred closes are logged rather than raised. ``ZonalFile`` read-pool and write-stream teardown now run independently, each bounded by a timeout (default 60 s), so a read-side failure no longer skips write finalization. Files should still be closed explicitly (e.g. ``with fs.open(...)``): a file still open at interpreter shutdown is marked closed without being flushed. (#1009, #1025, #1031, #1040)
+* **Fixed paths for objects whose names start with** ``/``. Listing and ``info()`` results previously dropped the bucket name for such objects (returning ``/name``); they now return ``bucket//name``. (#1044)
+* ``rm()`` **now raises the original error when a whole delete batch fails**, instead of an unrelated ``TypeError``. Aggregation of batch results is also linear instead of quadratic. (#1060)
+* **Lower CPU overhead in recursive** ``find()`` (also used by ``glob()``, ``du()``, and recursive ``rm()``/``get()``/``copy()`` path expansion): directory entries are now built once per unique directory. In an in-memory benchmark that excludes network time, this step was up to 14x faster on deep hierarchies. (#1046)
+* **Opening an existing object for reading no longer calls** ``mimetypes.guess_type()`` when GCS metadata already provides ``contentType``. (#1059)
+* **Rapid (zonal) bucket gRPC reads now report the cache type** in request metadata (``x-goog-api-client``), as HTTP reads already do in the ``User-Agent``. (#1019)
+* **Bumped minimum** ``google-cloud-storage`` **dependency to** ``>=3.14.1``. (#1039, #1050)
+
+**Contributor Tooling: Agent Skills**
+
+The repository now includes AI coding-agent skills under ``_agents/skills/`` (https://github.com/fsspec/gcsfs/tree/main/_agents/skills) for performance work on GCSFS:
+
+* ``create-microbenchmark``: instructions for scaffolding a new microbenchmark for a given method under ``gcsfs/tests/perf/microbenchmarks``. The agent first checks that no benchmark for that method exists yet, and asks for confirmation if a method it calls is already benchmarked. (#1012)
+* ``autoresearch-profiling``: instructions for profile-guided performance optimization. The agent picks a profiler (py-spy, cProfile, or memory_profiler) to find bottlenecks, then runs modify → verify → keep/discard iterations against microbenchmark or subsystem-benchmark metrics. The iteration loop requires the separate ``autoresearch`` skill, which is not included in this repository. (#1071)
+
+2026.8.1
+--------
+
+* Default ``cat_file`` concurrency to 1 (#1051, fixes #1048).
+  Restores single-request sequential reads without range headers or extra round-trips
+  for small objects (e.g. Zarr, Xarray, Parquet metadata). Callers can still explicitly
+  pass ``concurrency=...`` to ``cat_file`` for concurrent fetches of large files.
+
 2026.8.0
 --------
 
@@ -21,9 +201,9 @@ GCSFS prefetcher adapts to workload read IO patterns. It tracks the rolling aver
 * **Multi-worker dataloader scaling.** The prefetcher manufactures its own parallelism per worker instead of relying on process count alone.
 * **Accelerate the throughput even further with Rapid Buckets.** With Rapid Buckets single node throughput reaches 21 GiB/s with  16-process sequentially reading at 16 MiB I/O compared to standard buckets with 48processes.
 
-**Adaptive prefetcher is enabled by default** when cache_type is not explicitly set and concurrency value is set at 4(DEFAULT_GCSFS_CONCURRENCY=4) for both Standard and Rapid buckets. You can disable adaptive prefetcher by setting an explicit cache_type, or by setting  USE_EXPERIMENTAL_ADAPTIVE_PREFETCHING='false', or by passing use_experimental_adaptive_prefetching=False to open() call.
+**Adaptive prefetcher (cache_type="adaptive") is enabled by default** when ``cache_type`` is not explicitly set, using ``DEFAULT_GCSFS_CONCURRENCY=4`` for both Standard and Rapid buckets. Users can also explicitly specify ``cache_type="adaptive"`` or choose an alternative caching strategy (e.g., ``cache_type="readahead"``, ``cache_type="readahead_chunked"``, or ``cache_type="none"``).
 
-**(Warning) Impact on memory:** Prefetching trades memory for throughput. Peak memory rises from ~170 MB to 600 MB on single-stream reads for 16 MB IO size and varies with requested IO sizes, and would be materially more under high process counts. Please ensure that   application memory  limits accordingly to use prefetcher without any Out of Memory(OOM) issues. To put hard limit, you can also use [user_max_prefetch_size](https://github.com/fsspec/gcsfs/blob/main/gcsfs/prefetcher.py#L154)
+**(Warning) Impact on memory:** Prefetching trades memory for throughput. Peak memory rises from ~170 MB to 600 MB on single-stream reads for 16 MB IO size and varies with requested IO sizes, and would be materially more under high process counts. Please ensure that   application memory  limits accordingly to use prefetcher without any Out of Memory(OOM) issues. To put a hard limit, you can configure ``cache_options={"max_prefetch_size": <bytes>}``.
 
 For  details on architecture, tuning, full benchmark tables, along with known limitations please refer to : https://github.com/fsspec/gcsfs/blob/main/docs/source/prefetcher.rst
 

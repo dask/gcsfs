@@ -1,11 +1,15 @@
+import array
 import asyncio
+import base64
 import builtins
-import concurrent.futures
 import io
+import json
+import logging
 import os
+import ssl
 import uuid
 from builtins import FileNotFoundError
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from itertools import chain
 from unittest import mock
 from urllib.parse import parse_qs, unquote, urlparse
@@ -14,16 +18,23 @@ from uuid import uuid4
 import aiohttp
 import fsspec.asyn
 import fsspec.core
+import google.auth.compute_engine
 import pytest
 import requests
 from fsspec.asyn import sync
+from fsspec.caching import BackgroundBlockCache
+from fsspec.prefetcher import BackgroundPrefetcher
 from fsspec.utils import seek_delimiter
 
 import gcsfs.checkers
 import gcsfs.tests.settings
+import gcsfs.zb_hns_utils as zb_hns_utils
 from gcsfs import GCSFileSystem
 from gcsfs import __version__ as version
+from gcsfs.core import GCSFile
+from gcsfs.core import GCSFileSystem as CoreGCSFileSystem
 from gcsfs.credentials import GoogleCredentials
+from gcsfs.retry import GenerationMismatchError, HttpError
 from gcsfs.tests.conftest import (
     a,
     allfiles,
@@ -34,6 +45,7 @@ from gcsfs.tests.conftest import (
     text_files,
 )
 from gcsfs.tests.utils import tempdir, tmpfile
+from gcsfs.zb_hns_utils import MAX_PREFETCH_SIZE
 
 TEST_BUCKET = gcsfs.tests.settings.TEST_BUCKET
 TEST_PROJECT = gcsfs.tests.settings.TEST_PROJECT
@@ -41,9 +53,9 @@ TEST_REQUESTER_PAYS_BUCKET = gcsfs.tests.settings.TEST_REQUESTER_PAYS_BUCKET
 TEST_KMS_KEY = gcsfs.tests.settings.TEST_KMS_KEY
 
 # Test placement: keep common behavior and standard-bucket coverage in this
-# file. HNS-specific filesystem behavior belongs in test_extended_hns_gcsfs.py
-# or integration/test_extended_hns.py; zonal-specific behavior belongs in
-# test_zonal_file.py.
+# file. HNS-specific filesystem behavior belongs in test_hns_unit.py
+# or test_hns.py; zonal-specific behavior belongs in
+# test_zonal.py or test_zonal_file.py.
 
 
 def test_simple(gcs, monkeypatch):
@@ -91,7 +103,7 @@ def test_exists(gcs):
     assert gcs.exists(dn + "/")
 
     # Non-existent bucket
-    nb = "non-existent-bucket-name-" + str(uuid4())
+    nb = "gcsfs-test-non-existent-" + str(uuid4())
     assert not gcs.exists(nb)
 
 
@@ -117,7 +129,7 @@ def test_isdir(gcs):
     assert gcs.isdir(dn + "/")
 
     # Non-existent bucket
-    nb = "non-existent-bucket-name-" + str(uuid4())
+    nb = "gcsfs-test-non-existent-" + str(uuid4())
     assert not gcs.isdir(nb)
 
 
@@ -146,7 +158,7 @@ def test_isfile(gcs):
     assert not gcs.isfile(dn + "/")
 
     # Non-existent bucket
-    nb = "non-existent-bucket-name-" + str(uuid4())
+    nb = "gcsfs-test-non-existent-" + str(uuid4())
     assert not gcs.isfile(nb)
 
     # Generation
@@ -216,14 +228,148 @@ def test_simple_upload(gcs):
     assert gcs.cat(fn) == b"zz"
 
 
+@pytest.mark.parametrize(
+    "payload",
+    [
+        b"before\r\n--==0==--\r\nafter",
+        b"before\n--==0==--\nafter",
+    ],
+    ids=["crlf_boundary", "lf_boundary"],
+)
+def test_simple_upload_payload_with_multipart_boundary(gcs, payload):
+    fn = f"{TEST_BUCKET}/multipart_boundary_payload"
+    assert gcs.consistency == "none"
+    gcs.pipe_file(fn, payload)
+    assert gcs.cat_file(fn) == payload
+
+
+def test_simple_upload_memoryview(gcs):
+    key = "simple_upload_mv_typed"
+    fn = f"{TEST_BUCKET}/{key}"
+    mv = memoryview(array.array("H", [1, 2, 3]))
+    sync(
+        gcs.loop,
+        gcsfs.core.simple_upload,
+        gcs,
+        TEST_BUCKET,
+        key,
+        mv,
+        consistency="size",
+    )
+    assert gcs.cat_file(fn) == bytes(mv)
+
+
+@pytest.mark.parametrize(
+    "bad_content_type",
+    [
+        "text/plain\r\nX-Injected: 1",
+        "text/plain\n\nmalicious-body",
+        "text/plain\rX-Injected: 1",
+    ],
+    ids=["crlf_header", "lf_body", "cr_header"],
+)
+def test_simple_upload_rejects_crlf_in_content_type(
+    gcs, skip_if_zonal, bad_content_type
+):
+    fn = f"{TEST_BUCKET}/bad_content_type"
+    with mock.patch.object(gcs, "_call", new_callable=mock.AsyncMock) as mock_call:
+        with pytest.raises(ValueError, match="content_type"):
+            gcs.pipe_file(fn, b"hello", content_type=bad_content_type)
+        mock_call.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [b"hello", b"x" * (2**18)],
+    ids=["below_chunksize", "at_chunksize"],
+)
+def test_pipe_file_none_content_type(gcs, skip_if_zonal, payload):
+    fn = f"{TEST_BUCKET}/none_content_type"
+    gcs.pipe_file(fn, payload, content_type=None, chunksize=2**18)
+    assert gcs.cat_file(fn) == payload
+    assert gcs.info(fn)["contentType"] == "application/octet-stream"
+
+
 def test_simple_upload_with_kms(gcs):
     if not gcs.on_google:
         pytest.skip("emulator does not support kmsKeyName")
     fn = TEST_BUCKET + "/test"
-    with gcs.open(fn, "wb", content_type="text/plain", kms_key_name=TEST_KMS_KEY) as f:
-        f.write(b"zz")
+    try:
+        with gcs.open(
+            fn, "wb", content_type="text/plain", kms_key_name=TEST_KMS_KEY
+        ) as f:
+            f.write(b"zz")
+    except NotImplementedError:
+        if getattr(gcs, "_uses_grpc_write_path", None):
+            layout = gcs._sync_lookup_bucket_layout(TEST_BUCKET)
+            if gcs._uses_grpc_write_path(layout) and (
+                layout.is_rcu or zb_hns_utils.Preconditions is None
+            ):
+                pytest.skip(
+                    "gRPC kms_key_name is unsupported on RCU rapid writes or without Preconditions"
+                )
+        raise
     assert gcs.cat(fn) == b"zz"
     assert TEST_KMS_KEY in gcs.info(fn)["kmsKeyName"]
+
+
+def test_pipe_and_put_file_forward_kms_key_name(gcs, skip_if_zonal, tmp_path):
+    """pipe_file and put_file forward kms_key_name on both simple and resumable HTTP uploads."""
+    location = (
+        "https://storage.googleapis.com/upload/storage/v1/b/"
+        f"{TEST_BUCKET}/o?uploadType=resumable&upload_id=abc123"
+    )
+    small_file = tmp_path / "small.bin"
+    small_file.write_bytes(b"abc")
+    large_file = tmp_path / "large.bin"
+    large_file.write_bytes(b"x" * (5 * 2**20))
+
+    with (
+        mock.patch.object(gcs, "_call", new_callable=mock.AsyncMock) as mock_call,
+        mock.patch(
+            "gcsfs.core.upload_chunk", new_callable=mock.AsyncMock, return_value={}
+        ),
+    ):
+        mock_call.return_value = {"size": "3", "md5Hash": "", "crc32c": ""}
+        gcs.pipe_file(
+            TEST_BUCKET + "/kms-pipe-small",
+            b"abc",
+            consistency="none",
+            kms_key_name="kms-key",
+        )
+        assert mock_call.await_args.kwargs["kmsKeyName"] == "kms-key"
+
+        mock_call.reset_mock()
+        mock_call.return_value = ({"Location": location}, None)
+        gcs.pipe_file(
+            TEST_BUCKET + "/kms-pipe-large",
+            b"x" * 2**20,
+            chunksize=2**19,
+            consistency="none",
+            kms_key_name="kms-key",
+        )
+        assert mock_call.await_args.kwargs["kmsKeyName"] == "kms-key"
+
+        mock_call.reset_mock()
+        mock_call.return_value = {"size": "3", "md5Hash": "", "crc32c": ""}
+        gcs.put_file(
+            str(small_file),
+            TEST_BUCKET + "/kms-put-small",
+            consistency="none",
+            kms_key_name="kms-key",
+        )
+        assert mock_call.await_args.kwargs["kmsKeyName"] == "kms-key"
+
+        mock_call.reset_mock()
+        mock_call.return_value = ({"Location": location}, None)
+        gcs.put_file(
+            str(large_file),
+            TEST_BUCKET + "/kms-put-large",
+            chunksize=2**20,
+            consistency="none",
+            kms_key_name="kms-key",
+        )
+        assert mock_call.await_args.kwargs["kmsKeyName"] == "kms-key"
 
 
 def test_large_upload(gcs):
@@ -251,10 +397,24 @@ def test_large_upload_with_kms(gcs):
     try:
         fn = TEST_BUCKET + "/test"
         d = b"7123" * 262144
-        with gcs.open(
-            fn, "wb", content_type="application/octet-stream", kms_key_name=TEST_KMS_KEY
-        ) as f:
-            f.write(d)
+        try:
+            with gcs.open(
+                fn,
+                "wb",
+                content_type="application/octet-stream",
+                kms_key_name=TEST_KMS_KEY,
+            ) as f:
+                f.write(d)
+        except NotImplementedError:
+            if getattr(gcs, "_uses_grpc_write_path", None):
+                layout = gcs._sync_lookup_bucket_layout(TEST_BUCKET)
+                if gcs._uses_grpc_write_path(layout) and (
+                    layout.is_rcu or zb_hns_utils.Preconditions is None
+                ):
+                    pytest.skip(
+                        "gRPC kms_key_name is unsupported on RCU rapid writes or without Preconditions"
+                    )
+            raise
         assert gcs.cat(fn) == d
         assert TEST_KMS_KEY in gcs.info(fn)["kmsKeyName"]
     finally:
@@ -318,11 +478,13 @@ def test_streaming_upload_aligns_non_final_chunk():
     overflow = 7122
     fs = MockGCSFileSystem()
     f = gcsfs.core.GCSFile.__new__(gcsfs.core.GCSFile)
+    f.path = "mock-bucket/mock-key"
     f.buffer = io.BytesIO(b"x" * (gcsfs.core.DEFAULT_BLOCK_SIZE + overflow))
     f.offset = 0
     f.autocommit = True
     f.content_type = "application/octet-stream"
     f.location = "mock-location"
+    f.if_generation_match = None
     f.gcsfs = fs
     f.checker = gcsfs.checkers.get_consistency_checker(None)
 
@@ -623,6 +785,111 @@ def test_rm_chunked_batch(gcs):
     files_removed = gcs.find(TEST_BUCKET)
     for fn in files:
         assert fn not in files_removed
+
+
+@pytest.mark.asyncio
+async def test_delete_files_with_exception(gcs):
+    # Arrange
+    files = [f"{TEST_BUCKET}/file_{i}" for i in range(3)]
+    exc = RuntimeError("batch failed")
+
+    async def mock_rm_files(batch):
+        if files[2] in batch:
+            raise exc
+        return [True] * len(batch)
+
+    with (
+        mock.patch.object(
+            type(gcs),
+            "on_google",
+            new_callable=mock.PropertyMock(return_value=True),
+        ),
+        mock.patch.object(gcs, "_rm_files", side_effect=mock_rm_files),
+    ):
+        # Act
+        result = await gcs._delete_files(files, batchsize=2, concurrency=5)
+
+        # Assert
+        assert result == [True, True, exc]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("concurrency", [1, 5, 8])
+async def test_delete_files_bounds_concurrency(gcs, concurrency):
+    # Arrange
+    files = [f"{TEST_BUCKET}/file_{i}" for i in range(50)]
+    in_flight = 0
+    max_in_flight = 0
+
+    async def mock_rm_files(batch):
+        nonlocal in_flight, max_in_flight
+        in_flight += 1
+        max_in_flight = max(max_in_flight, in_flight)
+        # Yield to the event loop so the other scheduled batch requests start
+        # before this one finishes. Without an await, each mock would complete
+        # immediately and at most one would ever be in flight. sleep(0) yields
+        # without adding wall-clock delay.
+        await asyncio.sleep(0)
+        in_flight -= 1
+        return list(batch)
+
+    with (
+        mock.patch.object(
+            type(gcs),
+            "on_google",
+            new_callable=mock.PropertyMock(return_value=True),
+        ),
+        mock.patch.object(gcs, "_rm_files", side_effect=mock_rm_files),
+    ):
+        # Act
+        result = await gcs._delete_files(files, batchsize=2, concurrency=concurrency)
+
+    # Assert
+    assert result == files
+    # 25 batches are available, so the cap is what limits in-flight requests.
+    assert max_in_flight == concurrency
+
+
+def test_rm_passes_concurrency_to_delete_files(gcs):
+    # Arrange
+    path = f"{TEST_BUCKET}/test_rm_concurrency_{uuid.uuid4().hex}"
+    files = [f"{path}/file_{i}" for i in range(3)]
+    # Call the flat-bucket implementation directly: on HNS/zonal test buckets
+    # ExtendedGcsFileSystem._rm would route to the HNS path instead. Run it on
+    # the filesystem's own loop, as the sync API does.
+    core_rm = gcsfs.core.GCSFileSystem._rm
+
+    with (
+        mock.patch.object(gcs, "_expand_path", new=mock.AsyncMock(return_value=files)),
+        mock.patch.object(
+            gcs, "_delete_files", new=mock.AsyncMock(return_value=files)
+        ) as mock_delete_files,
+    ):
+        # Act
+        sync(gcs.loop, core_rm, gcs, path, recursive=True)
+        sync(gcs.loop, core_rm, gcs, path, recursive=True, batchsize=10, concurrency=2)
+
+    # Assert
+    assert mock_delete_files.await_args_list == [
+        mock.call(files, 100, concurrency=4),
+        mock.call(files, 10, concurrency=2),
+    ]
+
+
+@pytest.mark.parametrize("concurrency", [0, -1, True, 2.5, "4"])
+def test_rm_rejects_invalid_concurrency(gcs, concurrency):
+    # Goes through the public rm(), so it covers GCSFileSystem and, when the
+    # suite runs with ExtendedGcsFileSystem (standard, HNS and zonal buckets),
+    # its HNS-aware _rm as well.
+    path = f"{TEST_BUCKET}/test_rm_invalid_concurrency_{uuid.uuid4().hex}"
+
+    with mock.patch.object(
+        gcs, "_delete_files", new=mock.AsyncMock()
+    ) as mock_delete_files:
+        with pytest.raises(ValueError, match="positive integer"):
+            gcs.rm(path, recursive=True, concurrency=concurrency)
+
+        mock_delete_files.assert_not_called()
 
 
 def test_rm_wildcards_in_directory(gcs):
@@ -1373,6 +1640,16 @@ def test_get_put(consistency, gcs):
         pytest.skip("emulator does not return size")
     gcs.consistency = consistency
     with tmpfile() as fn:
+        if (
+            consistency == "md5"
+            and hasattr(gcs, "_sync_lookup_bucket_layout")
+            and gcs._sync_lookup_bucket_layout(TEST_BUCKET).is_zonal
+        ):
+            # Objects in Zonal buckets have no MD5 to check the download against.
+            with pytest.raises(NotImplementedError, match="No md5 checksum"):
+                gcs.get(TEST_BUCKET + "/test/accounts.1.json", fn)
+            assert not os.path.exists(fn)
+            return
         gcs.get(TEST_BUCKET + "/test/accounts.1.json", fn)
         data = files["test/accounts.1.json"]
         assert open(fn, "rb").read() == data
@@ -1518,6 +1795,206 @@ def test_put_file_resumable_upload_cleanup_on_chunk_failure(protocol, gcs):
             mock_call.assert_awaited_once_with("DELETE", expected_cleanup_url)
 
 
+def _upload_call_params(mock_call):
+    """ifGenerationMatch sent on the upload POST(s) recorded by a mocked _call."""
+    out = []
+    for call in mock_call.call_args_list:
+        method = call.args[0] if call.args else call.kwargs.get("method")
+        path = call.args[1] if len(call.args) > 1 else call.kwargs.get("path", "")
+        if method == "POST" and "upload/storage" in path:
+            out.append(call.kwargs.get("ifGenerationMatch"))
+    return out
+
+
+@pytest.mark.parametrize(
+    "kwargs, expected",
+    [
+        ({}, None),
+        ({"mode": "create"}, "0"),
+        ({"if_generation_match": 0}, "0"),
+        ({"if_generation_match": 123}, "123"),
+        ({"mode": "create", "if_generation_match": 0}, "0"),
+    ],
+)
+def test_pipe_file_if_generation_match_simple(gcs, skip_if_zonal, kwargs, expected):
+    with mock.patch.object(gcs, "_call", new_callable=mock.AsyncMock) as mock_call:
+        mock_call.return_value = {"size": "3", "md5Hash": "", "crc32c": ""}
+        gcs.pipe_file(TEST_BUCKET + "/cas", b"abc", consistency="none", **kwargs)
+    assert _upload_call_params(mock_call) == [expected]
+
+
+def test_pipe_file_if_generation_match_resumable(gcs, skip_if_zonal):
+    location = (
+        "https://storage.googleapis.com/upload/storage/v1/b/"
+        f"{TEST_BUCKET}/o?uploadType=resumable&upload_id=abc123&ifGenerationMatch=123"
+    )
+    with (
+        mock.patch.object(gcs, "_call", new_callable=mock.AsyncMock) as mock_call,
+        mock.patch(
+            "gcsfs.core.upload_chunk",
+            new_callable=mock.AsyncMock,
+            side_effect=RuntimeError("boom"),
+        ),
+    ):
+        mock_call.return_value = ({"Location": location}, None)
+        with pytest.raises(RuntimeError):
+            gcs.pipe_file(
+                TEST_BUCKET + "/cas",
+                b"x" * 2**20,
+                chunksize=2**19,
+                if_generation_match=123,
+            )
+    assert _upload_call_params(mock_call) == ["123"]
+    mock_call.assert_awaited_with(
+        "DELETE", location.replace("&ifGenerationMatch=123", "")
+    )
+
+
+def test_put_file_if_generation_match(gcs, skip_if_zonal):
+    with tmpfile() as lpath:
+        with open(lpath, "wb") as f:
+            f.write(b"abc")
+        with mock.patch.object(gcs, "_call", new_callable=mock.AsyncMock) as mock_call:
+            mock_call.return_value = {"size": "3", "md5Hash": "", "crc32c": ""}
+            gcs.put_file(
+                lpath, TEST_BUCKET + "/cas", consistency="none", if_generation_match=7
+            )
+    assert _upload_call_params(mock_call) == ["7"]
+
+
+def test_put_file_if_generation_match_resumable(gcs, skip_if_zonal):
+    location = (
+        "https://storage.googleapis.com/upload/storage/v1/b/"
+        f"{TEST_BUCKET}/o?uploadType=resumable&upload_id=abc123&ifGenerationMatch=7"
+    )
+    with tmpfile() as lpath:
+        with open(lpath, "wb") as f:
+            f.write(b"x" * (5 * 2**20))
+        with (
+            mock.patch.object(gcs, "_call", new_callable=mock.AsyncMock) as mock_call,
+            mock.patch(
+                "gcsfs.core.upload_chunk", new_callable=mock.AsyncMock, return_value={}
+            ) as mock_chunk,
+        ):
+            mock_call.return_value = ({"Location": location}, None)
+            gcs.put_file(
+                lpath,
+                TEST_BUCKET + "/cas",
+                chunksize=2**20,
+                consistency="none",
+                if_generation_match=7,
+            )
+    assert _upload_call_params(mock_call) == ["7"]
+    assert mock_chunk.await_count == 5
+    assert all(c.args[1] == location for c in mock_chunk.await_args_list)
+
+
+def test_open_if_generation_match(gcs, skip_if_zonal):
+    location = (
+        "https://storage.googleapis.com/upload/storage/v1/b/"
+        f"{TEST_BUCKET}/o?uploadType=resumable&upload_id=abc123&ifGenerationMatch=7"
+    )
+    with (
+        mock.patch(
+            "gcsfs.core._http_initiate_upload",
+            new_callable=mock.AsyncMock,
+            return_value=location,
+        ) as mock_init,
+        mock.patch.object(gcs, "call") as mock_call,
+    ):
+        mock_call.return_value = ({}, '{"generation": "8", "size": "3"}')
+        with gcs.open(
+            TEST_BUCKET + "/cas", "wb", consistency="none", if_generation_match=7
+        ) as f:
+            f.write(b"abc")
+    assert mock_init.call_args.kwargs["if_generation_match"] == 7
+    assert mock_init.call_args.kwargs["mode"] == "overwrite"
+    mock_call.assert_called_once()
+    assert mock_call.call_args.args[:2] == ("POST", location)
+    # call_args holds a memoryview of the upload buffer; release it so the
+    # BytesIO can be finalized without a BufferError during a later test.
+    mock_call.reset_mock()
+
+
+def test_pipe_file_create_conflicts_with_if_generation_match(gcs):
+    with pytest.raises(ValueError):
+        gcs.pipe_file(
+            TEST_BUCKET + "/cas", b"abc", mode="create", if_generation_match=5
+        )
+
+
+@pytest.mark.parametrize(
+    "mode, value, expected",
+    [
+        ("overwrite", None, None),
+        ("overwrite", "7", 7),
+        ("create", "0", 0),
+        ("create", None, 0),
+        ("overwrite", True, ValueError),
+        ("overwrite", -1, ValueError),
+        ("create", 5, ValueError),
+    ],
+)
+def test_resolve_generation_match(mode, value, expected):
+    from gcsfs.core import _resolve_generation_match
+
+    if expected is ValueError:
+        with pytest.raises(ValueError):
+            _resolve_generation_match(mode, value)
+    else:
+        assert _resolve_generation_match(mode, value) == expected
+
+
+@pytest.mark.parametrize("exists", [True, False], ids=["existing", "missing"])
+@pytest.mark.parametrize(
+    "mode, kwargs",
+    [("rb", {"if_generation_match": 5}), ("xb", {"if_generation_match": 5})],
+)
+def test_open_rejects_invalid_if_generation_match(gcs, mode, kwargs, exists):
+    fn = TEST_BUCKET + "/cas"
+    if exists:
+        gcs.pipe_file(fn, b"abc")
+    assert gcs.exists(fn) is exists
+    with pytest.raises(ValueError):
+        gcs.open(fn, mode, **kwargs)
+
+
+@pytest.mark.parametrize(
+    "kwargs, expected",
+    [
+        ({"if_generation_match": 7}, GenerationMismatchError),
+        ({"mode": "create"}, FileExistsError),
+    ],
+)
+def test_pipe_file_precondition_error(gcs, skip_if_zonal, kwargs, expected):
+    with mock.patch.object(gcs, "_call", new_callable=mock.AsyncMock) as mock_call:
+        mock_call.side_effect = FileExistsError("412")
+        with pytest.raises(expected) as info:
+            gcs.pipe_file(TEST_BUCKET + "/cas", b"abc", **kwargs)
+    if expected is GenerationMismatchError:
+        assert info.value.generation == 7
+
+
+def test_write_if_generation_match(gcs):
+    if not gcs.on_google:
+        pytest.skip("emulator does not support condition")
+    fn = TEST_BUCKET + "/cas.file"
+    if gcs.exists(fn):
+        gcs.rm(fn)
+    gcs.pipe_file(fn, b"v1", if_generation_match=0)
+    with pytest.raises(FileExistsError):
+        gcs.pipe_file(fn, b"v1", if_generation_match=0)
+    gen = gcs.info(fn)["generation"]
+    try:
+        gcs.pipe_file(fn, b"v2", if_generation_match=gen)
+    except NotImplementedError:
+        pytest.skip("zonal CAS needs a google-cloud-storage release with Preconditions")
+    assert gcs.cat(fn) == b"v2"
+    with pytest.raises(GenerationMismatchError):
+        gcs.pipe_file(fn, b"v3", if_generation_match=gen)
+    assert gcs.cat(fn) == b"v2"
+
+
 @pytest.mark.parametrize("protocol", ["", "gs://", "gcs://"])
 def test_get_file_to_current_working_directory(monkeypatch, protocol, gcs):
     fn = protocol + TEST_BUCKET + "/temp"
@@ -1586,6 +2063,7 @@ def test_errors(gcs):
         with gcs.open(TEST_BUCKET + "/temp", "wb") as f:
             f.read()
 
+    gcs.touch(TEST_BUCKET + "/temp")
     with pytest.raises(ValueError):
         f = gcs.open(TEST_BUCKET + "/temp", "rb")
         f.close()
@@ -1857,8 +2335,82 @@ def test_merge(gcs):
 
     with gcs.open(b, "wb") as f:
         f.write(b"a" * 10)
+
+    # Populate dircache before merge to verify cache invalidation.
+    gcs.ls(TEST_BUCKET)
+    assert TEST_BUCKET in gcs.dircache
+
     gcs.merge(TEST_BUCKET + "/joined", [a, b])
+    assert TEST_BUCKET not in gcs.dircache
+    assert TEST_BUCKET + "/joined" in gcs.ls(TEST_BUCKET)
     assert gcs.info(TEST_BUCKET + "/joined")["size"] == 20
+
+
+def test_merge_destination_generation_raises():
+    gcs_versioned = CoreGCSFileSystem(
+        token="anon", version_aware=True, skip_instance_cache=True
+    )
+    with pytest.raises(ValueError, match="Cannot write to specific object generation"):
+        gcs_versioned.merge(TEST_BUCKET + "/joined#12345", [a, b])
+
+
+def test_merge_empty_key_raises():
+    gcs_versioned = CoreGCSFileSystem(
+        token="anon", version_aware=True, skip_instance_cache=True
+    )
+    with pytest.raises(
+        ValueError, match="Cannot merge into bucket root without an object key"
+    ):
+        gcs_versioned.merge(TEST_BUCKET, [a, b])
+    with pytest.raises(ValueError, match="Source path must specify an object key"):
+        gcs_versioned.merge(TEST_BUCKET + "/joined", [TEST_BUCKET, b])
+
+
+def test_merge_bucket_mismatch_raises():
+    gcs_versioned = CoreGCSFileSystem(
+        token="anon", version_aware=True, skip_instance_cache=True
+    )
+    with pytest.raises(
+        ValueError,
+        match="Source bucket 'other_bucket' does not match destination bucket",
+    ):
+        gcs_versioned.merge(TEST_BUCKET + "/joined", ["other_bucket/file1", a])
+
+
+def test_merge_source_generations_forwarded():
+    gcs_versioned = CoreGCSFileSystem(
+        token="anon", version_aware=True, skip_instance_cache=True
+    )
+    calls = []
+
+    async def fake_call(*args, **kwargs):
+        calls.append((args, kwargs))
+        return {}
+
+    with (
+        mock.patch.object(gcs_versioned, "_call", side_effect=fake_call),
+        mock.patch.object(
+            gcs_versioned, "_write_file_cache_update", new_callable=mock.AsyncMock
+        ) as mock_cache_update,
+    ):
+        gcs_versioned.merge(
+            TEST_BUCKET + "/joined",
+            [
+                f"{TEST_BUCKET}/src1#111",
+                f"{TEST_BUCKET}/src2?generation=222",
+                f"{TEST_BUCKET}/src3",
+            ],
+        )
+
+    assert len(calls) == 1
+    args, kwargs = calls[0]
+    assert args == ("POST", "b/{}/o/{}/compose", TEST_BUCKET, "joined")
+    assert kwargs["json"]["sourceObjects"] == [
+        {"name": "src1", "generation": 111},
+        {"name": "src2", "generation": 222},
+        {"name": "src3"},
+    ]
+    mock_cache_update.assert_awaited_once_with(TEST_BUCKET + "/joined")
 
 
 def test_bigger_than_block_read(gcs):
@@ -1923,6 +2475,43 @@ def test_content_type_put_guess(gcs):
     assert gcs.info(dst)["contentType"] == "text/plain"
 
 
+def test_content_type_lazy_evaluation(fake_fs):
+    from gcsfs.core import GCSFile
+
+    fake_fs.split_path.return_value = ("test-bucket", "test-key.txt", None)
+    fake_fs.info.return_value = {
+        "name": "test-bucket/test-key.txt",
+        "size": 10,
+        "contentType": "application/json",
+        "type": "file",
+    }
+    with mock.patch("mimetypes.guess_type") as mock_guess:
+        f = GCSFile(
+            fake_fs, "test-bucket/test-key.txt", mode="rb", cache_type="readahead"
+        )
+        assert f.content_type == "application/json"
+        mock_guess.assert_not_called()
+
+
+def test_content_type_lazy_evaluation_fallback(fake_fs):
+    from gcsfs.core import GCSFile
+
+    fake_fs.split_path.return_value = ("test-bucket", "test-key.txt", None)
+    fake_fs.info.return_value = {
+        "name": "test-bucket/test-key.txt",
+        "size": 10,
+        "type": "file",
+    }
+    with mock.patch(
+        "mimetypes.guess_type", return_value=("text/plain", None)
+    ) as mock_guess:
+        f = GCSFile(
+            fake_fs, "test-bucket/test-key.txt", mode="rb", cache_type="readahead"
+        )
+        assert f.content_type == "text/plain"
+        mock_guess.assert_called_once()
+
+
 def test_attrs(gcs):
     if not gcs.on_google:
         # https://github.com/fsspec/gcsfs/pull/479
@@ -1946,6 +2535,7 @@ def test_attrs(gcs):
     assert gcs.getxattr(a, "something") == "not"
 
 
+@pytest.mark.usefixtures("gcs")
 def test_request_user_project(gcs_factory):
     gcs = gcs_factory(requester_pays=True, project=TEST_PROJECT)
     # test directly against `_call` to inspect the result
@@ -1963,6 +2553,7 @@ def test_request_user_project(gcs_factory):
     assert result["userProject"] == [TEST_PROJECT]
 
 
+@pytest.mark.usefixtures("gcs")
 def test_request_user_project_string(gcs_factory):
     gcs = gcs_factory(requester_pays=TEST_PROJECT)
     assert gcs.requester_pays == TEST_PROJECT
@@ -1981,6 +2572,7 @@ def test_request_user_project_string(gcs_factory):
     assert result["userProject"] == [TEST_PROJECT]
 
 
+@pytest.mark.usefixtures("gcs")
 def test_request_header(gcs_factory):
     gcs = gcs_factory(requester_pays=True)
     # test directly against `_call` to inspect the result
@@ -2025,9 +2617,10 @@ def test_requester_pays_fails_without_user_project(requester_pays_bucket, gcs_fa
         fs.ls(requester_pays_bucket)
 
 
-def test_fs_requester_pays_on_bucket_without_requester_pays(gcs_factory):
+def test_fs_requester_pays_on_bucket_without_requester_pays(gcs, gcs_factory):
     """Test that metadata and data operations work when fs has requester_pays=True
     but the bucket does not have requester-pays enabled."""
+    # The gcs fixture creates TEST_BUCKET.
     fs = gcs_factory(requester_pays=True)
     file_path = f"{TEST_BUCKET}/test_req_pays_data_{uuid.uuid4().hex}"
     data = b"test data"
@@ -2081,6 +2674,38 @@ def test_pipe_small_cache_validity(gcs):
     ls_res = gcs.ls(f"gs://{folder}")
     assert len(ls_res) == 2
     assert f"{folder}/b" in ls_res
+
+
+def _numpy():
+    return pytest.importorskip("numpy")
+
+
+@pytest.mark.parametrize(
+    "make_data, kwargs",
+    [
+        # consistency="size" checks the uploaded size against the byte count:
+        # bytes + a typed buffer already sends every byte.
+        (lambda: array.array("d", [1.5, 2.5]), {"consistency": "size"}),
+        (lambda: _numpy().arange(5, dtype="int32"), {}),
+        (lambda: _numpy().arange(6, dtype="int32").reshape(2, 3), {}),
+        (lambda: _numpy().zeros((0, 3), dtype="int32"), {}),
+        # Large enough in bytes, and in elements, for a resumable upload.
+        (
+            lambda: array.array("d", bytes(4 * 2**20)),
+            {"chunksize": 2**18, "consistency": "size"},
+        ),
+    ],
+    ids=["typed_array", "numpy", "numpy_2d", "numpy_empty_2d", "typed_array_resumable"],
+)
+def test_pipe_file_accepts_any_bytes_like_object(gcs, make_data, kwargs):
+    """pipe_file uploads the bytes of any bytes-like object: len() of a typed
+    buffer counts elements, and a numpy array added to bytes broadcasts."""
+    data = make_data()
+    path = f"{TEST_BUCKET}/{uuid4()}"
+
+    gcs.pipe_file(path, data, **kwargs)
+
+    assert gcs.cat_file(path) == bytes(memoryview(data))
 
 
 def test_put_small_cache_validity(gcs):
@@ -2232,7 +2857,7 @@ def test_bucket_location(gcs_factory, location):
     gcs = gcs_factory(default_location=location)
     if not gcs.on_google:
         pytest.skip("emulator can only create buckets in the 'US-CENTRAL1' location.")
-    bucket_name = str(uuid4())
+    bucket_name = f"gcsfs-test-{uuid4()}"
     try:
         gcs.mkdir(bucket_name)
         bucket = [
@@ -2249,7 +2874,7 @@ def test_bucket_default_location_overwrite(gcs_factory):
     gcs = gcs_factory(default_location="US")
     if not gcs.on_google:
         pytest.skip("emulator can only create buckets in the 'US-CENTRAL1' location.")
-    bucket_name = str(uuid4())
+    bucket_name = f"gcsfs-test-{uuid4()}"
     try:
         gcs.mkdir(bucket_name, location="EUROPE-WEST3")
         bucket = [
@@ -2610,6 +3235,122 @@ def test_sign(gcs, monkeypatch):
     assert response.text == "This is a test string"
 
 
+FAKE_SERVICE_ACCOUNT_FILE = os.path.join(
+    os.path.dirname(__file__), "fake-service-account-credentials.json"
+)
+IAM_SIGN_EMAIL = "sa@project.iam.gserviceaccount.com"
+
+
+def _keyless_credentials():
+    """Credentials without a private key, as GCE or GKE Workload Identity provide.
+
+    Like real Compute Engine credentials before their first refresh, they have
+    no token and report the service account email as "default"; refreshing
+    resolves both, as the metadata server would.
+    """
+    creds = google.auth.compute_engine.Credentials(universe_domain="googleapis.com")
+    creds.token = None
+
+    def refresh(request):
+        creds._service_account_email = IAM_SIGN_EMAIL
+        creds.token = "access-token"
+
+    creds.refresh = mock.Mock(side_effect=refresh)
+    return creds
+
+
+def _fake_storage_client(monkeypatch):
+    """Replace google.cloud.storage.Client; returns the blob mock that records signing kwargs."""
+    blob = mock.Mock()
+    blob.generate_signed_url.return_value = "https://signed.example/key"
+    client = mock.Mock()
+    client.bucket.return_value.blob.return_value = blob
+    monkeypatch.setattr("google.cloud.storage.Client", mock.Mock(return_value=client))
+    return blob
+
+
+SIGNER = object()
+
+
+@pytest.mark.parametrize(
+    "token, sign_kwargs, expected",
+    [
+        pytest.param(
+            _keyless_credentials,
+            {},
+            {"service_account_email": IAM_SIGN_EMAIL, "access_token": "access-token"},
+            id="no-private-key-uses-iam",
+        ),
+        pytest.param(
+            lambda: FAKE_SERVICE_ACCOUNT_FILE,
+            {},
+            {"service_account_email": None, "access_token": None},
+            id="private-key-signs-locally",
+        ),
+        pytest.param(
+            _keyless_credentials,
+            {"service_account_email": "other@example.com", "access_token": "t"},
+            {"service_account_email": "other@example.com", "access_token": "t"},
+            id="explicit-iam-arguments-kept",
+        ),
+        pytest.param(
+            _keyless_credentials,
+            {"credentials": SIGNER},
+            {
+                "credentials": SIGNER,
+                "service_account_email": None,
+                "access_token": None,
+            },
+            id="explicit-credentials-kept",
+        ),
+    ],
+)
+def test_sign_credentials(monkeypatch, token, sign_kwargs, expected):
+    blob = _fake_storage_client(monkeypatch)
+    fs = GCSFileSystem(token=token(), skip_instance_cache=True)
+
+    assert fs.sign("bucket/key", expiration=300, **sign_kwargs) == (
+        "https://signed.example/key"
+    )
+    kwargs = blob.generate_signed_url.call_args.kwargs
+    assert kwargs["expiration"] == timedelta(seconds=300)
+    assert kwargs["generation"] is None
+    for key, value in expected.items():
+        assert kwargs.get(key) == value
+
+
+def test_sign_without_private_key_calls_signblob_api(monkeypatch):
+    fs = GCSFileSystem(token=_keyless_credentials(), skip_instance_cache=True)
+    signature = base64.b64encode(b"signature").decode()
+    calls = []
+
+    def fake_request():
+        def request(url, method, body, headers):
+            calls.append((url, method, body, headers))
+            return mock.Mock(
+                status=200, data=json.dumps({"signedBlob": signature}).encode()
+            )
+
+        return request
+
+    monkeypatch.setattr("google.cloud.storage._signing.requests.Request", fake_request)
+
+    url = fs.sign("bucket/key")
+
+    assert len(calls) == 1
+    sign_url, method, body, headers = calls[0]
+    assert sign_url == (
+        "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/"
+        f"{IAM_SIGN_EMAIL}:signBlob?alt=json"
+    )
+    assert method == "POST"
+    assert headers["Authorization"] == "Bearer access-token"
+    assert "payload" in json.loads(body)
+    params = parse_qs(urlparse(url).query)
+    assert params["GoogleAccessId"] == [IAM_SIGN_EMAIL]
+    assert params["Signature"] == [signature]
+
+
 def test_write_x_mpu(gcs):
     if not gcs.on_google:
         pytest.skip("emulator does not support condition")
@@ -2659,7 +3400,7 @@ def test_get_error(gcs):
         gcs.get_file(f"{TEST_BUCKET}/doesnotexist", "other")
 
 
-def test_custom_gcp_universe(monkeypatch):
+def test_custom_gcp_universe(monkeypatch, mtls_env):
     # Make sure we simulate a mock less connection
     monkeypatch.delenv("GOOGLE_APPLICATION_CREDENTIALS", raising=False)
     monkeypatch.delenv("STORAGE_EMULATOR_HOST", raising=False)
@@ -2675,7 +3416,7 @@ def test_custom_gcp_universe(monkeypatch):
     assert fs.batch_url_base == "https://storage.s3nsapis.fr/batch/storage/v1"
 
 
-def test_default_gcp_universe(monkeypatch):
+def test_default_gcp_universe(monkeypatch, mtls_env):
     # Make sure we simulate a mock less connection
     monkeypatch.delenv("STORAGE_EMULATOR_HOST", raising=False)
     monkeypatch.delenv("GOOGLE_APPLICATION_CREDENTIALS", raising=False)
@@ -2689,6 +3430,359 @@ def test_default_gcp_universe(monkeypatch):
         == "https://storage.googleapis.com/download/storage/v1/b/test/o/path?alt=media"
     )
     assert fs.batch_url_base == "https://storage.googleapis.com/batch/storage/v1"
+
+
+def test_empty_gcp_universe_is_default(monkeypatch, mtls_env):
+    # An empty GOOGLE_CLOUD_UNIVERSE_DOMAIN means unset, as in google-cloud-storage.
+    monkeypatch.delenv("STORAGE_EMULATOR_HOST", raising=False)
+    monkeypatch.delenv("GOOGLE_APPLICATION_CREDENTIALS", raising=False)
+    monkeypatch.setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
+
+    fs = fsspec.filesystem("gcs", token="anon")
+    assert fs.base == "https://storage.googleapis.com/storage/v1/"
+
+
+def _write_test_pki(directory):
+    """Write a throwaway CA plus server and client certs signed by it."""
+    import datetime as dt
+    import ipaddress
+
+    from cryptography import x509
+    from cryptography.hazmat.primitives import hashes, serialization
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
+
+    now = dt.datetime.now(dt.timezone.utc)
+
+    def issue(name, issuer=None, issuer_key=None, san=None, usage=None):
+        key = ec.generate_private_key(ec.SECP256R1())
+        subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, name)])
+        builder = (
+            x509.CertificateBuilder()
+            .subject_name(subject)
+            .issuer_name(issuer or subject)
+            .public_key(key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(now - dt.timedelta(minutes=5))
+            .not_valid_after(now + dt.timedelta(hours=1))
+            .add_extension(
+                x509.BasicConstraints(ca=issuer is None, path_length=None),
+                critical=True,
+            )
+        )
+        # Key identifiers and CA key usage are required by the strict X.509
+        # checks that Python 3.13+ enables in ssl.create_default_context().
+        builder = builder.add_extension(
+            x509.SubjectKeyIdentifier.from_public_key(key.public_key()), False
+        ).add_extension(
+            x509.AuthorityKeyIdentifier.from_issuer_public_key(
+                (issuer_key or key).public_key()
+            ),
+            False,
+        )
+        if issuer is None:
+            builder = builder.add_extension(
+                x509.KeyUsage(
+                    digital_signature=False,
+                    content_commitment=False,
+                    key_encipherment=False,
+                    data_encipherment=False,
+                    key_agreement=False,
+                    key_cert_sign=True,
+                    crl_sign=True,
+                    encipher_only=False,
+                    decipher_only=False,
+                ),
+                critical=True,
+            )
+        if san:
+            builder = builder.add_extension(x509.SubjectAlternativeName(san), False)
+        if usage:
+            builder = builder.add_extension(x509.ExtendedKeyUsage([usage]), False)
+        cert = builder.sign(issuer_key or key, hashes.SHA256())
+        return cert, key
+
+    def write(name, cert, key):
+        paths = os.path.join(directory, f"{name}.pem"), os.path.join(
+            directory, f"{name}-key.pem"
+        )
+        with open(paths[0], "wb") as f:
+            f.write(cert.public_bytes(serialization.Encoding.PEM))
+        with open(paths[1], "wb") as f:
+            f.write(
+                key.private_bytes(
+                    serialization.Encoding.PEM,
+                    serialization.PrivateFormat.PKCS8,
+                    serialization.NoEncryption(),
+                )
+            )
+        return paths
+
+    ca, ca_key = issue("gcsfs test CA")
+    server = issue(
+        "localhost",
+        ca.subject,
+        ca_key,
+        san=[
+            x509.DNSName("localhost"),
+            x509.IPAddress(ipaddress.ip_address("127.0.0.1")),
+        ],
+        usage=ExtendedKeyUsageOID.SERVER_AUTH,
+    )
+    client = issue(
+        "gcsfs test client", ca.subject, ca_key, usage=ExtendedKeyUsageOID.CLIENT_AUTH
+    )
+    return {
+        "ca": write("ca", ca, ca_key)[0],
+        "server": write("server", *server),
+        "client": write("client", *client),
+    }
+
+
+@pytest.fixture
+def mtls_env(monkeypatch, tmp_path):
+    """Environment without an emulator or credentials; cert config not yet set."""
+    for var in (
+        "STORAGE_EMULATOR_HOST",
+        "GOOGLE_APPLICATION_CREDENTIALS",
+        "GOOGLE_CLOUD_UNIVERSE_DOMAIN",
+        "GOOGLE_API_USE_CLIENT_CERTIFICATE",
+        "GOOGLE_API_USE_MTLS_ENDPOINT",
+        "GOOGLE_API_CERTIFICATE_CONFIG",
+        "CLOUDSDK_CONTEXT_AWARE_USE_CLIENT_CERTIFICATE",
+        "CLOUDSDK_CONTEXT_AWARE_CERTIFICATE_CONFIG_FILE_PATH",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    # keep google-auth from finding a gcloud certificate_config.json
+    monkeypatch.setenv("CLOUDSDK_CONFIG", str(tmp_path / "gcloud"))
+    GCSFileSystem.clear_instance_cache()
+    yield monkeypatch
+    GCSFileSystem.clear_instance_cache()
+
+
+@pytest.fixture
+def client_cert_config(mtls_env, tmp_path):
+    """Configure google-auth's default client cert source (workload config)."""
+    pki = _write_test_pki(str(tmp_path))
+    cert_path, key_path = pki["client"]
+    config = tmp_path / "certificate_config.json"
+    config.write_text(
+        json.dumps(
+            {
+                "cert_configs": {
+                    "workload": {"cert_path": cert_path, "key_path": key_path}
+                }
+            }
+        )
+    )
+    mtls_env.setenv("GOOGLE_API_CERTIFICATE_CONFIG", str(config))
+    mtls_env.setenv("GOOGLE_API_USE_CLIENT_CERTIFICATE", "true")
+    return pki
+
+
+def _session_kwargs(fs):
+    """Return the kwargs gcsfs passes to aiohttp.ClientSession."""
+    with mock.patch("gcsfs.core.get_client", mock.AsyncMock()) as get_client:
+        sync(fs.loop, fs._set_session)
+    fs._session = None
+    return get_client.call_args.kwargs
+
+
+def test_mtls_not_used_without_client_cert(mtls_env):
+    fs = GCSFileSystem(token="anon")
+    assert fs.base == "https://storage.googleapis.com/storage/v1/"
+    assert fs.on_google is True
+    assert "connector" not in _session_kwargs(fs)
+
+
+def test_mtls_not_used_when_client_cert_disabled(client_cert_config, mtls_env):
+    # a cert config exists, but the env var turns client certs off
+    mtls_env.setenv("GOOGLE_API_USE_CLIENT_CERTIFICATE", "false")
+    fs = GCSFileSystem(token="anon")
+    assert fs.base == "https://storage.googleapis.com/storage/v1/"
+    assert "connector" not in _session_kwargs(fs)
+
+
+@pytest.mark.parametrize("mode", [None, "auto", "always", "ALWAYS"])
+def test_mtls_endpoint_with_client_cert(client_cert_config, mtls_env, mode):
+    if mode:
+        mtls_env.setenv("GOOGLE_API_USE_MTLS_ENDPOINT", mode)
+    fs = GCSFileSystem(token="anon")
+    assert fs.base == "https://storage.mtls.googleapis.com/storage/v1/"
+    assert fs.batch_url_base == "https://storage.mtls.googleapis.com/batch/storage/v1"
+    assert fs.on_google is True
+    connector = _session_kwargs(fs)["connector"]
+    assert isinstance(connector._ssl, ssl.SSLContext)
+
+
+def test_mtls_endpoint_never(client_cert_config, mtls_env):
+    # like google-cloud-storage: regular endpoint, but the cert is still used
+    mtls_env.setenv("GOOGLE_API_USE_MTLS_ENDPOINT", "never")
+    fs = GCSFileSystem(token="anon")
+    assert fs.base == "https://storage.googleapis.com/storage/v1/"
+    assert "connector" in _session_kwargs(fs)
+
+
+def test_mtls_concurrent_set_session(client_cert_config):
+    fs = GCSFileSystem(token="anon")
+
+    async def set_sessions():
+        return await asyncio.gather(*(fs._set_session() for _ in range(10)))
+
+    with mock.patch(
+        "gcsfs.core._client_cert_ssl_context",
+        wraps=gcsfs.core._client_cert_ssl_context,
+    ) as load:
+        sessions = sync(fs.loop, set_sessions)
+    try:
+        assert len({id(session) for session in sessions}) == 1
+        assert load.call_count == 1
+    finally:
+        sync(fs.loop, sessions[0].close)
+        fs._session = None
+
+
+def test_mtls_set_session_cancel_one_caller(client_cert_config):
+    """Cancelling one caller must not cancel the shared cert load."""
+    import time
+
+    fs = GCSFileSystem(token="anon")
+    real_load = gcsfs.core._client_cert_ssl_context
+
+    def slow_load():
+        time.sleep(0.2)
+        return real_load()
+
+    async def run():
+        tasks = [asyncio.ensure_future(fs._set_session()) for _ in range(3)]
+        await asyncio.sleep(0.05)
+        tasks[0].cancel()
+        return await asyncio.gather(*tasks, return_exceptions=True)
+
+    with mock.patch(
+        "gcsfs.core._client_cert_ssl_context", side_effect=slow_load
+    ) as load:
+        results = sync(fs.loop, run)
+    try:
+        assert isinstance(results[0], asyncio.CancelledError)
+        assert isinstance(results[1], aiohttp.ClientSession)
+        assert results[1] is results[2]
+        assert load.call_count == 1
+    finally:
+        sync(fs.loop, results[1].close)
+        fs._session = None
+
+
+def test_mtls_set_session_retries_after_failed_load(client_cert_config):
+    fs = GCSFileSystem(token="anon")
+    real_load = gcsfs.core._client_cert_ssl_context
+    with mock.patch(
+        "gcsfs.core._client_cert_ssl_context",
+        side_effect=[OSError("cert provider failed"), real_load()],
+    ):
+        with pytest.raises(OSError, match="cert provider failed"):
+            sync(fs.loop, fs._set_session)
+        session = sync(fs.loop, fs._set_session)
+    assert isinstance(session, aiohttp.ClientSession)
+    sync(fs.loop, session.close)
+    fs._session = None
+
+
+def test_mtls_empty_client_cert_source(client_cert_config):
+    from google.auth.exceptions import MutualTLSChannelError
+
+    with mock.patch(
+        "google.auth.transport.mtls.default_client_cert_source",
+        return_value=lambda: (None, None),
+    ):
+        with pytest.raises(MutualTLSChannelError, match="no certificate or key"):
+            gcsfs.core._client_cert_ssl_context()
+
+
+def test_mtls_endpoint_invalid(client_cert_config, mtls_env):
+    mtls_env.setenv("GOOGLE_API_USE_MTLS_ENDPOINT", "sometimes")
+    with pytest.raises(ValueError, match="GOOGLE_API_USE_MTLS_ENDPOINT"):
+        GCSFileSystem(token="anon")
+
+
+@pytest.mark.parametrize(
+    "endpoint_url",
+    ["https://example.com:8443", "HTTPS://example.com:8443"],
+)
+def test_mtls_explicit_endpoint_kept(client_cert_config, endpoint_url):
+    fs = GCSFileSystem(
+        token="anon", endpoint_url=endpoint_url, skip_instance_cache=True
+    )
+    assert fs.base == f"{endpoint_url}/storage/v1/"
+    assert "connector" in _session_kwargs(fs)
+
+
+@pytest.mark.parametrize(
+    "emulator_host",
+    ["http://localhost:4443", "HTTP://localhost:4443"],
+)
+def test_mtls_emulator_kept(client_cert_config, mtls_env, emulator_host):
+    mtls_env.setenv("STORAGE_EMULATOR_HOST", emulator_host)
+    fs = GCSFileSystem(token="anon")
+    assert fs.base == f"{emulator_host}/storage/v1/"
+    assert "connector" not in _session_kwargs(fs)
+
+
+def test_mtls_custom_universe(client_cert_config, mtls_env):
+    mtls_env.setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "s3nsapis.fr")
+    fs = GCSFileSystem(token="anon")
+    assert fs.base == "https://storage.s3nsapis.fr/storage/v1/"
+    assert "connector" in _session_kwargs(fs)
+
+
+def test_mtls_user_connector_kept(client_cert_config):
+    connector = object()
+    fs = GCSFileSystem(token="anon", session_kwargs={"connector": connector})
+    assert _session_kwargs(fs)["connector"] is connector
+
+
+def test_mtls_session_presents_client_cert(client_cert_config, mtls_env):
+    """End to end: a server that requires a client cert accepts gcsfs."""
+    import http.server
+    import threading
+
+    peers = []
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            peers.append(self.connection.getpeercert())
+            body = json.dumps(
+                {"kind": "storage#object", "name": "obj", "bucket": "bkt", "size": "3"}
+            ).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    server_ctx = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+    server_ctx.load_cert_chain(*client_cert_config["server"])
+    server_ctx.load_verify_locations(client_cert_config["ca"])
+    server_ctx.verify_mode = ssl.CERT_REQUIRED
+    httpd = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+    httpd.socket = server_ctx.wrap_socket(httpd.socket, server_side=True)
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    # trust the test CA for server verification
+    mtls_env.setenv("SSL_CERT_FILE", client_cert_config["ca"])
+    try:
+        fs = GCSFileSystem(
+            token="anon", endpoint_url=f"https://localhost:{httpd.server_port}"
+        )
+        assert fs.info("bkt/obj")["size"] == 3
+        subject = dict(x[0] for x in peers[0]["subject"])
+        assert subject["commonName"] == "gcsfs test client"
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
 
 
 def test_mv_file_raises_error_for_specific_generation(gcs):
@@ -2705,7 +3799,7 @@ def test_mv_file_raises_error_for_specific_generation(gcs):
         gcs.version_aware = original_version_aware
 
 
-def test_cat_file_routing_and_thresholds(gcs, monkeypatch):
+def test_cat_file_routing_and_thresholds(gcs, skip_if_grpc_read, monkeypatch):
     monkeypatch.setattr(gcs, "MIN_CHUNK_SIZE_FOR_CONCURRENCY", 5)
     fn = f"{TEST_BUCKET}/core_routing.txt"
     data = b"0123456789abcdefghijk"
@@ -2758,13 +3852,13 @@ def test_cat_file_concurrent_data_integrity(gcs):
     gcs.pipe(fn, data)
 
     res = fsspec.asyn.sync(
-        gcs.loop, gcs._cat_file_concurrent, fn, start=0, end=file_size, concurrency=7
+        gcs.loop, gcs._cat_file, fn, start=0, end=file_size, concurrency=7
     )
     assert len(res) == file_size
     assert res == data
 
 
-def test_cat_file_concurrent_caps_tasks(gcs, monkeypatch):
+def test_cat_file_concurrent_caps_tasks(gcs, skip_if_zonal, monkeypatch):
     monkeypatch.setattr(gcs, "MIN_CHUNK_SIZE_FOR_CONCURRENCY", 5)
     fn = f"{TEST_BUCKET}/core_capped_concurrency.txt"
     data = b"0123456789abcdefghij"
@@ -2789,7 +3883,7 @@ def test_cat_file_concurrent_caps_tasks(gcs, monkeypatch):
         ] == [(0, 5), (5, 10), (10, 15), (15, 20)]
 
 
-def test_cat_file_concurrent_exception_cancellation(gcs):
+def test_cat_file_concurrent_exception_cancellation(gcs, skip_if_zonal):
     fn = f"{TEST_BUCKET}/core_exception.txt"
     data = b"0123456789" * 6000000  # ~6MB
     gcs.pipe(fn, data)
@@ -2813,48 +3907,531 @@ def test_cat_file_concurrent_exception_cancellation(gcs):
             )
 
 
-def test_gcsfile_prefetch_and_cache_type_rules(gcs):
-    """Verify that prefetcher is only used when cache_type is not set by user, and default cache_type is 'none'."""
+def test_gcsfile_prefetch_and_cache_type_rules(gcs, monkeypatch):
+    """Verify default adaptive cache, opt-out flags, filesystem default, and explicit overrides."""
+    import pickle
+
     fn = f"{TEST_BUCKET}/cache_rules.txt"
     gcs.pipe(fn, b"HelloWorld")
 
-    # 1. Default: cache_type is not set -> prefetcher active, cache_type is "none", cache_source is "default"
+    # 1. Default: cache_type is not set -> cache_type is "adaptive", cache_source is "default"
     with gcs.open(fn, "rb") as f:
-        assert getattr(f, "_prefetch_engine", None) is not None
-        assert f.cache_type == "none"
+        assert f.cache_type == "adaptive"
         assert f.cache_source == "default"
         assert f.read() == b"HelloWorld"
 
-    # 2. Prefetcher disabled, no cache_type set -> no prefetcher, cache_type falls back to "readahead",
-    # cache_source is "default"
+    # 2. Opt-out via open() kwarg -> fallback to "readahead", cache_source is "default"
     with gcs.open(fn, "rb", use_experimental_adaptive_prefetching=False) as f:
-        assert getattr(f, "_prefetch_engine", None) is None
+        assert f.cache_type == "readahead"
+        assert f.cache_source == "default"
+        assert f.read() == b"HelloWorld"
+        with pickle.loads(pickle.dumps(f)) as f2:
+            assert f2.cache_type == "readahead"
+            assert f2.cache_source == "default"
+
+    # 3. Opt-out via env var -> fallback to "readahead", cache_source is "default"
+    monkeypatch.setenv("USE_EXPERIMENTAL_ADAPTIVE_PREFETCHING", "false")
+    with gcs.open(fn, "rb") as f:
         assert f.cache_type == "readahead"
         assert f.cache_source == "default"
         assert f.read() == b"HelloWorld"
 
-    # 3. User sets cache_type="readahead" -> prefetcher NOT used, cache_type is "readahead", cache_source is "explicit"
-    with gcs.open(fn, "rb", cache_type="readahead") as f:
-        assert getattr(f, "_prefetch_engine", None) is None
-        assert f.cache_type == "readahead"
-        assert f.cache_source == "explicit"
+    # 4. Explicit open() kwarg True overrides env var "false"
+    with gcs.open(fn, "rb", use_experimental_adaptive_prefetching=True) as f:
+        assert f.cache_type == "adaptive"
+        assert f.cache_source == "default"
         assert f.read() == b"HelloWorld"
+    monkeypatch.delenv("USE_EXPERIMENTAL_ADAPTIVE_PREFETCHING")
 
-    # 4. User sets cache_type="readahead" even with prefetcher=True -> prefetcher NOT used, cache_source is "explicit"
+    # 5. User sets cache_type="readahead" -> cache_type is "readahead", cache_source is "explicit"
     with gcs.open(
         fn, "rb", cache_type="readahead", use_experimental_adaptive_prefetching=True
     ) as f:
-        assert getattr(f, "_prefetch_engine", None) is None
         assert f.cache_type == "readahead"
         assert f.cache_source == "explicit"
         assert f.read() == b"HelloWorld"
 
-    # 5. User explicitly sets cache_type="none" -> prefetcher NOT used, cache_source is "explicit"
+    # 6. User explicitly sets cache_type="none" -> cache_source is "explicit"
     with gcs.open(fn, "rb", cache_type="none") as f:
-        assert getattr(f, "_prefetch_engine", None) is None
         assert f.cache_type == "none"
         assert f.cache_source == "explicit"
         assert f.read() == b"HelloWorld"
+
+    # 7. Filesystem-level default cache_type (including pickle and fsspec.open) and per-call override
+    base_opts = {
+        k: v for k, v in gcs.storage_options.items() if k != "skip_instance_cache"
+    }
+    fs_ra = pickle.loads(pickle.dumps(type(gcs)(**base_opts, cache_type="readahead")))
+    with fs_ra.open(fn, "rb", use_experimental_adaptive_prefetching=True) as f:
+        assert f.cache_type == "readahead"
+        assert f.cache_source == "explicit"
+        assert f.read() == b"HelloWorld"
+    with fs_ra.open(fn, "rb", cache_type="none") as f:
+        assert f.cache_type == "none"
+    with fsspec.open(f"gs://{fn}", "rb", **base_opts, cache_type="readahead") as f:
+        assert f.cache_type == "readahead"
+
+
+def test_cat_file_default_concurrency(gcs, skip_if_grpc_read):
+    # Arrange
+    fn = f"{TEST_BUCKET}/test_cat_default_concurrency.txt"
+    gcs.pipe(fn, b"cat test data")
+
+    # Act
+    with mock.patch.object(
+        gcs, "_cat_file_concurrent", wraps=gcs._cat_file_concurrent
+    ) as mock_conc:
+        data = gcs.cat_file(fn)
+
+    # Assert
+    assert data == b"cat test data"
+    assert mock_conc.call_count == 0
+
+
+def test_cat_file_explicit_concurrency(gcs, skip_if_grpc_read):
+    # Arrange
+    fn = f"{TEST_BUCKET}/test_cat_explicit_concurrency.txt"
+    gcs.pipe(fn, b"cat test data")
+
+    # Act
+    with mock.patch.object(
+        gcs, "_cat_file_concurrent", wraps=gcs._cat_file_concurrent
+    ) as mock_conc:
+        data = gcs.cat_file(fn, concurrency=2)
+
+    # Assert
+    assert data == b"cat test data"
+    assert mock_conc.call_count == 1
+    assert mock_conc.call_args.kwargs["concurrency"] == 2
+
+
+def test_prefetcher_default_concurrency(gcs):
+    # Arrange
+    fn = f"{TEST_BUCKET}/test_prefetcher_concurrency.txt"
+    gcs.pipe(fn, b"prefetcher test data")
+
+    # Act
+    with gcs.open(fn, "rb") as f:
+        file_concurrency = f.concurrency
+        cache_concurrency = getattr(
+            getattr(f.cache, "_prefetcher", None), "concurrency", None
+        )
+
+    # Assert
+    assert file_concurrency == 4
+    assert cache_concurrency == 4
+
+
+@pytest.fixture
+def fake_fs():
+    fs = mock.MagicMock()
+    fs.split_path.return_value = ("bucket", "file.txt", None)
+    fs.info.return_value = {"size": 100}
+    fs.loop = fsspec.asyn.get_loop()
+    return fs
+
+
+@pytest.mark.parametrize(
+    "env_setting,open_kwarg,cache_type_arg,expected_cache,expected_source",
+    [
+        (None, None, None, "adaptive", "default"),
+        ("true", None, None, "adaptive", "default"),
+        ("1", None, None, "adaptive", "default"),
+        ("false", None, None, "readahead", "default"),
+        ("FALSE", None, None, "readahead", "default"),
+        ("0", None, None, "readahead", "default"),
+        (None, False, None, "readahead", "default"),
+        (None, "false", None, "readahead", "default"),
+        ("true", False, None, "readahead", "default"),
+        ("false", True, None, "adaptive", "default"),
+        ("false", "true", None, "adaptive", "default"),
+        ("false", None, "adaptive", "adaptive", "explicit"),
+        ("true", True, "none", "none", "explicit"),
+    ],
+)
+def test_adaptive_prefetching_flag_and_env(
+    fake_fs,
+    monkeypatch,
+    env_setting,
+    open_kwarg,
+    cache_type_arg,
+    expected_cache,
+    expected_source,
+):
+    if env_setting is None:
+        monkeypatch.delenv("USE_EXPERIMENTAL_ADAPTIVE_PREFETCHING", raising=False)
+    else:
+        monkeypatch.setenv("USE_EXPERIMENTAL_ADAPTIVE_PREFETCHING", env_setting)
+
+    extra_kwargs = {}
+    if open_kwarg is not None:
+        extra_kwargs["use_experimental_adaptive_prefetching"] = open_kwarg
+
+    with GCSFile(
+        fake_fs,
+        "bucket/file.txt",
+        mode="rb",
+        size=100,
+        cache_type=cache_type_arg,
+        **extra_kwargs,
+    ) as f:
+        assert f.cache_type == expected_cache
+        assert f.cache_source == expected_source
+
+
+@pytest.mark.parametrize(
+    "env_setting,extra_kwargs",
+    [("false", {}), (None, {"use_experimental_adaptive_prefetching": False})],
+)
+def test_adaptive_opt_out_drops_adaptive_cache_options(
+    fake_fs, monkeypatch, env_setting, extra_kwargs
+):
+    if env_setting is None:
+        monkeypatch.delenv("USE_EXPERIMENTAL_ADAPTIVE_PREFETCHING", raising=False)
+    else:
+        monkeypatch.setenv("USE_EXPERIMENTAL_ADAPTIVE_PREFETCHING", env_setting)
+    caller_options = {"max_prefetch_size": 2**20, "concurrency": 8}
+    with GCSFile(
+        fake_fs,
+        "bucket/file.txt",
+        mode="rb",
+        size=100,
+        cache_options=caller_options,
+        **extra_kwargs,
+    ) as f:
+        assert f.cache_type == "readahead"
+        assert f.cache_source == "default"
+        assert f._reopen_kwargs()["cache_options"] == caller_options
+
+    with pytest.raises(TypeError):
+        GCSFile(
+            fake_fs,
+            "bucket/file.txt",
+            mode="rb",
+            size=100,
+            cache_type="readahead",
+            cache_options={"max_prefetch_size": 2**20},
+        )
+
+
+def test_default_handle_reopens_across_opt_out_boundary(fake_fs, monkeypatch):
+    monkeypatch.delenv("USE_EXPERIMENTAL_ADAPTIVE_PREFETCHING", raising=False)
+    with GCSFile(fake_fs, "bucket/file.txt", mode="rb", size=100) as f:
+        plain_reopen_kwargs = f._reopen_kwargs()
+        assert "cache_options" not in plain_reopen_kwargs
+    with GCSFile(
+        fake_fs,
+        "bucket/file.txt",
+        mode="rb",
+        size=100,
+        cache_options={"max_prefetch_size": 2**20},
+    ) as f_tuned:
+        tuned_reopen_kwargs = f_tuned._reopen_kwargs()
+
+    monkeypatch.setenv("USE_EXPERIMENTAL_ADAPTIVE_PREFETCHING", "false")
+    for reopen_kwargs in (plain_reopen_kwargs, tuned_reopen_kwargs):
+        with GCSFile(
+            fake_fs, "bucket/file.txt", mode="rb", size=100, **reopen_kwargs
+        ) as f2:
+            assert f2.cache_type == "readahead"
+            assert f2.cache_source == "default"
+
+    monkeypatch.delenv("USE_EXPERIMENTAL_ADAPTIVE_PREFETCHING")
+    with GCSFile(
+        fake_fs, "bucket/file.txt", mode="rb", size=100, **tuned_reopen_kwargs
+    ) as f3:
+        assert f3.cache_type == "adaptive"
+        assert f3.cache._prefetcher.max_prefetch_size == 2**20
+
+
+def test_prefetcher_config_options(fake_fs):
+    # 1. Default without explicit max_prefetch_size -> MAX_PREFETCH_SIZE (256 MiB)
+    with GCSFile(
+        fake_fs,
+        "bucket/file.txt",
+        mode="rb",
+        size=100,
+    ) as f:
+        assert (
+            getattr(getattr(f.cache, "_prefetcher", None), "max_prefetch_size", None)
+            == MAX_PREFETCH_SIZE
+        )
+
+    # 2. Explicit kwarg max_prefetch_size
+    with GCSFile(
+        fake_fs,
+        "bucket/file.txt",
+        mode="rb",
+        size=100,
+        max_prefetch_size=1024 * 1024,
+    ) as f:
+        assert (
+            getattr(getattr(f.cache, "_prefetcher", None), "max_prefetch_size", None)
+            == 1024 * 1024
+        )
+
+    # 3. Explicit cache_options["max_prefetch_size"]
+    with GCSFile(
+        fake_fs,
+        "bucket/file.txt",
+        mode="rb",
+        size=100,
+        cache_options={"max_prefetch_size": 2048 * 1024},
+    ) as f:
+        assert (
+            getattr(getattr(f.cache, "_prefetcher", None), "max_prefetch_size", None)
+            == 2048 * 1024
+        )
+
+
+def test_gcsfile_prefetcher_producer_fetcher_integration(fake_fs):
+    with GCSFile(fake_fs, "bucket/file.txt", mode="rb", size=100) as f:
+        prefetcher = getattr(f.cache, "_prefetcher", None)
+        assert prefetcher is not None
+        assert prefetcher.producer.fetcher == f._async_fetch_range
+
+
+def test_gcsfile_failed_read_init_closes_file_and_prefetcher(gcs):
+    """If GCSFile.__init__ fails after the cache is built, the file and its prefetcher are closed."""
+    f = GCSFile.__new__(GCSFile)
+    real_close = BackgroundPrefetcher.close
+
+    with mock.patch.object(
+        BackgroundPrefetcher, "close", autospec=True, side_effect=real_close
+    ) as prefetcher_close:
+        # An invalid fixed_key_metadata fails after AbstractBufferedFile.__init__ built the cache.
+        with pytest.raises(TypeError):
+            f.__init__(
+                gcs,
+                f"{TEST_BUCKET}/nested/file1",
+                "rb",
+                cache_type="adaptive",
+                fixed_key_metadata=123,
+            )
+
+    assert f.closed is True
+    prefetcher_close.assert_called_once()
+    assert f.cache is None
+
+
+def test_gcsfile_failed_read_init_preserves_exception_when_prefetcher_close_fails(
+    gcs, caplog
+):
+    """If prefetcher teardown fails during failed __init__, log a warning and propagate the init error."""
+    f = GCSFile.__new__(GCSFile)
+    real_close = BackgroundPrefetcher.close
+
+    def failing_close(self):
+        real_close(self)
+        raise RuntimeError("prefetcher close boom")
+
+    with (
+        caplog.at_level(logging.WARNING, logger="gcsfs"),
+        mock.patch.object(
+            BackgroundPrefetcher, "close", autospec=True, side_effect=failing_close
+        ) as prefetcher_close,
+        pytest.raises(TypeError),
+    ):
+        f.__init__(
+            gcs,
+            f"{TEST_BUCKET}/nested/file1",
+            "rb",
+            cache_type="adaptive",
+            fixed_key_metadata=123,
+        )
+
+    assert f.closed is True
+    prefetcher_close.assert_called_once()
+    assert f.cache is None
+    assert any(
+        r.levelno == logging.WARNING and "prefetcher close boom" in r.message
+        for r in caplog.records
+    )
+
+
+@pytest.mark.parametrize("cache_type", ["background", "mmap"])
+def test_gcsfile_failed_read_init_drops_non_adaptive_cache(
+    gcs, cache_type, monkeypatch
+):
+    """A failed read open releases non-adaptive caches without waiting for GC or dropping the exception."""
+    import gc
+    import tempfile
+    import weakref
+
+    import fsspec.caching
+
+    refs = []
+    orig_cache_cls = fsspec.caching.caches[cache_type]
+
+    def tracking_cache(*args, **kwargs):
+        inst = orig_cache_cls(*args, **kwargs)
+        refs.append(weakref.ref(inst))
+        return inst
+
+    monkeypatch.setitem(fsspec.caching.caches, cache_type, tracking_cache)
+
+    check_tmp_fds = cache_type == "mmap" and os.path.isdir("/proc/self/fd")
+    tmpdir_prefix = os.path.realpath(tempfile.gettempdir()) + os.sep
+
+    def open_tmp_fds():
+        out = set()
+        for entry in os.listdir("/proc/self/fd"):
+            try:
+                target = os.readlink(f"/proc/self/fd/{entry}")
+            except OSError:
+                continue
+            if target.startswith(("/tmp/", tmpdir_prefix)):
+                out.add((entry, target))
+        return out
+
+    gc.collect()
+    fds_before = open_tmp_fds() if check_tmp_fds else set()
+    was_gc_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        f = GCSFile.__new__(GCSFile)
+        with pytest.raises(TypeError) as exc_info:
+            f.__init__(
+                gcs,
+                f"{TEST_BUCKET}/nested/file1",
+                "rb",
+                cache_type=cache_type,
+                fixed_key_metadata=123,
+            )
+
+        assert f.closed is True
+        assert f.cache is None
+        assert len(refs) == 1
+        assert refs[0]() is None
+        if check_tmp_fds:
+            assert open_tmp_fds() - fds_before == set()
+    finally:
+        if was_gc_enabled:
+            gc.enable()
+
+    gc.collect()
+    assert refs[0]() is None
+    assert exc_info.value is not None
+    del exc_info
+
+    # On Zonal/RCU buckets, ExtendedGcsFileSystem._open routes reads to ZonalFile,
+    # which fails at _checkout_pool before AbstractBufferedFile.__init__ builds a cache.
+    uses_grpc_read = (
+        hasattr(gcs, "_sync_lookup_bucket_layout")
+        and gcs._sync_lookup_bucket_layout(TEST_BUCKET).uses_grpc_data_path
+    )
+    expected_open_refs = 0 if uses_grpc_read else 1
+    missing = f"{TEST_BUCKET}/nonexistent"
+
+    refs.clear()
+    gc.collect()
+    fds_before = open_tmp_fds() if check_tmp_fds else set()
+    was_gc_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        try:
+            gcs.open(missing, "rb", size=4096, cache_type=cache_type)
+        except FileNotFoundError:
+            pass
+        else:
+            pytest.fail("Expected FileNotFoundError")
+        assert len(refs) == expected_open_refs
+        assert all(r() is None for r in refs)
+        if check_tmp_fds:
+            assert open_tmp_fds() - fds_before == set()
+    finally:
+        if was_gc_enabled:
+            gc.enable()
+
+    refs.clear()
+    gc.collect()
+    fds_before = open_tmp_fds() if check_tmp_fds else set()
+    with pytest.raises(FileNotFoundError) as open_exc_info:
+        gcs.open(missing, "rb", size=4096, cache_type=cache_type)
+    gc.collect()
+    assert len(refs) == expected_open_refs
+    assert all(r() is None for r in refs)
+    if check_tmp_fds:
+        assert open_tmp_fds() - fds_before == set()
+    assert open_exc_info.value is not None
+
+
+def test_gcsfile_failed_read_init_preserves_exception_when_cache_close_fails(
+    gcs, caplog
+):
+    """If cache.close() fails during failed __init__, log a warning and propagate the init error."""
+    f = GCSFile.__new__(GCSFile)
+    real_close = BackgroundBlockCache.close
+
+    def failing_close(self):
+        real_close(self)
+        raise RuntimeError("cache close boom")
+
+    with (
+        caplog.at_level(logging.WARNING, logger="gcsfs"),
+        mock.patch.object(
+            BackgroundBlockCache, "close", autospec=True, side_effect=failing_close
+        ) as cache_close,
+        pytest.raises(TypeError),
+    ):
+        f.__init__(
+            gcs,
+            f"{TEST_BUCKET}/nested/file1",
+            "rb",
+            cache_type="background",
+            fixed_key_metadata=123,
+        )
+
+    assert f.closed is True
+    cache_close.assert_called_once()
+    assert f.cache is None
+    assert any(
+        r.levelno == logging.WARNING and "cache close boom" in r.message
+        for r in caplog.records
+    )
+
+
+def test_gcsfile_failed_write_init_is_marked_closed(gcs):
+    """A failed write-mode open is marked closed, so close() and __del__ never flush it."""
+    import gc
+    import threading
+    import warnings
+
+    from gcsfs.core import GCS_MIN_BLOCK_SIZE
+
+    small_path = f"{TEST_BUCKET}/small_blocksize_ok"
+    with pytest.warns(UserWarning, match="Setting block size to minimum value"):
+        with gcs.open(small_path, "wb", block_size=1024) as f_ok:
+            assert f_ok.blocksize == GCS_MIN_BLOCK_SIZE
+            f_ok.write(b"ok")
+    assert gcs.cat(small_path) == b"ok"
+
+    existing = f"{TEST_BUCKET}/existing_not_clobbered"
+    phantom = f"{TEST_BUCKET}/failed_open"
+    gcs.pipe(existing, b"keep-me")
+
+    f = GCSFile.__new__(GCSFile)
+    with pytest.raises(TypeError):
+        f.__init__(gcs, phantom, "wb", fixed_key_metadata=123)
+    assert f.closed is True
+    with mock.patch.object(GCSFile, "flush") as flush:
+        f.close()
+    flush.assert_not_called()
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", UserWarning)
+        with pytest.raises(UserWarning, match="Setting block size to minimum value"):
+            gcs.open(existing, "wb", block_size=1024)
+        with pytest.raises(UserWarning, match="Setting block size to minimum value"):
+            gcs.open(phantom, "wb", block_size=1024)
+
+    gc.collect()
+    done = threading.Event()
+    gcsfs.core._deferred_close_queue.put(done.set)
+    assert done.wait(timeout=5)
+
+    assert gcs.cat(existing) == b"keep-me"
+    assert not gcs.exists(phantom)
 
 
 def test_gcsfile_prefetch_sequential_integrity(gcs):
@@ -2863,11 +4440,7 @@ def test_gcsfile_prefetch_sequential_integrity(gcs):
     data = os.urandom(file_size)
     gcs.pipe(fn, data)
 
-    with gcs.open(
-        fn, "rb", use_experimental_adaptive_prefetching=True, block_size=2 * 1024 * 1024
-    ) as f:
-        assert f._prefetch_engine is not None
-
+    with gcs.open(fn, "rb", block_size=2 * 1024 * 1024) as f:
         chunks = []
         while True:
             chunk = f.read(1024 * 1024)  # Read 1MB at a time
@@ -2888,9 +4461,7 @@ def test_gcsfile_prefetch_random_seek_integrity(gcs):
 
     random.seed(42)
 
-    with gcs.open(
-        fn, "rb", use_experimental_adaptive_prefetching=True, block_size=1024 * 1024
-    ) as f:
+    with gcs.open(fn, "rb", block_size=1024 * 1024) as f:
         for _ in range(50):
             start = random.randint(0, file_size - 1000)
             length = random.randint(1, 1000)
@@ -2902,40 +4473,47 @@ def test_gcsfile_prefetch_random_seek_integrity(gcs):
             assert chunk == data[start : start + length]
 
 
-def test_gcsfile_multithreaded_read_integrity(gcs):
-    fn = f"{TEST_BUCKET}/integrated_mt.txt"
-    file_size = 15 * 1024 * 1024
-    data = os.urandom(file_size)
-    gcs.pipe(fn, data)
-
-    with gcs.open(
-        fn, "rb", use_experimental_adaptive_prefetching=True, block_size=2 * 1024 * 1024
-    ) as f:
-
-        def thread_worker(start, size):
-            return f._fetch_range(start, start + size)
-
-        chunk_size = 3 * 1024 * 1024
-        futures = []
-        with concurrent.futures.ThreadPoolExecutor(max_workers=5) as executor:
-            for i in range(5):
-                start_offset = i * chunk_size
-                futures.append(executor.submit(thread_worker, start_offset, chunk_size))
-
-        results = [fut.result() for fut in futures]
-        stitched_data = b"".join(results)
-
-        assert len(stitched_data) == file_size
-        assert stitched_data == data
-
-
 def test_gcsfile_not_satisfiable_range(gcs):
     fn = f"{TEST_BUCKET}/integrated_eof.txt"
     gcs.pipe(fn, b"12345")
 
-    with gcs.open(fn, "rb", use_experimental_adaptive_prefetching=True) as f:
-        res = f._fetch_range(100, 200)
+    with gcs.open(fn, "rb") as f:
+        res = f.cache._fetch(100, 200)
         assert res == b""
+
+        # Inverted range
+        assert f.cache._fetch(3, 1) == b""
+
+
+def test_gcsfile_fetch_range_error_handling(fake_fs):
+    fake_fs.cat_file.return_value = b"data"
+    f = GCSFile(fake_fs, "bucket/file.txt", mode="rb", cache_type="none", size=100)
+
+    # Boundary checks
+    assert f._fetch_range(100, 200) == b""
+    assert f._fetch_range(3, 1) == b""
+
+    # Negative end offset (e.g. read all except last byte)
+    assert f._fetch_range(0, -1) == b"data"
+    fake_fs.cat_file.assert_called_with(
+        "bucket/file.txt",
+        start=0,
+        end=-1,
+        concurrency=4,
+        cache_type="none",
+        cache_source="explicit",
+    )
+
+    # Exception handling
+    fake_fs.cat_file.side_effect = RuntimeError("Request range not satisfiable")
+    assert f._fetch_range(0, 5) == b""
+
+    fake_fs.cat_file.side_effect = HttpError({"code": 416, "message": "InvalidRange"})
+    assert f._fetch_range(0, 5) == b""
+
+    fake_fs.cat_file.side_effect = RuntimeError("Some other error")
+    with pytest.raises(RuntimeError, match="Some other error"):
+        f._fetch_range(0, 5)
 
 
 def test_tree(gcs):
@@ -3376,6 +4954,21 @@ def test_get_file_concurrent_consistency(gcs):
             new_callable=mock.AsyncMock,
             return_value=1,
         ):
+            if (
+                hasattr(gcs, "_sync_lookup_bucket_layout")
+                and gcs._sync_lookup_bucket_layout(TEST_BUCKET).is_zonal
+            ):
+                # Objects in Zonal buckets have no MD5 to check the download against.
+                with pytest.raises(NotImplementedError, match="No md5 checksum"):
+                    gcs.get_file(fn, lpath, concurrency=2, consistency="md5")
+                assert not os.path.exists(lpath)
+
+                with mock.patch(
+                    "gcsfs.checkers.SizeChecker.validate_json_response"
+                ) as mock_validate:
+                    gcs.get_file(fn, lpath, concurrency=2, consistency="size")
+                    mock_validate.assert_called_once()
+                return
 
             # Mock the internal validate method of the checker
             with mock.patch(
@@ -3435,7 +5028,7 @@ def test_get_file_concurrent_early_eof(gcs):
                 return_value=-1,
             ),
             mock.patch(
-                "gcsfs.prefetcher.BackgroundPrefetcher.afetch",
+                "fsspec.prefetcher.BackgroundPrefetcher.afetch",
                 new_callable=mock.AsyncMock,
             ) as mock_afetch,
         ):
@@ -3571,60 +5164,6 @@ async def test_cat_file_generation():
             assert "generation=12345" in url
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "start,end,expected_headers",
-    [
-        (None, None, {"If-Match": "etag", "range": "bytes=1-2"}),
-        (0, 10, {"If-Match": "etag", "Range": "bytes=0-10"}),
-    ],
-)
-async def test_cat_file_headers(start, end, expected_headers):
-    fs = gcsfs.core.GCSFileSystem(token="anon")
-    headers = {"If-Match": "etag", "range": "bytes=1-2"}
-
-    with (
-        mock.patch.object(
-            fs, "_call", new_callable=mock.AsyncMock, return_value=({}, b"data")
-        ) as mock_call,
-        mock.patch.object(
-            fs,
-            "_process_limits",
-            new_callable=mock.AsyncMock,
-            return_value="bytes=0-10",
-        ),
-    ):
-        await fs._cat_file(
-            "bucket/file", start=start, end=end, concurrency=1, headers=headers
-        )
-
-        sent_headers = mock_call.call_args.kwargs["headers"]
-        assert sent_headers == expected_headers
-        assert headers == {"If-Match": "etag", "range": "bytes=1-2"}
-
-
-@pytest.mark.asyncio
-async def test_get_file_headers_use_concurrent_path(tmp_path):
-    fs = gcsfs.core.GCSFileSystem(token="anon")
-    headers = {"If-Match": "etag"}
-
-    with (
-        mock.patch.object(
-            fs, "_get_file_concurrent", new_callable=mock.AsyncMock
-        ) as mock_concurrent,
-        mock.patch.object(
-            fs, "_get_file_request", new_callable=mock.AsyncMock
-        ) as mock_request,
-    ):
-        await fs._get_file(
-            "bucket/file", tmp_path / "file", concurrency=2, headers=headers
-        )
-
-        mock_concurrent.assert_awaited_once()
-        assert mock_concurrent.await_args.kwargs["headers"] is headers
-        mock_request.assert_not_awaited()
-
-
 def test_file_url_generation():
     fs = gcsfs.core.GCSFileSystem(token="anon")
     f = gcsfs.core.GCSFile(fs, "bucket/file", mode="wb")
@@ -3696,14 +5235,9 @@ def test_get_headers_includes_cache_type(gcs):
     assert headers_preset["User-Agent"] == "custom-ua"
 
 
-def test_user_agent_includes_cache_type_and_source_in_read(gcs):
+def test_user_agent_includes_cache_type_and_source_in_read(gcs, skip_if_grpc_read):
     # TODO(lankita): Remove this skip when User-Agent is updated to include cache_type for gRPC/rapid buckets.
-    # Zonal buckets currently use the gRPC path which does not use the HTTP client.
-    if hasattr(gcs, "_is_zonal_bucket") and sync(
-        gcs.loop, gcs._is_zonal_bucket, TEST_BUCKET
-    ):
-        pytest.skip("Zonal buckets use gRPC, skipping HTTP User-Agent test")
-
+    # Zonal and RCU buckets currently read over gRPC, which does not use the HTTP client.
     fn = TEST_BUCKET + "/2014-01-01.csv"
 
     # 1. Explicit cache_type="mmap" -> User-Agent contains cache_type/mmap:e
@@ -3726,7 +5260,7 @@ def test_user_agent_includes_cache_type_and_source_in_read(gcs):
         expected_ua = f"python-gcsfs/{version} cache_type/mmap:e"
         assert expected_ua in user_agents
 
-    # 2. Default open (prefetcher active) -> User-Agent contains cache_type/none:d
+    # 2. Default open (adaptive cache active) -> User-Agent contains cache_type/adaptive:d
     with mock.patch.object(
         gcs.session, "request", wraps=gcs.session.request
     ) as mock_session_request:
@@ -3737,7 +5271,7 @@ def test_user_agent_includes_cache_type_and_source_in_read(gcs):
             call.kwargs.get("headers", {}).get("User-Agent", "")
             for call in mock_session_request.call_args_list
         ]
-        assert any("cache_type/none:d" in ua for ua in user_agents)
+        assert any("cache_type/adaptive:d" in ua for ua in user_agents)
 
     # 3. Explicit cache_type="none" -> User-Agent contains cache_type/none:e
     with mock.patch.object(
@@ -3752,7 +5286,20 @@ def test_user_agent_includes_cache_type_and_source_in_read(gcs):
         ]
         assert any("cache_type/none:e" in ua for ua in user_agents)
 
-    # 4. Prefetcher disabled fallback -> User-Agent contains cache_type/readahead:d
+    # 4. Explicit cache_type="readahead" -> User-Agent contains cache_type/readahead:e
+    with mock.patch.object(
+        gcs.session, "request", wraps=gcs.session.request
+    ) as mock_session_request:
+        with gcs.open(fn, "rb", cache_type="readahead") as f:
+            _ = f.read(10)
+
+        user_agents = [
+            call.kwargs.get("headers", {}).get("User-Agent", "")
+            for call in mock_session_request.call_args_list
+        ]
+        assert any("cache_type/readahead:e" in ua for ua in user_agents)
+
+    # 5. Adaptive prefetcher disabled fallback -> User-Agent contains cache_type/readahead:d
     with mock.patch.object(
         gcs.session, "request", wraps=gcs.session.request
     ) as mock_session_request:
@@ -3764,3 +5311,570 @@ def test_user_agent_includes_cache_type_and_source_in_read(gcs):
             for call in mock_session_request.call_args_list
         ]
         assert any("cache_type/readahead:d" in ua for ua in user_agents)
+
+
+@pytest.mark.parametrize(
+    "input_headers,cache_type,cache_source,framework,expected_ua",
+    [
+        (None, None, None, None, f"python-gcsfs/{version}"),
+        (
+            None,
+            "readahead",
+            "explicit",
+            None,
+            f"python-gcsfs/{version} cache_type/readahead:e",
+        ),
+        (
+            None,
+            "none",
+            "default",
+            None,
+            f"python-gcsfs/{version} cache_type/none:d",
+        ),
+        (None, None, None, "torch", f"python-gcsfs/{version}"),
+        (
+            {"User-Agent": "my-custom-agent"},
+            None,
+            None,
+            "pandas",
+            "my-custom-agent",
+        ),
+    ],
+)
+def test_user_agent_telemetry_integration(
+    monkeypatch,
+    input_headers,
+    cache_type,
+    cache_source,
+    framework,
+    expected_ua,
+):
+    """Verify _get_headers builds User-Agent cleanly and emits telemetry in X-Goog-Storage-Gcsfs-Features."""
+    import base64
+    import contextlib
+
+    import gcsfs.telemetry.manager as manager_mod
+    from gcsfs.core import GCSFileSystem
+    from gcsfs.telemetry.context import HTTP_HEADER_KEY, Dimension
+    from gcsfs.telemetry.features_proto import GcsfsFeatures, GcsfsFramework
+    from gcsfs.telemetry.manager import UsageMetricsTracker
+    from gcsfs.telemetry.wrapper import _telemetry_context
+
+    monkeypatch.delenv("DO_NOT_TRACK", raising=False)
+    monkeypatch.delenv("GCSFS_NO_TELEMETRY", raising=False)
+    monkeypatch.setattr(
+        manager_mod, "default_usage_tracker", UsageMetricsTracker(detectors=[])
+    )
+    # _get_headers needs no server, so avoid the heavier emulator-backed `gcs` fixture
+    gcs = GCSFileSystem(token="anon", skip_instance_cache=True)
+
+    ctx = (
+        _telemetry_context({Dimension.FRAMEWORK.value: framework})
+        if framework
+        else contextlib.nullcontext()
+    )
+    with ctx:
+        headers = gcs._get_headers(
+            input_headers, cache_type=cache_type, cache_source=cache_source
+        )
+
+    assert headers["User-Agent"] == expected_ua
+    if framework is None:
+        assert HTTP_HEADER_KEY not in headers
+    else:
+        assert HTTP_HEADER_KEY in headers
+        decoded = GcsfsFeatures.deserialize(
+            base64.urlsafe_b64decode(headers[HTTP_HEADER_KEY])
+        )
+        assert (
+            decoded.framework == GcsfsFramework[f"GCSFS_FRAMEWORK_{framework.upper()}"]
+        )
+
+
+def test_init_does_not_evaluate_buckets(monkeypatch):
+    """
+    Verify that creating a (telemetry-mirrored) GCSFileSystem does not evaluate
+    properties such as `fs.buckets`, which would trigger network I/O.
+    """
+    from gcsfs.core import GCSFileSystem
+
+    buckets_called = False
+
+    async def mock_list_buckets(self, *args, **kwargs):
+        nonlocal buckets_called
+        buckets_called = True
+        return []
+
+    monkeypatch.setattr(GCSFileSystem, "_list_buckets", mock_list_buckets)
+
+    _ = GCSFileSystem(token="anon", project="test-project", skip_instance_cache=True)
+    assert not buckets_called, "GCSFileSystem.__init__ evaluated fs.buckets"
+
+
+def test_process_object_structure(gcs):
+    bucket = "my-bucket"
+    metadata = {
+        "kind": "storage#object",
+        "id": "my-bucket/nested/file.txt/12345",
+        "name": "nested/file.txt",
+        "bucket": "my-bucket",
+        "generation": "12345",
+        "metageneration": "2",
+        "contentType": "text/plain",
+        "timeCreated": "2024-01-15T10:30:00.000Z",
+        "updated": "2024-01-15T11:45:00.123456Z",
+        "storageClass": "STANDARD",
+        "size": "4096",
+        "md5Hash": "dummyHash==",
+    }
+
+    processed = gcs._process_object(bucket, metadata)
+
+    assert processed["name"] == "my-bucket/nested/file.txt"
+    assert processed["size"] == 4096
+    assert processed["type"] == "file"
+    assert processed["ctime"] == datetime(
+        2024, 1, 15, 10, 30, 0, 0, tzinfo=timezone.utc
+    )
+    assert processed["mtime"] == datetime(
+        2024, 1, 15, 11, 45, 0, 123456, tzinfo=timezone.utc
+    )
+    assert processed["generation"] == "12345"
+    assert processed["metageneration"] == "2"
+
+
+def test_process_object_leading_slash(gcs):
+    bucket = "my-bucket"
+    metadata = {
+        "name": "/leading_slash_file.txt",
+        "size": "100",
+    }
+
+    processed = gcs._process_object(bucket, metadata)
+    parsed_bucket, parsed_key, _ = gcs.split_path(processed["name"])
+
+    assert processed["name"] == "my-bucket//leading_slash_file.txt"
+    assert parsed_bucket == "my-bucket"
+    assert parsed_key == "/leading_slash_file.txt"
+
+
+def test_get_dirs_and_update_cache_nested(gcs):
+    bucket = "test-bucket"
+    objects = [
+        {"name": f"{bucket}/dir1/sub1/file1.txt", "size": 100, "type": "file"},
+        {"name": f"{bucket}/dir1/sub1/file2.txt", "size": 200, "type": "file"},
+        {"name": f"{bucket}/dir1/sub2/file3.txt", "size": 300, "type": "file"},
+        {"name": f"{bucket}/dir2/file4.txt", "size": 400, "type": "file"},
+    ]
+
+    gcs.dircache.clear()
+    dirs = gcs._get_dirs_and_update_cache(bucket, objects, prefix="", update_cache=True)
+
+    assert f"{bucket}/dir1" in dirs
+    assert f"{bucket}/dir1/sub1" in dirs
+    assert f"{bucket}/dir1/sub2" in dirs
+    assert f"{bucket}/dir2" in dirs
+    assert f"{bucket}" in gcs.dircache
+    assert f"{bucket}/dir1" in gcs.dircache
+    assert f"{bucket}/dir1/sub1" in gcs.dircache
+    assert f"{bucket}/dir1/sub2" in gcs.dircache
+    assert f"{bucket}/dir2" in gcs.dircache
+    root_children = [c["name"] for c in gcs.dircache[bucket]]
+    assert f"{bucket}/dir1" in root_children
+    assert f"{bucket}/dir2" in root_children
+    sub1_children = [c["name"] for c in gcs.dircache[f"{bucket}/dir1/sub1"]]
+    assert f"{bucket}/dir1/sub1/file1.txt" in sub1_children
+    assert f"{bucket}/dir1/sub1/file2.txt" in sub1_children
+
+
+def test_get_dirs_and_update_cache_with_directories_and_prefix(gcs):
+    bucket = "test-bucket"
+    objects = [
+        {"name": f"{bucket}/a/b/c/file1.txt", "size": 100, "type": "file"},
+        {"name": f"{bucket}/a/b/empty_folder", "size": 0, "type": "directory"},
+    ]
+
+    gcs.dircache.clear()
+    dirs = gcs._get_dirs_and_update_cache(
+        bucket, objects, prefix="a/b", update_cache=False
+    )
+
+    assert f"{bucket}/a/b" in dirs
+    assert f"{bucket}/a/b/c" in dirs
+    # Cache should remain empty because update_cache=False and prefix is used
+    assert len(gcs.dircache) == 0
+
+
+def test_coalesce_generation_variants():
+    from gcsfs.core import _coalesce_generation
+
+    assert _coalesce_generation(None, None) is None
+    assert _coalesce_generation("123", None) == "123"
+    assert _coalesce_generation(None, "123") == "123"
+    assert _coalesce_generation(0, None) == 0
+    assert isinstance(_coalesce_generation(0, None), int)
+    assert _coalesce_generation("123", "123") == "123"
+    assert _coalesce_generation(123, "123") == 123
+    with pytest.raises(ValueError, match="Cannot coalesce generations"):
+        _coalesce_generation("123", "456")
+    with pytest.raises(ValueError, match="Cannot coalesce generations"):
+        _coalesce_generation(123, "456")
+    for invalid in (True, False, "", "abc", "-1", -1, " 123 ", 1.5):
+        with pytest.raises(
+            ValueError, match="generation must be a non-negative integer"
+        ):
+            _coalesce_generation(invalid, None)
+
+
+def test_url_with_zero_and_invalid_generation():
+    fs = GCSFileSystem(token="anon", skip_instance_cache=True)
+    assert fs.url("bucket/obj", generation=0).endswith("&generation=0")
+    assert fs.url("bucket/obj", generation="111").endswith("&generation=111")
+    assert "?alt=media" in fs.url("bucket/obj")
+    assert "&generation=" not in fs.url("bucket/obj")
+    with pytest.raises(ValueError, match="generation must be a non-negative integer"):
+        fs.url("bucket/obj", generation="")
+
+
+@pytest.mark.asyncio
+async def test_info_and_get_object_with_generation_handle_cache_and_fallbacks():
+    # Default filesystem (version_aware=False) exercises keyword generation= paths.
+    fs = GCSFileSystem(token="anon", skip_instance_cache=True)
+    assert fs.version_aware is False
+    path = "bucket/dir/file.txt"
+
+    # 1. Cache hit when cached generation matches (str or int).
+    fs.dircache["bucket/dir"] = [
+        {"name": path, "size": 5, "generation": "111", "type": "file"}
+    ]
+    with mock.patch.object(fs, "_call", new_callable=mock.AsyncMock) as mock_call:
+        assert (await fs._info(path, generation="111"))["generation"] == "111"
+        assert (await fs._info(path, generation=111))["generation"] == "111"
+        mock_call.assert_not_awaited()
+
+    # 2. Stale dircache holding newer generation 222 does not hijack generation="111"
+    #    or misclassify the file as a directory.
+    fs.dircache["bucket/dir"] = [
+        {"name": path, "size": 20, "generation": "222", "type": "file"}
+    ]
+    with mock.patch.object(
+        fs,
+        "_call",
+        new=mock.AsyncMock(
+            return_value={"name": "dir/file.txt", "size": "5", "generation": "111"}
+        ),
+    ) as mock_call:
+        info = await fs._info(path, generation="111")
+        assert info["type"] == "file"
+        assert info["size"] == 5
+        assert info["generation"] == "111"
+        mock_call.assert_awaited_once_with(
+            "GET",
+            "b/{}/o/{}",
+            "bucket",
+            "dir/file.txt",
+            json_out=True,
+            generation="111",
+        )
+
+    # 3. Cached ancestor listing without intermediate directory raises FileNotFoundError
+    #    when generation is None, but falls through to _get_object when generation is set.
+    fs.dircache.clear()
+    fs.dircache["bucket"] = [
+        {"name": "bucket/other.txt", "size": 3, "generation": "999", "type": "file"}
+    ]
+    with pytest.raises(FileNotFoundError):
+        await fs._info(path)
+    with mock.patch.object(
+        fs,
+        "_call",
+        new=mock.AsyncMock(
+            return_value={"name": "dir/file.txt", "size": "5", "generation": "111"}
+        ),
+    ) as mock_call:
+        info = await fs._info(path, generation="111")
+        assert info["generation"] == "111"
+        mock_call.assert_awaited_once()
+
+    # 4. _get_object Forbidden fallback lists versions when generation is set, and
+    #    handles generation=None cache hit/miss (both parent cache miss and cached directory).
+    fs.dircache.clear()
+    fs.dircache["bucket/dir"] = [
+        {"name": "bucket/dir/other.txt", "size": 3, "generation": "999", "type": "file"}
+    ]
+    with pytest.raises(FileNotFoundError):
+        await fs._get_object(path)
+    with pytest.raises(FileNotFoundError):
+        await fs._get_object("bucket/dir")
+    fs.dircache["bucket/dir"].append(
+        {"name": path, "size": 5, "generation": "111", "type": "file"}
+    )
+    assert (await fs._get_object(path))["generation"] == "111"
+
+    fs.dircache.clear()
+
+    async def forbidden_then_list(method, url_tmpl, *args, **kwargs):
+        if url_tmpl == "b/{}/o/{}":
+            raise OSError("Forbidden: storage.objects.get denied")
+        assert url_tmpl == "b/{}/o"
+        assert kwargs["versions"] == "true"
+        assert kwargs["maxResults"] is None
+        return {
+            "items": [
+                {"name": "dir/file.txt", "size": "20", "generation": 222},
+                {"name": "dir/file.txt", "size": "5", "generation": 111},
+            ]
+        }
+
+    with mock.patch.object(fs, "_call", side_effect=forbidden_then_list):
+        obj = await fs._get_object(path, generation="111")
+        assert obj["generation"] == 111
+        assert obj["size"] == 5
+        with pytest.raises(FileNotFoundError):
+            await fs._get_object(path, generation="333")
+
+    # 5. Missing pinned generation raises FileNotFoundError without falling back
+    #    to _get_directory_info (which on flat buckets would return the live object).
+    fs.dircache.clear()
+    with (
+        mock.patch.object(
+            fs, "_call", new=mock.AsyncMock(side_effect=FileNotFoundError(path))
+        ),
+        mock.patch.object(
+            fs, "_get_directory_info", new_callable=mock.AsyncMock
+        ) as mock_dir_info,
+    ):
+        with pytest.raises(FileNotFoundError):
+            await fs._info(path, generation="111")
+        mock_dir_info.assert_not_awaited()
+
+    # 6. version_aware=True coalesces #gen fragment and rejects conflicting generation=.
+    va_fs = GCSFileSystem(token="anon", version_aware=True, skip_instance_cache=True)
+    with mock.patch.object(
+        va_fs,
+        "_call",
+        new=mock.AsyncMock(
+            return_value={"name": "dir/file.txt", "size": "5", "generation": "111"}
+        ),
+    ):
+        assert (await va_fs._info(f"{path}#111"))["generation"] == "111"
+        with pytest.raises(ValueError, match="Cannot coalesce generations"):
+            await va_fs._info(f"{path}#111", generation="222")
+
+
+@pytest.mark.asyncio
+async def test_cat_file_concurrent_forwards_generation_to_info():
+    fs = GCSFileSystem(token="anon", skip_instance_cache=True)
+    fs.MIN_CHUNK_SIZE_FOR_CONCURRENCY = 4
+    path = "bucket/file.bin"
+
+    with (
+        mock.patch.object(
+            fs, "_info", new=mock.AsyncMock(return_value={"size": 10})
+        ) as mock_info,
+        mock.patch.object(
+            fs,
+            "_cat_file_sequential",
+            new=mock.AsyncMock(side_effect=[b"01234", b"56789"]),
+        ) as mock_seq,
+    ):
+        out = await fs._cat_file_concurrent(
+            path, start=0, end=None, concurrency=2, generation="111"
+        )
+        assert out == b"0123456789"
+        mock_info.assert_awaited_once_with(path, generation="111")
+        assert [c.kwargs["generation"] for c in mock_seq.await_args_list] == [
+            "111",
+            "111",
+        ]
+
+
+@pytest.mark.parametrize("cache_type", ["none", "readahead", "adaptive"])
+def test_gcsfile_open_with_generation_pins_size_and_reads(cache_type):
+    """GCSFile opened with generation= pins both f.size and f.read() across cache modes."""
+    from urllib.parse import parse_qs, urlsplit
+
+    # An http:// endpoint skips the gRPC bucket-layout lookup, which is not mocked.
+    fs = GCSFileSystem(
+        token="anon", endpoint_url="http://localhost:4443", skip_instance_cache=True
+    )
+    path = "bucket/file.bin"
+    versions = {"111": b"v1-10bytes", "222": b"v2-longer-live-payload"}
+    overwritten_after_open = False
+
+    async def fake_call(method, url_or_tmpl, *args, **kwargs):
+        if url_or_tmpl == "b/{}/o/{}":
+            gen = str(kwargs.get("generation") or "222")
+            if gen not in versions or (overwritten_after_open and gen == "111"):
+                raise FileNotFoundError(path)
+            return {
+                "name": "file.bin",
+                "size": str(len(versions[gen])),
+                "generation": gen,
+            }
+        # Media download URL
+        parsed = urlsplit(url_or_tmpl)
+        qs = parse_qs(parsed.query)
+        gen = qs.get("generation", ["222"])[0]
+        if gen not in versions or (overwritten_after_open and gen == "111"):
+            raise FileNotFoundError(path)
+        data = versions[gen]
+        headers = kwargs.get("headers") or {}
+        if "Range" in headers:
+            rng = headers["Range"].removeprefix("bytes=")
+            start_s, end_s = rng.split("-")
+            start_i = int(start_s)
+            end_i = int(end_s) + 1 if end_s else len(data)
+            data = data[start_i:end_i]
+        return {}, data
+
+    with mock.patch.object(fs, "_call", side_effect=fake_call):
+        with fs.open(path, "rb", generation="111", cache_type=cache_type) as f:
+            assert f.size == len(versions["111"])
+            assert f.read() == b"v1-10bytes"
+
+        # If gen 111 is deleted/overwritten on an unversioned bucket between open and read,
+        # reading raises FileNotFoundError instead of returning truncated live bytes.
+        with fs.open(path, "rb", generation="111", cache_type=cache_type) as f:
+            assert f.size == len(versions["111"])
+            overwritten_after_open = True
+            with pytest.raises(FileNotFoundError):
+                f.read()
+
+
+@pytest.mark.parametrize("concurrency", [1, 2])
+def test_cat_file_negative_offsets_with_pinned_generation_differing_live_size(
+    concurrency,
+):
+    """Negative start/end with generation= resolves against pinned size, even when live differs or is deleted."""
+    from urllib.parse import parse_qs, urlsplit
+
+    from gcsfs.retry import HttpError
+
+    # An http:// endpoint skips the gRPC bucket-layout lookup, which is not mocked.
+    fs = GCSFileSystem(
+        token="anon", endpoint_url="http://localhost:4443", skip_instance_cache=True
+    )
+    fs.MIN_CHUNK_SIZE_FOR_CONCURRENCY = 4
+    path = "bucket/file.bin"
+    v1 = b"0123456789ab"  # 12 bytes
+    v2 = b"ABCDEFGHIJKLMNOPQRST"  # 20 bytes (live)
+    versions = {"111": v1, "222": v2}
+    live_gen = "222"
+    info_generations = []
+
+    async def fake_call(method, url_or_tmpl, *args, **kwargs):
+        if url_or_tmpl == "b/{}/o/{}":
+            gen_arg = kwargs.get("generation")
+            info_generations.append(gen_arg)
+            gen = str(gen_arg) if gen_arg is not None else live_gen
+            if gen is None or gen not in versions:
+                raise FileNotFoundError(path)
+            return {
+                "name": "file.bin",
+                "size": str(len(versions[gen])),
+                "generation": gen,
+            }
+        parsed = urlsplit(url_or_tmpl)
+        qs = parse_qs(parsed.query)
+        gen = qs.get("generation", [live_gen])[0]
+        if gen is None or gen not in versions:
+            raise FileNotFoundError(path)
+        data = versions[gen]
+        headers = kwargs.get("headers") or {}
+        if "Range" in headers:
+            rng = headers["Range"].removeprefix("bytes=")
+            start_s, end_s = rng.split("-", 1)
+            if start_s == "":
+                suffix_len = int(end_s)
+                if suffix_len <= 0 or not data:
+                    raise HttpError({"code": 416, "message": "Range Not Satisfiable"})
+                data = data[-suffix_len:]
+            else:
+                start_i = int(start_s)
+                end_i = int(end_s) + 1 if end_s else len(data)
+                if start_i < 0 or start_i >= len(data) or start_i >= end_i:
+                    raise HttpError({"code": 416, "message": "Range Not Satisfiable"})
+                data = data[start_i:end_i]
+        return {}, data
+
+    with mock.patch.object(fs, "_call", side_effect=fake_call):
+        # Negative start with end=None (both small tail and multi-chunk tail).
+        assert (
+            fs.cat_file(path, start=-4, concurrency=concurrency, generation="111")
+            == v1[-4:]
+        )
+        info_generations.clear()
+        assert (
+            fs.cat_file(path, start=-10, concurrency=concurrency, generation="111")
+            == v1[-10:]
+        )
+        if concurrency == 1:
+            assert info_generations == []
+        else:
+            assert info_generations == ["111"]
+
+        # Negative start and negative end when pinned size (12) != live size (20),
+        # plus positive/omitted start with negative or omitted end.
+        info_generations.clear()
+        assert (
+            fs.cat_file(
+                path, start=-10, end=-2, concurrency=concurrency, generation="111"
+            )
+            == v1[-10:-2]
+        )
+        assert info_generations == ["111"]
+        assert (
+            fs.cat_file(path, end=-2, concurrency=concurrency, generation="111")
+            == v1[:-2]
+        )
+        assert (
+            fs.cat_file(
+                path, start=2, end=-2, concurrency=concurrency, generation="111"
+            )
+            == v1[2:-2]
+        )
+        assert (
+            fs.cat_file(path, start=2, concurrency=concurrency, generation="111")
+            == v1[2:]
+        )
+
+        # Clamped negative start beyond file size and empty negative ranges.
+        assert (
+            fs.cat_file(
+                path, start=-50, end=-8, concurrency=concurrency, generation="111"
+            )
+            == v1[-50:-8]
+        )
+        assert (
+            fs.cat_file(
+                path, start=-2, end=-8, concurrency=concurrency, generation="111"
+            )
+            == b""
+        )
+        assert (
+            fs.cat_file(
+                path, start=-50, end=-40, concurrency=concurrency, generation="111"
+            )
+            == b""
+        )
+        assert (
+            fs.cat_file(
+                path, start=-5, end=0, concurrency=concurrency, generation="111"
+            )
+            == b""
+        )
+
+        # Once the live version is deleted on a versioned bucket, pinned negative-offset
+        # reads still succeed instead of raising FileNotFoundError on unpinned _info.
+        live_gen = None
+        assert (
+            fs.cat_file(
+                path, start=-10, end=-2, concurrency=concurrency, generation="111"
+            )
+            == v1[-10:-2]
+        )
+        assert (
+            fs.cat_file(path, start=-4, concurrency=concurrency, generation="111")
+            == v1[-4:]
+        )

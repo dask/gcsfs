@@ -70,6 +70,10 @@ class WebDatasetReadParameters(ReadParameters):
             return "sequential"
         return "shuffled" if self.shard_shuffle_enabled else "shuffled_samples_only"
 
+    def host_only(self) -> bool:
+        """Undecoded reads stream raw tar bytes and never touch an accelerator."""
+        return not self.decode
+
     def ingest(self, prefix):
         return imagegen.ingest_tar_shards(
             prefix,

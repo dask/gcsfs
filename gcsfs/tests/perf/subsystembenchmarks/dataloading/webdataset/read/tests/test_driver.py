@@ -2,6 +2,7 @@ import os
 
 import pytest
 
+from gcsfs.tests.perf.subsystembenchmarks._common import accelerator, launcher
 from gcsfs.tests.perf.subsystembenchmarks.dataloading.webdataset import (
     configs,
     gcsfs_opener,
@@ -13,7 +14,9 @@ _TINY_PIXEL_BUDGET = imagegen.FACTOR * imagegen.FACTOR * 4
 
 
 def _case(axis=None, predicate=None):
-    cases = configs.WebDatasetReadConfigurator(configs.__file__).generate_cases()
+    cases = configs.WebDatasetReadConfigurator(configs.__file__).generate_cases(
+        include_disabled=True
+    )
     if predicate:
         return next(c for c in cases if predicate(c))
     return next(c for c in cases if c.sweep_axis == (axis or "baseline"))
@@ -381,3 +384,60 @@ def test_loader_yields_list_batches_for_variable_shape_samples(tmp_path):
     assert all(isinstance(b, list) for b in batches)
     assert sorted(len(b) for b in batches) == [2, 5, 5]
     assert sum(len(batch) for batch in batches) == 12
+
+
+@pytest.mark.parametrize("kind, torchrun_calls", [("cpu", 0), ("cuda", 1)])
+def test_run_split_epochs_live_e2e(tmp_path, monkeypatch, kind, torchrun_calls):
+    """End to end: CPU spawns main's ranks; accelerator hosts use real torchrun.
+
+    Undecoded ranks are host-only, so the ``cuda`` run executes on this CPU host
+    through torchrun and ``dataloading._worker`` with ``cpu_only``.
+    """
+    monkeypatch.setenv(accelerator.DEVICE_ENV, kind)
+    launches = []
+    real_run_torchrun = launcher.run_torchrun
+
+    def spy_run_torchrun(*args, **kwargs):
+        launches.append(kwargs)
+        return real_run_torchrun(*args, **kwargs)
+
+    monkeypatch.setattr(launcher, "run_torchrun", spy_run_torchrun)
+    file_count, rows_per_file = 4, 4
+    expected_samples = file_count * rows_per_file
+    prefix = str(tmp_path) + "/data/"
+    imagegen.ingest_tar_shards(
+        prefix,
+        fmt="image_tar",
+        file_count=file_count,
+        rows_per_file=rows_per_file,
+        pixel_budget=_TINY_PIXEL_BUDGET,
+        image_encoding="jpeg",
+        jpeg_quality=75,
+        sample_shape="pairs",
+    )
+
+    params = _case()
+    params.file_count = file_count
+    params.rows_per_file = rows_per_file
+    params.pixel_budget = _TINY_PIXEL_BUDGET
+    params.access = "shuffled"
+    params.split_by_node = True
+    params.world_size = 2
+    params.rounds = 2
+    params.batch_size = 4
+    # Real DataLoader workers, so each rank (under gloo on accelerators) starts them.
+    params.num_workers = 1
+    params.decode = False
+    params.cache_dir_enabled = False
+
+    result = driver.WebDatasetReadDriver().run_read(
+        prefix, params, {"sample_count": expected_samples}
+    )
+
+    assert len(launches) == torchrun_calls
+    assert all(call["cpu_only"] for call in launches)
+    assert result.rows_per_epoch == [expected_samples, expected_samples]
+    assert len(result.durations) == 2
+    assert all(0.0 < d < 300.0 for d in result.durations)
+    assert result.ttfb_seconds >= 0.0
+    assert result.build_seconds > 0.0

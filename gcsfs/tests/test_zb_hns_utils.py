@@ -1,13 +1,30 @@
+import array
 import asyncio
 import collections
 import concurrent.futures
+import contextlib
+import dataclasses
+import importlib
 import logging
+import os
+import sys
+import threading
+from typing import Optional
 from unittest import mock
 
 import pytest
-from google.api_core.exceptions import NotFound
+from google.api_core.exceptions import FailedPrecondition, NotFound
+from google.cloud.storage.asyncio.async_multi_range_downloader import (
+    AsyncMultiRangeDownloader,
+)
 
 from gcsfs import zb_hns_utils
+from gcsfs.retry import GenerationMismatchError
+from gcsfs.telemetry.context import (
+    Dimension,
+    reset_telemetry_context,
+    set_telemetry_context,
+)
 from gcsfs.zb_hns_utils import DirectMemmoveBuffer, MRDPool, MRDPoolCache, _close_mrds
 
 mock_grpc_client = mock.Mock()
@@ -98,6 +115,363 @@ async def test_init_aaow():
         assert result is mock_writer_instance
 
 
+@dataclasses.dataclass
+class _FakePreconditions:
+    if_generation_match: Optional[int] = None
+
+
+# The real class once google-cloud-storage ships it, so CI builds it too.
+_Preconditions = zb_hns_utils.Preconditions or _FakePreconditions
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "if_generation_match, expected_kwargs",
+    [
+        (0, {"generation": 0}),
+        (
+            7,
+            {
+                "generation": None,
+                "preconditions": _Preconditions(if_generation_match=7),
+            },
+        ),
+    ],
+)
+async def test_init_aaow_if_generation_match(if_generation_match, expected_kwargs):
+    mock_writer_instance = mock.AsyncMock()
+    with (
+        mock.patch.object(zb_hns_utils, "Preconditions", _Preconditions),
+        mock.patch(
+            "gcsfs.zb_hns_utils.AsyncAppendableObjectWriter",
+            new_callable=mock.Mock,
+            return_value=mock_writer_instance,
+        ) as mock_writer_class,
+    ):
+        await zb_hns_utils.init_aaow(
+            mock_grpc_client,
+            bucket_name,
+            object_name,
+            if_generation_match=if_generation_match,
+        )
+        mock_writer_class.assert_called_once_with(
+            client=mock_grpc_client,
+            bucket_name=bucket_name,
+            object_name=object_name,
+            writer_options={},
+            **expected_kwargs,
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "storage_class, expected_kwargs",
+    [("RAPID", {"storage_class": "RAPID"}), (None, {})],
+)
+async def test_init_aaow_storage_class(storage_class, expected_kwargs):
+    """storage_class is forwarded to the writer only when it is set."""
+    mock_writer_instance = mock.AsyncMock()
+    with mock.patch(
+        "gcsfs.zb_hns_utils.AsyncAppendableObjectWriter",
+        new_callable=mock.Mock,
+        return_value=mock_writer_instance,
+    ) as mock_writer_class:
+        await zb_hns_utils.init_aaow(
+            mock_grpc_client, "bucket", "object", storage_class=storage_class
+        )
+        mock_writer_class.assert_called_once_with(
+            client=mock_grpc_client,
+            bucket_name="bucket",
+            object_name="object",
+            generation=None,
+            writer_options={},
+            **expected_kwargs,
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("generation", [0, 123])
+@pytest.mark.parametrize("if_generation_match", [0, 7])
+async def test_init_aaow_rejects_generation_with_if_generation_match(
+    generation, if_generation_match
+):
+    # A set generation selects an existing object (or, for 0, already means
+    # create-only), so the combination must not silently drop the precondition.
+    with mock.patch(
+        "gcsfs.zb_hns_utils.AsyncAppendableObjectWriter", new_callable=mock.Mock
+    ) as mock_writer_class:
+        with pytest.raises(ValueError, match="if_generation_match"):
+            await zb_hns_utils.init_aaow(
+                mock_grpc_client,
+                bucket_name,
+                object_name,
+                generation=generation,
+                if_generation_match=if_generation_match,
+            )
+        mock_writer_class.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_init_aaow_if_generation_match_unsupported_sdk():
+    with (
+        mock.patch.object(zb_hns_utils, "Preconditions", None),
+        mock.patch(
+            "gcsfs.zb_hns_utils.AsyncAppendableObjectWriter",
+            new_callable=mock.Mock,
+        ) as mock_writer_class,
+    ):
+        with pytest.raises(NotImplementedError):
+            await zb_hns_utils.init_aaow(
+                mock_grpc_client, bucket_name, object_name, if_generation_match=7
+            )
+        mock_writer_class.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_init_aaow_if_generation_match_zero_without_preconditions():
+    mock_writer_instance = mock.AsyncMock()
+    with (
+        mock.patch.object(zb_hns_utils, "Preconditions", None),
+        mock.patch(
+            "gcsfs.zb_hns_utils.AsyncAppendableObjectWriter",
+            new_callable=mock.Mock,
+            return_value=mock_writer_instance,
+        ) as mock_writer_class,
+    ):
+        await zb_hns_utils.init_aaow(
+            mock_grpc_client, bucket_name, object_name, if_generation_match=0
+        )
+        mock_writer_class.assert_called_once_with(
+            client=mock_grpc_client,
+            bucket_name=bucket_name,
+            object_name=object_name,
+            generation=0,
+            writer_options={},
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "if_generation_match, expected",
+    [(0, FileExistsError), (7, GenerationMismatchError), (None, FailedPrecondition)],
+)
+async def test_init_aaow_failed_precondition(if_generation_match, expected):
+    mock_writer_instance = mock.AsyncMock()
+    mock_writer_instance.open.side_effect = FailedPrecondition("exists")
+    with (
+        mock.patch.object(zb_hns_utils, "Preconditions", _Preconditions),
+        mock.patch(
+            "gcsfs.zb_hns_utils.AsyncAppendableObjectWriter",
+            new_callable=mock.Mock,
+            return_value=mock_writer_instance,
+        ),
+    ):
+        with pytest.raises(expected) as excinfo:
+            await zb_hns_utils.init_aaow(
+                mock_grpc_client,
+                bucket_name,
+                object_name,
+                if_generation_match=if_generation_match,
+            )
+    if if_generation_match is None:
+        # No precondition was requested, so the SDK error is not translated.
+        assert excinfo.value is mock_writer_instance.open.side_effect
+    elif if_generation_match == 7:
+        assert excinfo.value.generation == 7
+        assert excinfo.value.__cause__ is mock_writer_instance.open.side_effect
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "if_generation_match, storage_class, expected_generation, expected_kwargs",
+    [
+        (None, None, None, {}),
+        (0, None, 0, {}),
+        (7, None, None, {"preconditions": _Preconditions(if_generation_match=7)}),
+        (None, "RAPID", None, {}),
+    ],
+    ids=["default", "exclusive_create", "cas_overwrite", "storage_class_on_blob"],
+)
+async def test_init_aaow_kms_key_name_uses_from_blob(
+    if_generation_match, storage_class, expected_generation, expected_kwargs
+):
+    """When kms_key_name is set and Preconditions is available, init_aaow builds a
+    Blob (with storage_class set on the Blob, not passed as a kwarg) and opens
+    AsyncAppendableObjectWriter.from_blob."""
+    kms_key = "projects/p/locations/l/keyRings/r/cryptoKeys/k"
+    mock_writer_instance = mock.AsyncMock()
+    with (
+        mock.patch.object(zb_hns_utils, "Preconditions", _Preconditions),
+        mock.patch(
+            "gcsfs.zb_hns_utils.AsyncAppendableObjectWriter",
+            new_callable=mock.Mock,
+        ) as mock_writer_class,
+    ):
+        mock_writer_class.from_blob.return_value = mock_writer_instance
+        result = await zb_hns_utils.init_aaow(
+            mock_grpc_client,
+            bucket_name,
+            object_name,
+            if_generation_match=if_generation_match,
+            storage_class=storage_class,
+            kms_key_name=kms_key,
+        )
+
+    mock_writer_class.assert_not_called()
+    mock_writer_class.from_blob.assert_called_once()
+    call_kwargs = mock_writer_class.from_blob.call_args.kwargs
+    assert "storage_class" not in call_kwargs
+    blob = call_kwargs.pop("blob")
+    assert blob.bucket.name == bucket_name
+    assert blob.name == object_name
+    assert blob.kms_key_name == kms_key
+    assert blob.storage_class == storage_class
+    assert call_kwargs == {
+        "client": mock_grpc_client,
+        "generation": expected_generation,
+        "writer_options": {},
+        **expected_kwargs,
+    }
+    mock_writer_instance.open.assert_awaited_once()
+    assert result is mock_writer_instance
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "if_generation_match, expected",
+    [(0, FileExistsError), (7, GenerationMismatchError), (None, FailedPrecondition)],
+)
+async def test_init_aaow_kms_key_name_failed_precondition(
+    if_generation_match, expected
+):
+    """FailedPrecondition from from_blob().open() maps the same way as direct __init__."""
+    mock_writer_instance = mock.AsyncMock()
+    mock_writer_instance.open.side_effect = FailedPrecondition("mismatch")
+    with (
+        mock.patch.object(zb_hns_utils, "Preconditions", _Preconditions),
+        mock.patch(
+            "gcsfs.zb_hns_utils.AsyncAppendableObjectWriter",
+            new_callable=mock.Mock,
+        ) as mock_writer_class,
+    ):
+        mock_writer_class.from_blob.return_value = mock_writer_instance
+        with pytest.raises(expected) as excinfo:
+            await zb_hns_utils.init_aaow(
+                mock_grpc_client,
+                bucket_name,
+                object_name,
+                if_generation_match=if_generation_match,
+                kms_key_name="projects/p/locations/l/keyRings/r/cryptoKeys/k",
+            )
+    if if_generation_match == 7:
+        assert excinfo.value.generation == 7
+        assert excinfo.value.__cause__ is mock_writer_instance.open.side_effect
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("gen", [5, "12345"])
+@pytest.mark.parametrize("preconditions", [None, _Preconditions])
+async def test_init_aaow_kms_key_name_rejects_existing_generation(gen, preconditions):
+    """AppendObjectSpec (generation > 0) ignores Blob metadata, so kms_key_name is rejected."""
+    with (
+        mock.patch.object(zb_hns_utils, "Preconditions", preconditions),
+        mock.patch(
+            "gcsfs.zb_hns_utils.AsyncAppendableObjectWriter",
+            new_callable=mock.Mock,
+        ) as mock_writer_class,
+    ):
+        with pytest.raises(
+            ValueError,
+            match="kms_key_name cannot be set for an existing object generation",
+        ):
+            await zb_hns_utils.init_aaow(
+                mock_grpc_client,
+                bucket_name,
+                object_name,
+                generation=gen,
+                kms_key_name="projects/p/locations/l/keyRings/r/cryptoKeys/k",
+            )
+        mock_writer_class.assert_not_called()
+        mock_writer_class.from_blob.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("gen", [0, "0"])
+async def test_init_aaow_kms_key_name_normalizes_zero_generation(gen):
+    """generation=0 and generation='0' both pass integer 0 to from_blob so the SDK
+    takes the WriteObjectSpec(if_generation_match=0) branch instead of AppendObjectSpec.
+    """
+    kms_key = "projects/p/locations/l/keyRings/r/cryptoKeys/k"
+    mock_writer_instance = mock.AsyncMock()
+    with (
+        mock.patch.object(zb_hns_utils, "Preconditions", _Preconditions),
+        mock.patch(
+            "gcsfs.zb_hns_utils.AsyncAppendableObjectWriter",
+            new_callable=mock.Mock,
+        ) as mock_writer_class,
+    ):
+        mock_writer_class.from_blob.return_value = mock_writer_instance
+        await zb_hns_utils.init_aaow(
+            mock_grpc_client,
+            bucket_name,
+            object_name,
+            generation=gen,
+            kms_key_name=kms_key,
+        )
+
+    call_kwargs = mock_writer_class.from_blob.call_args.kwargs
+    assert type(call_kwargs["generation"]) is int
+    assert call_kwargs["generation"] == 0
+    assert call_kwargs["blob"].kms_key_name == kms_key
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad_gen", [-1, "-5", True, False, 1.5, "not-an-int"])
+async def test_init_aaow_kms_key_name_rejects_invalid_generation(bad_gen):
+    """Negative, boolean, float, or non-numeric generations with kms_key_name raise ValueError."""
+    with (
+        mock.patch.object(zb_hns_utils, "Preconditions", _Preconditions),
+        mock.patch(
+            "gcsfs.zb_hns_utils.AsyncAppendableObjectWriter",
+            new_callable=mock.Mock,
+        ) as mock_writer_class,
+    ):
+        with pytest.raises(ValueError, match="generation"):
+            await zb_hns_utils.init_aaow(
+                mock_grpc_client,
+                bucket_name,
+                object_name,
+                generation=bad_gen,
+                kms_key_name="projects/p/locations/l/keyRings/r/cryptoKeys/k",
+            )
+        mock_writer_class.assert_not_called()
+        mock_writer_class.from_blob.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_init_aaow_kms_key_name_unsupported_sdk():
+    """Without Preconditions, init_aaow rejects kms_key_name before constructing a writer."""
+    with (
+        mock.patch.object(zb_hns_utils, "Preconditions", None),
+        mock.patch(
+            "gcsfs.zb_hns_utils.AsyncAppendableObjectWriter",
+            new_callable=mock.Mock,
+        ) as mock_writer_class,
+    ):
+        with pytest.raises(
+            NotImplementedError,
+            match="AsyncAppendableObjectWriter.from_blob accepts Preconditions",
+        ):
+            await zb_hns_utils.init_aaow(
+                mock_grpc_client,
+                bucket_name,
+                object_name,
+                kms_key_name="projects/p/locations/l/keyRings/r/cryptoKeys/k",
+            )
+        mock_writer_class.assert_not_called()
+        mock_writer_class.from_blob.assert_not_called()
+
+
 @pytest.mark.asyncio
 async def test_init_aaow_with_flush_interval_bytes():
     """
@@ -149,6 +523,34 @@ async def test_init_mrd_success():
 
 
 @pytest.mark.asyncio
+async def test_init_mrd_with_cache_type():
+    """Tests that init_mrd passes cache_type as metadata."""
+    mock_mrd_instance = mock.Mock()
+    with mock.patch(
+        "gcsfs.zb_hns_utils.AsyncMultiRangeDownloader.create_mrd",
+        new_callable=mock.AsyncMock,
+        return_value=mock_mrd_instance,
+    ) as mock_create_mrd:
+        result = await zb_hns_utils.init_mrd(
+            mock_grpc_client,
+            bucket_name,
+            object_name,
+            generation,
+            cache_type="readahead",
+            cache_source="explicit",
+        )
+
+        mock_create_mrd.assert_awaited_once_with(
+            mock_grpc_client,
+            bucket_name,
+            object_name,
+            generation,
+            metadata=[("x-goog-api-client", "cache_type/readahead:e")],
+        )
+        assert result is mock_mrd_instance
+
+
+@pytest.mark.asyncio
 async def test_init_mrd_not_found():
     """Tests that init_mrd raises FileNotFoundError when object is not found."""
 
@@ -168,7 +570,7 @@ async def test_init_mrd_not_found():
 
 @pytest.mark.asyncio
 async def test_close_aaow(caplog):
-    """Tests all graceful closing scenarios for AsyncAppendableObjectWriter."""
+    """Tests the closing scenarios for AsyncAppendableObjectWriter."""
     # 1. Handles None gracefully
     await zb_hns_utils.close_aaow(None)
 
@@ -189,6 +591,21 @@ async def test_close_aaow(caplog):
     mock_aaow.close.assert_awaited_once_with(finalize_on_close=False)
     assert (
         "Error closing AsyncAppendableObjectWriter for test-bucket/test-object: Close failed"
+        in caplog.text
+    )
+
+    # 4. Logs and re-raises a failed finalize, so the write is not reported as successful
+    mock_aaow.reset_mock()
+    mock_aaow.close.side_effect = NotFound("Object deleted before finalize")
+    caplog.clear()
+
+    with caplog.at_level(logging.WARNING, logger="gcsfs"):
+        with pytest.raises(NotFound, match="Object deleted before finalize"):
+            await zb_hns_utils.close_aaow(mock_aaow, finalize_on_close=True)
+
+    mock_aaow.close.assert_awaited_once_with(finalize_on_close=True)
+    assert (
+        "Error closing AsyncAppendableObjectWriter for test-bucket/test-object"
         in caplog.text
     )
 
@@ -506,6 +923,173 @@ async def test_mrd_pool_round_robin_multi_request(mock_gcsfs):
                     assert pool._rr_index == 1
 
 
+def _gated_mrd_factory(num_gates):
+    """Returns (create, created, gates): each create() call makes a new mock
+    MRD and returns it once its gate is set."""
+    created = []
+    gates = [asyncio.Event() for _ in range(num_gates)]
+
+    async def create():
+        idx = len(created)
+        mrd = mock.AsyncMock(name=f"mrd{idx}")
+        created.append(mrd)
+        await gates[idx].wait()
+        return mrd
+
+    return create, created, gates
+
+
+@pytest.mark.asyncio
+async def test_mrd_pool_opens_streams_in_parallel_and_spreads_waiters(mock_gcsfs):
+    pool = MRDPool(mock_gcsfs, "bucket", "obj", "123", True, 4)
+    pool._create_mrd, created, gates = _gated_mrd_factory(4)
+    holders = collections.Counter()
+    done = asyncio.Event()
+
+    async def worker():
+        async with pool.get_mrd() as mrd:
+            holders[created.index(mrd)] += 1
+            await done.wait()
+
+    tasks = [asyncio.create_task(worker()) for _ in range(8)]
+    await asyncio.sleep(0.01)
+    # All four streams open at once, outside the lock.
+    assert pool._creating_count == 4
+    assert len(created) == 4
+
+    # The four extra callers must not all pile onto the first stream to open.
+    gates[0].set()
+    await asyncio.sleep(0.01)
+    for gate in gates[1:]:
+        gate.set()
+    await asyncio.sleep(0.01)
+    done.set()
+    await asyncio.wait_for(asyncio.gather(*tasks), timeout=1)
+
+    assert dict(holders) == {0: 2, 1: 2, 2: 2, 3: 2}
+    assert pool._creating_count == 0
+    assert pool._active_count == 4
+
+
+@pytest.mark.asyncio
+async def test_mrd_pool_waiters_wake_once_after_last_stream_opens(mock_gcsfs):
+    pool = MRDPool(mock_gcsfs, "bucket", "obj", "123", True, 4)
+    pool._create_mrd, created, gates = _gated_mrd_factory(4)
+    done = asyncio.Event()
+    wait_calls = 0
+    orig_wait = pool._cond.wait
+
+    async def counting_wait():
+        nonlocal wait_calls
+        wait_calls += 1
+        return await orig_wait()
+
+    pool._cond.wait = counting_wait
+
+    async def worker():
+        async with pool.get_mrd():
+            await done.wait()
+
+    tasks = [asyncio.create_task(worker()) for _ in range(8)]
+    await asyncio.sleep(0.01)
+    assert wait_calls == 4
+
+    # Waiters stay asleep while other streams are still opening.
+    for gate in gates[:3]:
+        gate.set()
+        await asyncio.sleep(0.01)
+    assert wait_calls == 4
+
+    gates[3].set()
+    await asyncio.sleep(0.01)
+    done.set()
+    await asyncio.wait_for(asyncio.gather(*tasks), timeout=1)
+    assert wait_calls == 4
+
+
+@pytest.mark.asyncio
+async def test_mrd_pool_close_during_create(mock_gcsfs):
+    pool = MRDPool(mock_gcsfs, "bucket", "obj", "123", True, 1)
+    pool._create_mrd, created, gates = _gated_mrd_factory(1)
+    creator = asyncio.create_task(pool.get_mrd().__aenter__())
+    waiter = asyncio.create_task(pool.get_mrd().__aenter__())
+    await asyncio.sleep(0.01)
+    assert pool._creating_count == 1
+    assert not waiter.done()
+
+    await pool.close()
+    # close() wakes the caller waiting for the stream being opened.
+    with pytest.raises(RuntimeError, match="MRDPool is closed"):
+        await asyncio.wait_for(waiter, timeout=1)
+
+    # The stream that finishes opening after close() is closed, not leaked.
+    gates[0].set()
+    with pytest.raises(RuntimeError, match="MRDPool is closed"):
+        await creator
+    created[0].close.assert_awaited_once()
+    assert pool._all_mrds == []
+    assert pool._creating_count == 0
+
+
+@pytest.mark.asyncio
+async def test_mrd_pool_create_failure_wakes_waiter(mock_gcsfs):
+    # Uninitialized pool_size=1: caller 1 fails to open the stream while
+    # caller 2 waits; caller 2 must take over the slot instead of hanging.
+    pool = MRDPool(mock_gcsfs, "bucket", "obj", "123", True, 1)
+    calls = 0
+    good_mrd = mock.AsyncMock()
+
+    async def flaky_create():
+        nonlocal calls
+        calls += 1
+        await asyncio.sleep(0.01)
+        if calls == 1:
+            raise ValueError("transient open failure")
+        return good_mrd
+
+    pool._create_mrd = flaky_create
+
+    async def use_mrd():
+        async with pool.get_mrd() as mrd:
+            return mrd
+
+    r1, r2 = await asyncio.wait_for(
+        asyncio.gather(use_mrd(), use_mrd(), return_exceptions=True), timeout=1
+    )
+    assert isinstance(r1, ValueError)
+    assert r2 is good_mrd
+    assert pool._active_count == 1
+    assert pool._creating_count == 0
+
+
+@pytest.mark.asyncio
+async def test_mrd_pool_cancel_after_create_requeues_mrd(mock_gcsfs):
+    pool = MRDPool(mock_gcsfs, "bucket", "obj", "123", True, 2)
+    pool._create_mrd, created, gates = _gated_mrd_factory(1)
+    task = asyncio.create_task(pool.get_mrd().__aenter__())
+    await asyncio.sleep(0.01)
+
+    # Another coroutine holds the lock when the stream finishes opening, and
+    # the caller is cancelled while it is still waiting for the pool.
+    await pool._lock.acquire()
+    gates[0].set()
+    await asyncio.sleep(0.01)
+    task.cancel()
+    pool._lock.release()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    await asyncio.sleep(0)
+
+    new_mrd = created[0]
+    assert pool._creating_count == 0
+    assert pool._active_count == 1
+    assert pool._all_mrds == [new_mrd]
+    assert pool._free_mrds.qsize() == 1
+
+    await pool.close()
+    new_mrd.close.assert_awaited_once()
+
+
 @mock.patch("gcsfs.zb_hns_utils.ctypes.memmove")
 def test_direct_memmove_buffer_error_handling(mock_memmove):
     # Use a size > 128KB to trigger the executor background path
@@ -559,6 +1143,491 @@ def test_direct_memmove_buffer():
     result_bytes = buf.get_value()
     assert result_bytes == b"helloworld"
 
+    executor.shutdown()
+
+
+def test_direct_memmove_buffer_accepts_memoryview_slices():
+    # The storage SDK's zero-copy read path hands chunks over as memoryview
+    # slices of the gRPC message; halves above THRESHOLD_BYTES_FOR_SCHEDULING
+    # go through the executor, so this covers the scheduled memmove path.
+    data = bytes(range(256)) * 2048
+    size = len(data)
+    half = size // 2
+    assert half > DirectMemmoveBuffer.THRESHOLD_BYTES_FOR_SCHEDULING
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    buf = DirectMemmoveBuffer(size, executor, max_pending=2)
+    view = buf.get_view(0, size)
+
+    view.write(memoryview(data)[:half]).result()
+    view.write(memoryview(data)[half:]).result()
+
+    view.close()
+    buf.close()
+    assert buf.get_value() == data
+    executor.shutdown()
+
+
+def test_direct_memmove_buffer_copies_whole_buffer_memoryview():
+    # A bytes payload covering the whole buffer is kept by reference. A small
+    # memoryview covering it is copied into new bytes during write(), which
+    # then take the same path, so the caller can resize or overwrite the source.
+    data = bytes(range(256)) * 4
+    source = bytearray(data)
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    buf = DirectMemmoveBuffer(len(data), executor, max_pending=2)
+    view = buf.get_view(0, len(data))
+
+    view.write(memoryview(source)).result()
+    source[:] = b"\x00" * len(source)
+    source.clear()
+
+    view.close()
+    buf.close()
+    assert buf._start_address is None
+    result = buf.get_value()
+    assert isinstance(result, bytes)
+    assert result == data
+    executor.shutdown()
+
+
+def test_direct_memmove_buffer_memoryview_after_module_reexecution():
+    # gcsfs/tests/test_init.py drops every gcsfs module from sys.modules and
+    # imports the package again, then restores the originals. The module body
+    # runs twice in one process; each run binds its own private PyDLL
+    # functions, so the second run must not break the first module's calls.
+    import gcsfs
+
+    saved_module = sys.modules.pop("gcsfs.zb_hns_utils")
+    saved_attr = gcsfs.zb_hns_utils
+    try:
+        importlib.import_module("gcsfs.zb_hns_utils")
+    finally:
+        sys.modules["gcsfs.zb_hns_utils"] = saved_module
+        gcsfs.zb_hns_utils = saved_attr
+
+    data = bytes(range(256)) * 4
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    buf = DirectMemmoveBuffer(len(data), executor, max_pending=2)
+    view = buf.get_view(0, len(data))
+
+    view.write(memoryview(data)).result()
+
+    view.close()
+    buf.close()
+    assert buf.get_value() == data
+    executor.shutdown()
+
+
+@pytest.mark.parametrize(
+    "bad",
+    ["text", 123, memoryview(b"abcdef")[::2], memoryview(b"abcdef")[0:0:2]],
+    ids=["str", "int", "non_contiguous_memoryview", "empty_non_contiguous_memoryview"],
+)
+def test_partial_view_write_rejects_non_contiguous_or_non_buffer(bad):
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    buf = DirectMemmoveBuffer(4, executor, max_pending=2)
+    view = buf.get_view(0, 4)
+
+    with pytest.raises(ValueError, match="Expected a contiguous bytes-like object"):
+        view.write(bad)
+
+    executor.shutdown()
+
+
+@pytest.mark.parametrize(
+    "make",
+    [bytearray, lambda data: array.array("I", data)],
+    ids=["bytearray", "array_uint32"],
+)
+def test_partial_view_write_accepts_any_contiguous_buffer(make):
+    data = bytes(range(256)) * 4
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    buf = DirectMemmoveBuffer(len(data), executor, max_pending=2)
+    view = buf.get_view(0, len(data))
+
+    view.write(make(data)).result()
+
+    view.close()
+    buf.close()
+    assert buf.get_value() == data
+    executor.shutdown()
+
+
+@pytest.mark.parametrize(
+    "make_view",
+    [
+        lambda data: memoryview(data).cast("I"),
+        lambda data: memoryview(data).cast("B", [4, len(data) // 4]),
+    ],
+    ids=["cast_uint32", "two_dimensional"],
+)
+def test_partial_view_write_sizes_memoryview_in_bytes(make_view):
+    # len() of these views is a fraction of their byte size; the whole payload
+    # must still be copied and accounted for.
+    data = bytes(range(256)) * 4
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    buf = DirectMemmoveBuffer(len(data), executor, max_pending=2)
+    view = buf.get_view(0, len(data))
+
+    view.write(make_view(data)).result()
+
+    view.close()
+    buf.close()
+    assert buf.get_value() == data
+    executor.shutdown()
+
+
+def test_partial_view_write_handles_bytes_subclass_and_empty_2d_view():
+    class _LyingBytes(bytes):
+        def __len__(self):
+            return 64
+
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    try:
+        # Whole-buffer write of a bytes subclass returns plain bytes sized by
+        # its true buffer export rather than Python __len__.
+        whole = DirectMemmoveBuffer(4, executor, max_pending=2)
+        wv = whole.get_view(0, 4)
+        wv.write(_LyingBytes(b"abcd")).result()
+        wv.close()
+        whole.close()
+        res = whole.get_value()
+        assert type(res) is bytes and res == b"abcd"
+
+        # Multi-view write + empty 2D C-contiguous view does not over-read or fail.
+        split = DirectMemmoveBuffer(8, executor, max_pending=2)
+        v1 = split.get_view(0, 4)
+        v2 = split.get_view(4, 4)
+        empty_2d = memoryview(b"abcd").cast("B", [1, 4])[:0]
+        v1.write(empty_2d).result()
+        v1.write(_LyingBytes(b"efgh")).result()
+        v2.write(b"ijkl").result()
+        v1.close()
+        v2.close()
+        split.close()
+        assert split.get_value() == b"efghijkl"
+    finally:
+        executor.shutdown()
+
+
+def test_partial_view_write_error_does_not_pin_buffer():
+    # PartialView.write casts non-bytes inputs to an internal byte memoryview;
+    # if write() fails, the exception traceback must not keep that export open
+    # while the caller holds the exception (e.g. cat_ranges on_error="return"),
+    # nor release a memoryview owned by the caller.
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    try:
+        buf = DirectMemmoveBuffer(4, executor, max_pending=2)
+        view = buf.get_view(0, 4)
+
+        overflow_src = bytearray(b"abcdef")
+        caller_mv = memoryview(overflow_src)
+        with pytest.raises(BufferError) as overflow_exc:
+            view.write(caller_mv)
+        assert "Max capacity is 4 bytes" in str(overflow_exc.value)
+        assert caller_mv.tobytes() == b"abcdef"
+        caller_mv.release()
+        overflow_src.clear()
+
+        buf.close()
+        closed_src = bytearray(b"abcd")
+        with pytest.raises(ValueError) as closed_exc:
+            view.write(closed_src)
+        assert "closed buffer" in str(closed_exc.value)
+        closed_src.clear()
+    finally:
+        executor.shutdown()
+
+
+@pytest.mark.parametrize("copy_fails", [False, True], ids=["copied", "copy_fails"])
+def test_direct_memmove_buffer_releases_source_before_future_completes(copy_fails):
+    # A scheduled copy works on PartialView.write's own byte view of the chunk.
+    # The worker's arguments, or the stored error of a failed copy, would keep
+    # that view alive past the write future, so the source could not be resized
+    # by a caller reacting to the future.
+    size = DirectMemmoveBuffer.THRESHOLD_BYTES_FOR_SCHEDULING + 1
+    source = bytearray(b"a" * size)
+    resize_errors = []
+
+    def resize_source(_future):
+        try:
+            source.append(0)
+            resize_errors.append(None)
+        except BufferError as e:
+            resize_errors.append(e)
+
+    failing_memmove = (
+        mock.patch.object(zb_hns_utils.ctypes, "memmove", side_effect=OSError("boom"))
+        if copy_fails
+        else contextlib.nullcontext()
+    )
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    gate = threading.Event()
+    executor.submit(gate.wait)  # hold the worker until the callback is attached
+    buf = DirectMemmoveBuffer(size, executor)
+    with failing_memmove:
+        future = buf.get_view(0, size).write(source)
+        future.add_done_callback(resize_source)
+        gate.set()
+        error = future.exception()
+        executor.shutdown()
+
+    assert isinstance(error, OSError) == copy_fails
+    assert resize_errors == [None]
+
+
+@pytest.mark.parametrize(
+    "size",
+    [1024, DirectMemmoveBuffer.THRESHOLD_BYTES_FOR_SCHEDULING + 1],
+    ids=["inline", "scheduled"],
+)
+def test_direct_memmove_buffer_leaves_callers_memoryview_usable(size):
+    # google-cloud-storage reads a chunk again after write() returns (the
+    # rolling CRC32C of whole-object reads), so the sink may release its own
+    # view of the chunk but never the caller's. The buffer is one byte larger
+    # than the chunk, so the chunk is copied through the sink's own view.
+    data = bytes(range(256)) * (size // 256 + 1)
+    chunk = memoryview(data)[:size]
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    buf = DirectMemmoveBuffer(size + 1, executor)
+    view = buf.get_view(0, size + 1)
+
+    view.write(chunk).result()
+    assert chunk.tobytes() == data[:size]
+    view.write(b"!").result()
+
+    view.close()
+    buf.close()
+    assert buf.get_value() == data[:size] + b"!"
+    executor.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("existing, expected", [(None, "1"), ("0", "0")])
+async def test_init_mrd_enables_zero_copy_bidi_read(monkeypatch, existing, expected):
+    # The opt-in happens before create_mrd opens the stream, and an explicit
+    # setting in the environment wins.
+    name = zb_hns_utils.ZERO_COPY_BIDI_READ_ENV_VAR
+    if existing is None:
+        monkeypatch.delenv(name, raising=False)
+    else:
+        monkeypatch.setenv(name, existing)
+
+    seen_in_create_mrd = []
+
+    async def _fake_create_mrd(*args, **kwargs):
+        seen_in_create_mrd.append(os.environ.get(name))
+        return mock.Mock()
+
+    with mock.patch(
+        "gcsfs.zb_hns_utils.AsyncMultiRangeDownloader.create_mrd",
+        side_effect=_fake_create_mrd,
+    ):
+        await zb_hns_utils.init_mrd(mock_grpc_client, bucket_name, object_name)
+
+    assert seen_in_create_mrd == [expected]
+    assert os.environ.get(name) == expected
+
+
+def test_import_does_not_enable_zero_copy_bidi_read(monkeypatch):
+    # Importing gcsfs must not change the SDK's behaviour for processes that
+    # never open a gRPC MRD read stream (Rapid or Rapid Cache Ultra).
+    import gcsfs
+
+    name = zb_hns_utils.ZERO_COPY_BIDI_READ_ENV_VAR
+    monkeypatch.delenv(name, raising=False)
+
+    saved_module = sys.modules.pop("gcsfs.zb_hns_utils")
+    saved_attr = gcsfs.zb_hns_utils
+    try:
+        importlib.import_module("gcsfs.zb_hns_utils")
+    finally:
+        sys.modules["gcsfs.zb_hns_utils"] = saved_module
+        gcsfs.zb_hns_utils = saved_attr
+
+    assert name not in os.environ
+
+
+class _MemoryviewDownloader:
+    """download_ranges() of a google-cloud-storage with accepts_memoryview=."""
+
+    bucket_name = "bucket"
+    object_name = "obj"
+    persisted_size = None
+
+    def __init__(self):
+        self.accepts_memoryview_args = []
+
+    async def download_ranges(self, read_ranges, accepts_memoryview=False):
+        self.accepts_memoryview_args.append(accepts_memoryview)
+        for _, length, buffer in read_ranges:
+            n = 6 if length == 0 else length
+            buffer.write(memoryview(b"x" * n))
+
+
+class _LegacyDownloader:
+    """download_ranges() of a google-cloud-storage without the keyword."""
+
+    bucket_name = "bucket"
+    object_name = "obj"
+    persisted_size = None
+
+    def __init__(self):
+        self.calls = 0
+
+    async def download_ranges(self, read_ranges):
+        self.calls += 1
+        for _, length, buffer in read_ranges:
+            n = 6 if length == 0 else length
+            buffer.write(b"x" * n)
+
+
+def test_download_ranges_kwargs_follow_the_downloader_signature():
+    first = zb_hns_utils._download_ranges_kwargs(_MemoryviewDownloader)
+    second = zb_hns_utils._download_ranges_kwargs(_MemoryviewDownloader)
+    assert first == {"accepts_memoryview": True}
+    assert second == {"accepts_memoryview": True}
+    assert first is not second
+    assert zb_hns_utils._download_ranges_kwargs(_LegacyDownloader) == {}
+    # Mock downloaders in tests carry download_ranges on the instance only.
+    assert zb_hns_utils._download_ranges_kwargs(type(mock.MagicMock())) == {}
+
+    class _UnhashableCallable:
+        __hash__ = None
+
+        async def __call__(self, read_ranges):
+            pass
+
+    class _UnhashableDownloader:
+        download_ranges = _UnhashableCallable()
+
+    assert zb_hns_utils._download_ranges_kwargs(_UnhashableDownloader) == {}
+
+
+@pytest.mark.asyncio
+async def test_download_range_requests_memoryview_chunks_when_supported():
+    mrd = _MemoryviewDownloader()
+    assert await zb_hns_utils.download_range(0, 4, mrd) == b"xxxx"
+    assert mrd.accepts_memoryview_args == [True]
+
+
+@pytest.mark.asyncio
+async def test_download_range_passes_no_keyword_to_older_sdks():
+    mrd = _LegacyDownloader()
+    assert await zb_hns_utils.download_range(0, 4, mrd) == b"xxxx"
+    assert mrd.calls == 1
+
+
+@pytest.mark.asyncio
+async def test_download_ranges_requests_memoryview_chunks_when_supported():
+    mrd = _MemoryviewDownloader()
+    assert await zb_hns_utils.download_ranges([(0, 2), (5, 3)], mrd) == [
+        b"xx",
+        b"xxx",
+    ]
+    assert mrd.accepts_memoryview_args == [True]
+
+
+@pytest.mark.asyncio
+async def test_extended_gcsfs_mrd_downloads_forward_accepts_memoryview(tmp_path):
+    from fsspec.callbacks import Callback
+
+    from gcsfs.extended_gcsfs import ExtendedGcsFileSystem
+
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=2)
+    fs = ExtendedGcsFileSystem.__new__(ExtendedGcsFileSystem)
+    fs._memmove_executor = executor
+    fs.MIN_CHUNK_SIZE_FOR_CONCURRENCY = (
+        ExtendedGcsFileSystem.MIN_CHUNK_SIZE_FOR_CONCURRENCY
+    )
+    fs.version_aware = False
+    fs.consistency = "none"
+    fs._uses_grpc_data_path = mock.AsyncMock(return_value=True)
+    fs._mrd_pool_cache = mock.Mock(get=mock.AsyncMock())
+
+    def _pool_for(mrd):
+        pool = mock.MagicMock(spec=MRDPool)
+        pool.finalized = False
+        pool.persisted_size = None
+        pool.close = mock.AsyncMock()
+
+        @contextlib.asynccontextmanager
+        async def _get_mrd():
+            yield mrd
+
+        pool.get_mrd.side_effect = _get_mrd
+        return pool
+
+    try:
+        mv_mrd = _MemoryviewDownloader()
+        mv_pool = _pool_for(mv_mrd)
+        assert await fs._concurrent_mrd_fetch(0, 6, 1, mv_pool) == b"xxxxxx"
+        assert await fs._download_range_group(mv_pool, [(0, 0, 2), (1, 4, 3)]) == [
+            b"xx",
+            b"xxx",
+        ]
+        fs._mrd_pool_cache.get.return_value = mv_pool
+        mv_out = tmp_path / "mv_out"
+        cb = Callback()
+        await fs._get_file_request("bucket/obj", str(mv_out), callback=cb)
+        assert mv_mrd.accepts_memoryview_args == [True, True, True]
+        assert mv_out.read_bytes() == b"xxxxxx"
+        assert cb.value == 6
+
+        legacy_mrd = _LegacyDownloader()
+        legacy_pool = _pool_for(legacy_mrd)
+        assert await fs._concurrent_mrd_fetch(0, 5, 1, legacy_pool) == b"xxxxx"
+        assert await fs._download_range_group(legacy_pool, [(0, 0, 4)]) == [b"xxxx"]
+        fs._mrd_pool_cache.get.return_value = legacy_pool
+        legacy_out = tmp_path / "legacy_out"
+        await fs._get_file_request("bucket/obj", str(legacy_out))
+        assert legacy_mrd.calls == 3
+        assert legacy_out.read_bytes() == b"xxxxxx"
+    finally:
+        executor.shutdown()
+
+
+def test_direct_memmove_buffer_copies_real_zero_copy_parser_chunks(monkeypatch):
+    # The chunk shape google-cloud-storage's zero-copy parser produces: a
+    # read-only view aliasing the whole received message. The copy must be
+    # correct and independent of the message, which the view keeps alive.
+    parser = pytest.importorskip("google.cloud.storage.asyncio._zero_copy_bidi_read")
+    from google.cloud import _storage_v2
+
+    assert zb_hns_utils.ZERO_COPY_BIDI_READ_ENV_VAR == parser._ENV_VAR
+    assert zb_hns_utils._download_ranges_kwargs(AsyncMultiRangeDownloader) == {
+        "accepts_memoryview": True
+    }
+
+    monkeypatch.setattr(parser, "_memoryview_supported", True)
+    payload = bytes(range(256)) * 1024
+    message = _storage_v2.BidiReadObjectResponse.serialize(
+        _storage_v2.BidiReadObjectResponse(
+            object_data_ranges=[
+                _storage_v2.ObjectRangeData(
+                    checksummed_data=_storage_v2.ChecksummedData(content=payload),
+                    read_range=_storage_v2.ReadRange(
+                        read_offset=0, read_length=len(payload), read_id=1
+                    ),
+                    range_end=True,
+                )
+            ]
+        )
+    )
+    response = parser.deserialize(message)
+    content = response.object_data_ranges[0].checksummed_data.content
+    assert isinstance(content, memoryview) and content.readonly
+    assert content.obj is message and len(content) == len(payload)
+
+    executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    buf = DirectMemmoveBuffer(len(payload), executor, max_pending=2)
+    view = buf.get_view(0, len(payload))
+    view.write(content).result()
+    view.close()
+    buf.close()
+    result = buf.get_value()
+    del response, content, message
+    assert result == payload
     executor.shutdown()
 
 
@@ -912,7 +1981,39 @@ async def test_mrd_pool_cache_get_creates_mrd_queue(init_mrd_mock, mock_gcsfs):
     assert mrd_pool.persisted_size == 8
     assert mrd_pool.pool_size == 2
     assert mrd_pool._cache is cache
-    assert cache._refcounts[("bucket", "obj", "123")] == 1
+    assert cache._refcounts[("bucket", "obj", "123", None)] == 1
+
+
+@pytest.mark.asyncio
+@mock.patch("gcsfs.zb_hns_utils.init_mrd", new_callable=mock.AsyncMock)
+async def test_mrd_pool_cache_get_cache_type(init_mrd_mock, mock_gcsfs):
+    mock_mrd = mock.AsyncMock()
+    mock_mrd.persisted_size = 8
+    init_mrd_mock.return_value = mock_mrd
+
+    cache = MRDPoolCache(mock_gcsfs, max_idle_pools=8)
+    mrd_pool = await cache.get(
+        "bucket",
+        "obj",
+        "123",
+        pool_size=2,
+        cache_type="readahead",
+        cache_source="explicit",
+    )
+
+    assert mrd_pool.cache_type == "readahead"
+    assert mrd_pool.cache_source == "explicit"
+
+    await mrd_pool.initialize()
+
+    init_mrd_mock.assert_awaited_once_with(
+        mock_gcsfs.grpc_client,
+        "bucket",
+        "obj",
+        "123",
+        cache_type="readahead",
+        cache_source="explicit",
+    )
 
 
 @pytest.mark.asyncio
@@ -926,7 +2027,7 @@ async def test_mrd_pool_cache_get_shares_mrd_queue(init_mrd_mock, mock_gcsfs):
     b = await cache.get("bucket", "obj", "123", pool_size=4)
 
     assert a_queue is b._cache._mrd_queues[b._key]
-    assert cache._refcounts[("bucket", "obj", "123")] == 2
+    assert cache._refcounts[("bucket", "obj", "123", None)] == 2
     assert init_mrd_mock.await_count == 2
 
 
@@ -952,13 +2053,13 @@ async def test_mrd_pool_cache_get_init_failure_drops_entry(init_mrd_mock, mock_g
     with pytest.raises(RuntimeError, match="init boom"):
         await cache.get("bucket", "obj", "1", pool_size=1)
 
-    assert ("bucket", "obj", "1") not in cache._mrd_queues
+    assert ("bucket", "obj", "1", None) not in cache._mrd_queues
 
     # A retry succeeds
     init_mrd_mock.side_effect = None
     init_mrd_mock.return_value = mock.AsyncMock(persisted_size=0)
     await cache.get("bucket", "obj", "1", pool_size=1)
-    assert cache._refcounts[("bucket", "obj", "1")] == 1
+    assert cache._refcounts[("bucket", "obj", "1", None)] == 1
 
 
 @pytest.mark.asyncio
@@ -972,7 +2073,7 @@ async def test_mrd_pool_cache_get_init_failure_with_max_idle_zero(
     with pytest.raises(RuntimeError, match="init boom"):
         await cache.get("bucket", "obj", "1", pool_size=1)
 
-    assert ("bucket", "obj", "1") not in cache._mrd_queues
+    assert ("bucket", "obj", "1", None) not in cache._mrd_queues
 
 
 @pytest.mark.asyncio
@@ -985,12 +2086,12 @@ async def test_mrd_pool_cache_release_refcount(init_mrd_mock, mock_gcsfs):
     b = await cache.get("bucket", "obj", "1", pool_size=1)
 
     await a.close()
-    assert cache._refcounts[("bucket", "obj", "1")] == 1
-    assert ("bucket", "obj", "1") not in cache._evictable_keys
+    assert cache._refcounts[("bucket", "obj", "1", None)] == 1
+    assert ("bucket", "obj", "1", None) not in cache._evictable_keys
 
     await b.close()
-    assert ("bucket", "obj", "1") not in cache._refcounts
-    assert ("bucket", "obj", "1") in cache._evictable_keys
+    assert ("bucket", "obj", "1", None) not in cache._refcounts
+    assert ("bucket", "obj", "1", None) in cache._evictable_keys
 
 
 @pytest.mark.asyncio
@@ -1015,12 +2116,12 @@ async def test_mrd_pool_cache_lru_eviction(init_mrd_mock, mock_gcsfs):
         await mrd_pool.close()
 
     # Only the most recent 2 should remain
-    assert ("bucket", "obj-0", "1") not in cache._mrd_queues
-    assert ("bucket", "obj-1", "1") in cache._mrd_queues
-    assert ("bucket", "obj-2", "1") in cache._mrd_queues
+    assert ("bucket", "obj-0", "1", None) not in cache._mrd_queues
+    assert ("bucket", "obj-1", "1", None) in cache._mrd_queues
+    assert ("bucket", "obj-2", "1", None) in cache._mrd_queues
     assert list(cache._evictable_keys.keys()) == [
-        ("bucket", "obj-1", "1"),
-        ("bucket", "obj-2", "1"),
+        ("bucket", "obj-1", "1", None),
+        ("bucket", "obj-2", "1", None),
     ]
     # The evicted MRD queue's MRDs were torn down
     mock_mrds[0].close.assert_awaited_once()
@@ -1133,12 +2234,12 @@ async def test_mrd_pool_cache_close_no_op_when_already_closed(
 async def test_mrd_pool_cache_get_idle_mrd_closed(mock_gcsfs):
     cache = MRDPoolCache(mock_gcsfs)
     await cache.close()
-    assert cache.get_idle_mrd(("bucket", "obj", "1")) is None
+    assert cache.get_idle_mrd(("bucket", "obj", "1", None)) is None
 
 
 def test_mrd_pool_cache_get_idle_mrd_not_found(mock_gcsfs):
     cache = MRDPoolCache(mock_gcsfs)
-    assert cache.get_idle_mrd(("bucket", "obj", "1")) is None
+    assert cache.get_idle_mrd(("bucket", "obj", "1", None)) is None
 
 
 @pytest.mark.asyncio
@@ -1172,7 +2273,7 @@ async def test_mrd_pool_cache_max_queue_size_limit(init_mrd_mock, mock_gcsfs):
     await pool_b.close()
 
     # The queue size should be exactly max_queue_size (2)
-    queue = cache._mrd_queues[("bucket", "obj", "1")]
+    queue = cache._mrd_queues[("bucket", "obj", "1", None)]
     assert len(queue) == 2
 
     # Two of the MRDs should have been closed
@@ -1192,7 +2293,7 @@ async def test_mrd_pool_cache_max_queue_size_zero(init_mrd_mock, mock_gcsfs):
 
     await pool.close()
 
-    queue = cache._mrd_queues[("bucket", "obj", "1")]
+    queue = cache._mrd_queues[("bucket", "obj", "1", None)]
     assert len(queue) == 0
     mrd_instance.close.assert_awaited_once()
 
@@ -1304,9 +2405,9 @@ async def test_mrd_pool_finalized_reuses_cached_mrd_on_init(
 async def test_mrd_pool_unfinalized_reuses_cached_mrd_after_init(
     init_mrd_mock, mock_cache, mock_gcsfs
 ):
-    # Cached MRD
+    # Cached MRD, opened when the object already had its current size
     cached_mrd = mock.AsyncMock()
-    cached_mrd.persisted_size = 100
+    cached_mrd.persisted_size = 200
     mock_cache.queue.append(cached_mrd)
 
     # New MRD for initialization
@@ -1342,6 +2443,140 @@ async def test_mrd_pool_unfinalized_reuses_cached_mrd_after_init(
     assert init_mrd_mock.await_count == 1
 
 
+def _mrd_with_size(persisted_size):
+    mrd = mock.AsyncMock()
+    mrd.persisted_size = persisted_size
+    return mrd
+
+
+@pytest.mark.asyncio
+@mock.patch("gcsfs.zb_hns_utils.init_mrd", new_callable=mock.AsyncMock)
+async def test_mrd_pool_unfinalized_scale_up_skips_stale_idle_mrd(
+    init_mrd_mock, mock_cache, mock_gcsfs
+):
+    # Appends keep the generation, so idle MRDs opened before an append share
+    # the pool's cache key but carry an older persisted_size.
+    stale_mrd = _mrd_with_size(100)
+    current_mrd = _mrd_with_size(200)
+    mock_cache.queue.extend([stale_mrd, current_mrd])
+    init_mrd = _mrd_with_size(200)
+    created_mrd = _mrd_with_size(200)
+    init_mrd_mock.side_effect = [init_mrd, created_mrd]
+
+    pool = MRDPool(
+        mock_gcsfs,
+        "bucket",
+        "obj",
+        "123",
+        finalized=False,
+        pool_size=3,
+        cache=mock_cache,
+    )
+    await pool.initialize()
+    assert pool.persisted_size == 200
+
+    async with pool.get_mrd() as mrd1, pool.get_mrd() as mrd2:
+        async with pool.get_mrd() as mrd3:
+            assert mrd1 is init_mrd
+            # Scale-up skips the stale idle MRD and takes the current one...
+            assert mrd2 is current_mrd
+            # ...then opens a new stream once the cache has nothing usable.
+            assert mrd3 is created_mrd
+    assert stale_mrd not in pool._all_mrds
+    stale_mrd.close.assert_not_awaited()
+
+    await pool.close()
+    stale_mrd.close.assert_awaited_once()
+    released = mock_cache.release.call_args.args[1]
+    assert sorted(map(id, released)) == sorted(
+        map(id, [init_mrd, current_mrd, created_mrd])
+    )
+
+
+@pytest.mark.asyncio
+@mock.patch("gcsfs.zb_hns_utils.init_mrd", new_callable=mock.AsyncMock)
+async def test_mrd_pool_finalized_scale_up_skips_stale_idle_mrd(
+    init_mrd_mock, mock_cache, mock_gcsfs
+):
+    # Finalizing after an append keeps the generation, so idle MRDs opened
+    # before the append are still cached under the finalized pool's key.
+    stale_mrd = _mrd_with_size(100)
+    mock_cache.queue.append(stale_mrd)
+    created_mrd = _mrd_with_size(200)
+    init_mrd_mock.return_value = created_mrd
+    pool = MRDPool(
+        mock_gcsfs,
+        "bucket",
+        "obj",
+        "123",
+        finalized=True,
+        pool_size=1,
+        cache=mock_cache,
+    )
+    pool.persisted_size = 200
+
+    async with pool.get_mrd() as mrd:
+        assert mrd is created_mrd
+    assert pool._stale_mrds == [stale_mrd]
+
+
+@pytest.mark.asyncio
+@mock.patch("gcsfs.zb_hns_utils.init_mrd", new_callable=mock.AsyncMock)
+async def test_mrd_pool_cache_get_finalized_after_append_skips_stale_idle_mrd(
+    init_mrd_mock, mock_gcsfs
+):
+    # A reader leaves an idle MRD opened at 100 bytes; the object then grows to
+    # 150 bytes and is finalized under the same generation (same cache key).
+    old_mrd = _mrd_with_size(100)
+    new_mrd = _mrd_with_size(150)
+    init_mrd_mock.side_effect = [old_mrd, new_mrd]
+    cache = MRDPoolCache(mock_gcsfs, max_idle_pools=8)
+
+    mock_gcsfs._info.return_value = {"generation": "123", "size": 100}
+    pool = await cache.get("bucket", "obj", "123", pool_size=1)
+    await pool.close()
+
+    mock_gcsfs._info.return_value = {
+        "generation": "123",
+        "size": 150,
+        "timeFinalized": "2026-11-04T00:00:00Z",
+    }
+    pool = await cache.get("bucket", "obj", "123", pool_size=1)
+
+    assert pool.persisted_size == 150
+    async with pool.get_mrd() as mrd:
+        assert mrd is new_mrd
+    await pool.close()
+    old_mrd.close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@mock.patch("gcsfs.zb_hns_utils.init_mrd", new_callable=mock.AsyncMock)
+async def test_mrd_pool_cache_get_finalized_keeps_details_size_when_mrd_persisted_size_is_none(
+    init_mrd_mock, mock_gcsfs
+):
+    # Redirected BidiReadObject opens that retry with a read_handle omit object
+    # metadata in the server response, leaving mrd.persisted_size as None.
+    redirected_mrd = _mrd_with_size(None)
+    init_mrd_mock.return_value = redirected_mrd
+    cache = MRDPoolCache(mock_gcsfs, max_idle_pools=8)
+
+    mock_gcsfs._info.return_value = {
+        "generation": "123",
+        "size": 134,
+        "timeFinalized": "2026-11-06T00:00:00Z",
+    }
+    pool = await cache.get("bucket", "obj", "123", pool_size=1)
+    assert pool.persisted_size == 134
+    await pool.close()
+
+    # Unfinalized objects still report None when the MRD has no persisted_size.
+    mock_gcsfs._info.return_value = {"generation": "124", "size": 0}
+    unfinalized_pool = await cache.get("bucket", "obj2", "124", pool_size=1)
+    assert unfinalized_pool.persisted_size is None
+    await unfinalized_pool.close()
+
+
 @mock.patch("gcsfs.zb_hns_utils.HAS_CPYTHON_API", False)
 def test_direct_memmove_buffer_pypy_fallback():
     """
@@ -1349,8 +2584,8 @@ def test_direct_memmove_buffer_pypy_fallback():
     falls back to using bytearray.
     """
     data1 = b"pypy_"
-    data2 = b"fallback"
-    size = len(data1) + len(data2)
+    source2 = bytearray(b"fallback")
+    size = len(data1) + len(source2)
 
     executor = concurrent.futures.ThreadPoolExecutor(max_workers=2)
     # Use max_pending=2 and split the write to prevent the zero-copy fast path
@@ -1359,10 +2594,12 @@ def test_direct_memmove_buffer_pypy_fallback():
     view = buf.get_view(0, size)
 
     future1 = view.write(data1)
-    future2 = view.write(data2)
+    future2 = view.write(memoryview(source2))
 
     future1.result()
     future2.result()
+    source2[:] = b"\x00" * len(source2)
+    source2.clear()
 
     view.close()
     buf.close()
@@ -1379,3 +2616,133 @@ def test_direct_memmove_buffer_pypy_fallback():
     assert isinstance(buf._result_bytes, bytearray)
 
     executor.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_mrd_methods_raise_unrelated_type_error():
+    """Tests that unrelated TypeErrors are properly re-raised."""
+    mock_grpc_client = mock.Mock()
+
+    # Test init_mrd re-raise
+    with mock.patch(
+        "gcsfs.zb_hns_utils.AsyncMultiRangeDownloader.create_mrd",
+        side_effect=TypeError("some other error"),
+    ):
+        with pytest.raises(TypeError, match="some other error"):
+            await zb_hns_utils.init_mrd(
+                mock_grpc_client, "b", "o", cache_type="readahead"
+            )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "fw, dnt, ct, exp",
+    [
+        ("pandas", False, None, [("x-goog-storage-gcsfs-features", "EAE=")]),
+        (
+            "pandas",
+            False,
+            "read",
+            [
+                ("x-goog-api-client", "cache_type/read"),
+                ("x-goog-storage-gcsfs-features", "EAE="),
+            ],
+        ),
+        ("pandas", True, "read", [("x-goog-api-client", "cache_type/read")]),
+        (None, False, None, None),
+    ],
+    ids=["features_only", "features_and_cache", "opted_out_keeps_cache", "empty"],
+)
+async def test_init_mrd_attaches_features_metadata(monkeypatch, fw, dnt, ct, exp):
+    monkeypatch.delenv("DO_NOT_TRACK", raising=False)
+    monkeypatch.delenv("GCSFS_NO_TELEMETRY", raising=False)
+    if dnt:
+        monkeypatch.setenv("DO_NOT_TRACK", "1")
+    mock_mrd = mock.Mock()
+    create = mock.AsyncMock(return_value=mock_mrd)
+    monkeypatch.setattr(zb_hns_utils.AsyncMultiRangeDownloader, "create_mrd", create)
+    token = set_telemetry_context(Dimension.FRAMEWORK, fw) if fw is not None else None
+
+    try:
+        res = await zb_hns_utils.init_mrd(
+            mock_grpc_client, bucket_name, object_name, generation, cache_type=ct
+        )
+    finally:
+        if token is not None:
+            reset_telemetry_context(token)
+
+    kwargs = {"metadata": exp} if exp is not None else {}
+    assert res is mock_mrd
+    create.assert_awaited_once_with(
+        mock_grpc_client, bucket_name, object_name, generation, **kwargs
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "fw, dnt, kms_key_name, exp",
+    [
+        ("pandas", False, None, [("x-goog-storage-gcsfs-features", "EAE=")]),
+        (
+            "pandas",
+            False,
+            "projects/p/locations/l/keyRings/r/cryptoKeys/k",
+            [("x-goog-storage-gcsfs-features", "EAE=")],
+        ),
+        ("pandas", True, None, None),
+        (
+            "pandas",
+            True,
+            "projects/p/locations/l/keyRings/r/cryptoKeys/k",
+            None,
+        ),
+        (None, False, None, None),
+    ],
+    ids=[
+        "features_attached",
+        "features_attached_kms",
+        "opted_out_zero_kwargs",
+        "opted_out_zero_kwargs_kms",
+        "empty_zero_kwargs",
+    ],
+)
+async def test_init_aaow_attaches_features_metadata(
+    monkeypatch, fw, dnt, kms_key_name, exp
+):
+    monkeypatch.delenv("DO_NOT_TRACK", raising=False)
+    monkeypatch.delenv("GCSFS_NO_TELEMETRY", raising=False)
+    if dnt:
+        monkeypatch.setenv("DO_NOT_TRACK", "1")
+
+    async def _zero_arg_open():
+        pass
+
+    spec = _zero_arg_open if exp is None else None
+    writer = mock.Mock(open=mock.AsyncMock(spec=spec))
+    mock_writer_cls = mock.Mock(return_value=writer)
+    mock_writer_cls.from_blob.return_value = writer
+    monkeypatch.setattr(zb_hns_utils, "Preconditions", _Preconditions)
+    monkeypatch.setattr(zb_hns_utils, "AsyncAppendableObjectWriter", mock_writer_cls)
+    token = set_telemetry_context(Dimension.FRAMEWORK, fw) if fw is not None else None
+
+    try:
+        res = await zb_hns_utils.init_aaow(
+            mock_grpc_client,
+            bucket_name,
+            object_name,
+            None if kms_key_name else generation,
+            kms_key_name=kms_key_name,
+        )
+    finally:
+        if token is not None:
+            reset_telemetry_context(token)
+
+    kwargs = {"metadata": exp} if exp is not None else {}
+    assert res is writer
+    if kms_key_name:
+        mock_writer_cls.from_blob.assert_called_once()
+        mock_writer_cls.assert_not_called()
+    else:
+        mock_writer_cls.assert_called_once()
+        mock_writer_cls.from_blob.assert_not_called()
+    writer.open.assert_awaited_once_with(**kwargs)

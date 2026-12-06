@@ -99,6 +99,48 @@ def test_baseline_clashing_with_shared_keys_is_rejected(tmp_path):
         _configurator(tmp_path, text).generate_cases()
 
 
+_YAML_DISABLED_SHADE = _YAML_TWO_AXES.replace(
+    '{axis: "shade", color: "green"}', '{axis: "shade", color: "green", enabled: false}'
+)
+
+
+def test_disabled_variant_is_skipped_unless_explicitly_included(tmp_path):
+    configurator = _configurator(tmp_path, _YAML_DISABLED_SHADE)
+    assert [c.sweep_axis for c in configurator.generate_cases()] == [
+        "baseline",
+        "color",
+    ]
+    assert [
+        c.sweep_axis for c in configurator.generate_cases(include_disabled=True)
+    ] == [
+        "baseline",
+        "color",
+        "shade",
+    ]
+
+
+def test_disabled_variant_is_still_validated(tmp_path):
+    # A disabled variant must not rot silently: re-enabling it later should just work.
+    text = _YAML_DISABLED_SHADE.replace('color: "green"', 'colour: "green"')
+    with pytest.raises(ValueError, match="unknown key"):
+        _configurator(tmp_path, text).generate_cases()
+
+
+def test_disabled_variant_still_counts_toward_duplicate_ids(tmp_path):
+    text = _YAML_DISABLED_SHADE.replace('color: "green"', 'color: "blue"')
+    with pytest.raises(ValueError, match="share the benchmark id"):
+        _configurator(tmp_path, text).generate_cases()
+
+
+def test_non_boolean_enabled_is_rejected(tmp_path):
+    text = _YAML.replace(
+        '{axis: "color", color: "blue"}',
+        '{axis: "color", color: "blue", enabled: "no"}',
+    )
+    with pytest.raises(ValueError, match="enabled: must be true or false"):
+        _configurator(tmp_path, text).generate_cases()
+
+
 @pytest.mark.parametrize(
     ("requested", "expected"),
     [
@@ -134,3 +176,33 @@ def test_unknown_sweep_axis_is_rejected(tmp_path, monkeypatch):
         ValueError, match=r"unknown sweep axis.*workers.*baseline.*color"
     ):
         _configurator(tmp_path).generate_cases()
+
+
+def test_config_defaults_to_configs_yaml(tmp_path, monkeypatch):
+    monkeypatch.delenv("GCSFS_SUBSYSTEM_CONFIG", raising=False)
+    cases = _configurator(tmp_path).generate_cases()
+    assert cases[0].name == "case-red-3"
+
+
+def test_config_env_var_selects_alternate_file(tmp_path, monkeypatch):
+    (tmp_path / "configs.yaml").write_text(_YAML)
+    (tmp_path / "configs.ci.yaml").write_text(
+        _YAML.replace('color: "red"', 'color: "green"')
+    )
+    monkeypatch.setenv("GCSFS_SUBSYSTEM_CONFIG", "configs.ci.yaml")
+    cases = _C(str(tmp_path / "configs.py")).generate_cases()
+    assert cases[0].name == "case-green-3"
+
+
+def test_config_env_var_missing_file_names_the_path(tmp_path, monkeypatch):
+    monkeypatch.setenv("GCSFS_SUBSYSTEM_CONFIG", "configs.missing.yaml")
+    with pytest.raises(FileNotFoundError, match="configs.missing.yaml"):
+        _configurator(tmp_path).generate_cases()
+
+
+def test_empty_filtered_scenarios_do_not_fail_sweep_axis_validation(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setenv("GCSFS_BENCHMARK_FILTER", "nonexistent")
+    monkeypatch.setenv("GCSFS_SUBSYSTEM_SWEEP_AXES", "color")
+    assert _configurator(tmp_path).generate_cases() == []

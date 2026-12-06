@@ -14,6 +14,19 @@ from gcsfs.tests.perf.microbenchmarks.conftest import MB
 
 MIN_TIME_THRESHOLD = 1e-6  # 1 microsecond
 
+# Each --bucket-types value and the argparse dest of the bucket flag it needs.
+BUCKET_TYPE_TO_BUCKET_ARG = {
+    "regional": "regional_bucket",
+    "zonal": "zonal_bucket",
+    "hns": "hns_bucket",
+    "standard_rcu_z": "standard_rcu_bucket",
+    "standard_rcu_warm": "standard_rcu_bucket",
+    "standard_rcu_cold": "standard_rcu_bucket",
+    "hns_rcu_z": "hns_rcu_bucket",
+    "hns_rcu_warm": "hns_rcu_bucket",
+    "hns_rcu_cold": "hns_rcu_bucket",
+}
+
 
 def _setup_environment(args):
     """
@@ -26,12 +39,39 @@ def _setup_environment(args):
         args (argparse.Namespace): The parsed command-line arguments.
 
     """
+    standard_rcu_bucket = getattr(args, "standard_rcu_bucket", None)
+    hns_rcu_bucket = getattr(args, "hns_rcu_bucket", None)
+    bucket_types = getattr(args, "bucket_types", None)
+
     # Validate that at least one bucket is provided
-    if not any([args.regional_bucket, args.zonal_bucket, args.hns_bucket]):
+    if not any(
+        [
+            args.regional_bucket,
+            args.zonal_bucket,
+            args.hns_bucket,
+            standard_rcu_bucket,
+            hns_rcu_bucket,
+        ]
+    ):
         logging.error(
-            "At least one of --regional-bucket, --zonal-bucket, or --hns-bucket must be provided."
+            "At least one of --regional-bucket, --zonal-bucket, --hns-bucket, "
+            "--standard-rcu-bucket, or --hns-rcu-bucket must be provided."
         )
         sys.exit(1)
+
+    if bucket_types:
+        bucket_args = {BUCKET_TYPE_TO_BUCKET_ARG[b_type] for b_type in bucket_types}
+        missing_flags = [
+            "--" + dest.replace("_", "-")
+            for dest in sorted(bucket_args)
+            if not getattr(args, dest, None)
+        ]
+        if missing_flags:
+            logging.error(
+                f"--bucket-types {' '.join(bucket_types)} requires "
+                f"{', '.join(missing_flags)} to be provided."
+            )
+            sys.exit(1)
 
     # Set environment variables for buckets
     os.environ["GCSFS_TEST_BUCKET"] = (
@@ -41,11 +81,25 @@ def _setup_environment(args):
         args.zonal_bucket if args.zonal_bucket else ""
     )
     os.environ["GCSFS_HNS_TEST_BUCKET"] = args.hns_bucket if args.hns_bucket else ""
+    os.environ["GCSFS_STANDARD_RCU_TEST_BUCKET"] = (
+        standard_rcu_bucket if standard_rcu_bucket else ""
+    )
+    os.environ["GCSFS_HNS_RCU_TEST_BUCKET"] = hns_rcu_bucket if hns_rcu_bucket else ""
     os.environ["GCSFS_EXPERIMENTAL_ZB_HNS_SUPPORT"] = "true"
     os.environ["STORAGE_EMULATOR_HOST"] = "https://storage.googleapis.com"
 
     if args.config:
         os.environ["GCSFS_BENCHMARK_FILTER"] = ",".join(args.config)
+
+    if bucket_types:
+        os.environ["GCSFS_BENCHMARK_BUCKET_TYPES"] = ",".join(bucket_types)
+    else:
+        os.environ.pop("GCSFS_BENCHMARK_BUCKET_TYPES", None)
+
+    if getattr(args, "parallel_upload", False):
+        os.environ["GCSFS_BENCHMARK_PARALLEL_UPLOAD"] = "true"
+    else:
+        os.environ.pop("GCSFS_BENCHMARK_PARALLEL_UPLOAD", None)
 
 
 def _run_benchmarks(results_dir, args):
@@ -128,15 +182,19 @@ def _process_benchmark_result(bench, headers, extra_info_headers, stats_headers)
         stats_headers (list): Headers from the 'stats' section.
 
     """
-    row = {h: "" for h in headers}
+    row = {h: "N/A" for h in headers}
     row["name"] = bench["name"]
-    row["group"] = bench.get("group", "")
+    row["group"] = bench.get("group", "N/A")
 
     # Populate extra_info and stats
     for key in extra_info_headers:
-        row[key] = bench["extra_info"].get(key)
+        val = bench["extra_info"].get(key)
+        if val not in (None, ""):
+            row[key] = val
     for key in stats_headers:
-        row[key] = bench["stats"].get(key)
+        val = bench["stats"].get(key)
+        if val not in (None, ""):
+            row[key] = val
 
     # Calculate percentiles
     rounds_data = bench["stats"].get("data")
@@ -170,7 +228,7 @@ def _generate_report(json_path, results_dir):
         )
         return None
 
-    if not data:
+    if not data or not data.get("benchmarks"):
         logging.error(f"JSON results from {json_path} are empty.")
         return None
 
@@ -231,20 +289,35 @@ def _create_table_row(row):
         except (ValueError, TypeError):
             pass
     else:
+        if row.get("group") == "cat_ranges":
+            total_bytes_val = row.get("total_bytes")
+            if total_bytes_val is None or total_bytes_val in ("N/A", ""):
+                raise ValueError(
+                    "Missing 'total_bytes' for cat_ranges benchmark; "
+                    "logical throughput cannot be calculated."
+                )
+            total_bytes = float(total_bytes_val)
+        else:
+            total_bytes_val = row.get("total_bytes")
+            if total_bytes_val not in (None, "N/A", ""):
+                total_bytes = float(total_bytes_val)
+            else:
+                file_size_str = row.get("file_size", "N/A")
+                if file_size_str not in (None, "N/A", ""):
+                    file_size = float(file_size_str)
+                    files = float(row.get("files", 1))
+                    total_bytes = file_size * files
+                else:
+                    total_bytes = 0
+
         try:
             mean_latency = float(row.get("mean", 0))
             latency = f"{mean_latency:.4f}"
-
-            file_size_str = row.get("file_size", "N/A")
-            if file_size_str != "N/A":
-                file_size = float(file_size_str)
-                files = float(row.get("files", 1))
-                total_bytes = file_size * files
-                throughput_val = (
-                    total_bytes / mean_latency
-                    if mean_latency > MIN_TIME_THRESHOLD
-                    else 0
-                )
+            throughput_val = (
+                total_bytes / mean_latency
+                if mean_latency > MIN_TIME_THRESHOLD and total_bytes > 0
+                else 0
+            )
         except (ValueError, TypeError):
             pass
 
@@ -266,10 +339,13 @@ def _create_table_row(row):
         _format_mb(row.get("block_size", 0)),
         row.get("mrd_pool_cache_size", "N/A"),
         row.get("mrd_pool_size", "N/A"),
+        row.get("concurrency", "N/A"),
+        row.get("requests_per_op", "N/A"),
         latency,
         _format_mb(throughput_val),
         f"{float(row.get('cpu_max_global', 0)):.2f}",
         _format_mb(row.get("mem_max", 0)),
+        row.get("parallel_upload", "N/A"),
     ]
 
 
@@ -308,10 +384,15 @@ def _print_csv_to_shell(report_path):
             "Block Size (MiB)",
             "MRD Pool Cache Size",
             "MRD Pool Size",
+            "Concurrency",
+            # Round-trips per filesystem operation. A whole-object read should
+            # cost 1; anything higher is request amplification (gcsfs#1048).
+            "Requests/Op",
             "Mean Latency (s)",
             "Mean Throughput (MiB/s)",
             "Max CPU (%)",
             "Max Memory (MiB)",
+            "Parallel Upload",
         ]
         table = PrettyTable()
         table.set_style(TableStyle.MARKDOWN)
@@ -355,6 +436,28 @@ def main():
         help="Name of the HNS GCS bucket to use for benchmarks.",
     )
     parser.add_argument(
+        "--standard-rcu-bucket",
+        help="Name of the flat (non-HNS) RCU-enabled GCS bucket to use for benchmarks.",
+    )
+    parser.add_argument(
+        "--hns-rcu-bucket",
+        help="Name of the HNS RCU-enabled GCS bucket to use for benchmarks.",
+    )
+    parser.add_argument(
+        "--bucket-types",
+        nargs="+",
+        choices=list(BUCKET_TYPE_TO_BUCKET_ARG),
+        help=(
+            "Optional list of bucket_type values to run "
+            "(e.g., --bucket-types standard_rcu_z standard_rcu_warm)."
+        ),
+    )
+    parser.add_argument(
+        "--parallel-upload",
+        action="store_true",
+        help="Run each pipe and put case with parallel uploads off and then on.",
+    )
+    parser.add_argument(
         "--log",
         default="false",
         help="Enable pytest console logging (log_cli=true).",
@@ -377,8 +480,10 @@ def main():
     json_result_path = _run_benchmarks(results_dir, args)
     if json_result_path:
         csv_report_path = _generate_report(json_result_path, results_dir)
-        if csv_report_path:
-            _print_csv_to_shell(csv_report_path)
+        if not csv_report_path:
+            logging.error("No benchmark results produced; failing the run.")
+            sys.exit(1)
+        _print_csv_to_shell(csv_report_path)
 
 
 if __name__ == "__main__":

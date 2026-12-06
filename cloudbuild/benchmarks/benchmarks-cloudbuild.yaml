@@ -4,8 +4,10 @@ substitutions:
   _VM_SERVICE_ACCOUNT: ""
   # Format: "group1:config1,config2 group2:config1"
   _BENCHMARK_CONFIG: ""
-  # Format: "hns regional zonal"
+  # Format: "hns regional zonal standard_rcu_z standard_rcu_warm standard_rcu_cold hns_rcu_z hns_rcu_warm hns_rcu_cold"
   _BUCKET_TYPES: ""
+  # Set to "true" to run each pipe and put case with parallel uploads off and then on (valid: "", "true", "false").
+  _PARALLEL_UPLOAD: ""
   # Target benchmark workload (e.g., "IO" or "METADATA")
   _BENCHMARK_TYPE: ""
   _IO_VM_TYPE: "c4-standard-192"
@@ -23,7 +25,20 @@ steps:
         mkdir -p /workspace/.ssh
         ssh-keygen -q -t rsa -f /workspace/.ssh/google_compute_engine -N '' -C gcb
         cat /workspace/.ssh/google_compute_engine.pub > /workspace/gcb_ssh_key.pub
-        gcloud compute os-login ssh-keys add --key-file=/workspace/gcb_ssh_key.pub --ttl=4h > /dev/null
+        # OS Login rejects concurrent importSshPublicKey calls for the same service
+        # account ("Multiple concurrent mutations were attempted"), which happens when
+        # several builds start in the same minute. Retry with jitter; re-importing the
+        # same key is idempotent.
+        attempt=0
+        until gcloud compute os-login ssh-keys add --key-file=/workspace/gcb_ssh_key.pub --ttl=4h > /dev/null; do
+          attempt=$$((attempt+1))
+          if [ "$$attempt" -ge 5 ]; then
+            echo "ERROR: os-login ssh-keys add failed after $$attempt attempts."
+            exit 1
+          fi
+          echo "os-login ssh-keys add failed (attempt $$attempt/5), retrying..."
+          sleep $$((RANDOM % 10 + 3))
+        done
     waitFor: ["-"]
 
   # 2. Initialize shared variables.
@@ -52,12 +67,22 @@ steps:
           exit 1
         fi
 
+        case "${_PARALLEL_UPLOAD}" in
+          ""|true|false) ;;
+          *)
+            echo "ERROR: _PARALLEL_UPLOAD must be empty, true, or false (got '${_PARALLEL_UPLOAD}')."
+            exit 1
+            ;;
+        esac
+
         echo "export BRANCH_NAME=$${SAFE_BRANCH}" >> /workspace/build_vars.env
 
         echo "export RUN_ID=$${BUILD_ID}" >> /workspace/build_vars.env
         echo "export REGIONAL_BUCKET=${_INFRA_PREFIX}-regional-$${SHORT_BUILD_ID}" >> /workspace/build_vars.env
         echo "export ZONAL_BUCKET=${_INFRA_PREFIX}-zonal-$${SHORT_BUILD_ID}" >> /workspace/build_vars.env
         echo "export HNS_BUCKET=${_INFRA_PREFIX}-hns-$${SHORT_BUILD_ID}" >> /workspace/build_vars.env
+        echo "export STANDARD_RCU_BUCKET=${_INFRA_PREFIX}-standard-rcu-$${SHORT_BUILD_ID}" >> /workspace/build_vars.env
+        echo "export HNS_RCU_BUCKET=${_INFRA_PREFIX}-hns-rcu-$${SHORT_BUILD_ID}" >> /workspace/build_vars.env
         echo "export RESULTS_BUCKET=${_INFRA_PREFIX}-run-results" >> /workspace/build_vars.env
         echo "export VM_NAME='${_INFRA_PREFIX}-vm-$${SHORT_BUILD_ID}'" >> /workspace/build_vars.env
     waitFor: ["-"]
@@ -91,6 +116,37 @@ steps:
             echo "Skipping VM: $$name (Age: $$AGE seconds)"
           fi
         done <<< "$$VMS"
+
+        # Clean up leaked test buckets (disabling any active RCU caches first).
+        BUCKETS=$$(gcloud storage buckets list "gs://${_INFRA_PREFIX}-*" --project="${PROJECT_ID}" --format="value(name,creation_time)" --quiet || true)
+
+        while read -r name creation_time; do
+          if [ -z "$$name" ]; then continue; fi
+          CLEAN_NAME="$${name#gs://}"
+          CLEAN_NAME="$${CLEAN_NAME%/}"
+          if [ "$$CLEAN_NAME" = "$${RESULTS_BUCKET}" ] || [ "$$CLEAN_NAME" = "${_INFRA_PREFIX}-run-results" ]; then continue; fi
+          if [[ ! "$$CLEAN_NAME" =~ ^${_INFRA_PREFIX}-(regional|zonal|hns|standard-rcu|hns-rcu)-[0-9a-f]{8}$$ ]]; then continue; fi
+
+          CREATION_SECONDS=$$(date -d "$$creation_time" +%s 2>/dev/null) || continue
+          AGE=$$(($$CURRENT_TIME - $$CREATION_SECONDS))
+
+          if [ $$AGE -gt $$THRESHOLD ]; then
+            echo "Deleting leaked bucket: gs://$$CLEAN_NAME (Age: $$AGE seconds)"
+            if [[ "$$CLEAN_NAME" =~ ^${_INFRA_PREFIX}-(standard-rcu|hns-rcu)-[0-9a-f]{8}$$ ]]; then
+              CACHES=$$(gcloud alpha storage buckets rapid-caches list "gs://$$CLEAN_NAME" --project="${PROJECT_ID}" --format="value(id,state)" --quiet < /dev/null || true)
+              while read -r cache_id cache_state; do
+                if [ -z "$$cache_id" ]; then continue; fi
+                if [ "$${cache_state,,}" != "disabled" ]; then
+                  echo "Disabling leaked rapid-cache $$cache_id (state: $$cache_state)"
+                  gcloud alpha storage buckets rapid-caches disable "$$cache_id" --project="${PROJECT_ID}" --quiet < /dev/null || true
+                fi
+              done <<< "$$CACHES"
+            fi
+            gcloud storage rm --recursive "gs://$$CLEAN_NAME" --project="${PROJECT_ID}" --quiet < /dev/null || gcloud storage buckets delete "gs://$$CLEAN_NAME" --project="${PROJECT_ID}" --quiet < /dev/null || true
+          else
+            echo "Skipping bucket: gs://$$CLEAN_NAME (Age: $$AGE seconds)"
+          fi
+        done <<< "$$BUCKETS"
     waitFor: ["init-variables"]
     allowFailure: true
 
@@ -107,25 +163,55 @@ steps:
         ${_SKIP_IF_FAILED}
         source /workspace/build_vars.env
 
+        # Initialize the gcloud config before the parallel gcloud calls below so
+        # they do not race to create it.
+        gcloud config list > /dev/null
+
         # Create Test Buckets, in parallel
+        pids=()
         if [[ " ${_BUCKET_TYPES} " =~ " regional " ]]; then
           gcloud storage buckets create gs://$$REGIONAL_BUCKET --project=${PROJECT_ID} --location=${LOCATION} &
+          pids+=("$$!")
         fi
         if [[ " ${_BUCKET_TYPES} " =~ " zonal " ]]; then
           gcloud storage buckets create gs://$$ZONAL_BUCKET --project=${PROJECT_ID} --location=${LOCATION} --placement=${_ZONE} --default-storage-class=RAPID --enable-hierarchical-namespace --uniform-bucket-level-access &
+          pids+=("$$!")
         fi
         if [[ " ${_BUCKET_TYPES} " =~ " hns " ]]; then
           gcloud storage buckets create gs://$$HNS_BUCKET --project=${PROJECT_ID} --location=${LOCATION} --enable-hierarchical-namespace --uniform-bucket-level-access &
+          pids+=("$$!")
+        fi
+        if [[ " ${_BUCKET_TYPES} " =~ [[:space:]]standard_rcu_(z|warm|cold)[[:space:]] ]]; then
+          (
+            gcloud storage buckets create "gs://$$STANDARD_RCU_BUCKET" --project="${PROJECT_ID}" --location="${LOCATION}" --uniform-bucket-level-access --quiet &&
+            gcloud alpha storage buckets rapid-caches create "gs://$$STANDARD_RCU_BUCKET" "${_ZONE}" --project="${PROJECT_ID}" --cache-type=rapid-cache-ultra --admission-policy=admit-on-first-miss --no-async --quiet
+          ) &
+          pids+=("$$!")
+        fi
+        if [[ " ${_BUCKET_TYPES} " =~ [[:space:]]hns_rcu_(z|warm|cold)[[:space:]] ]]; then
+          (
+            gcloud storage buckets create "gs://$$HNS_RCU_BUCKET" --project="${PROJECT_ID}" --location="${LOCATION}" --enable-hierarchical-namespace --uniform-bucket-level-access --quiet &&
+            gcloud alpha storage buckets rapid-caches create "gs://$$HNS_RCU_BUCKET" "${_ZONE}" --project="${PROJECT_ID}" --cache-type=rapid-cache-ultra --admission-policy=admit-on-first-miss --no-async --quiet
+          ) &
+          pids+=("$$!")
         fi
 
         # Create HNS Results Bucket (Persistent)
         if ! gcloud storage buckets describe gs://$$RESULTS_BUCKET --project=${PROJECT_ID} >/dev/null 2>&1; then
           gcloud storage buckets create gs://$$RESULTS_BUCKET --project=${PROJECT_ID} --location=${LOCATION} --enable-hierarchical-namespace --uniform-bucket-level-access &
+          pids+=("$$!")
         else
           echo "Results bucket gs://$${RESULTS_BUCKET} already exists"
         fi
 
-        wait
+        create_failed=0
+        for pid in "$${pids[@]}"; do
+          wait "$$pid" || create_failed=1
+        done
+        if [ "$$create_failed" -ne 0 ]; then
+          echo "create-buckets" >> /workspace/FAILED
+          exit 1
+        fi
     waitFor: ["init-variables"]
     allowFailure: true
 
@@ -147,12 +233,15 @@ steps:
           MACHINE_TYPE="${_IO_VM_TYPE}"
           EXTRA_ARGS=(
             "--boot-disk-type=hyperdisk-balanced"
+            "--boot-disk-size=50GB"
             "--network-interface=network-tier=PREMIUM,nic-type=GVNIC"
             "--network-performance-configs=total-egress-bandwidth-tier=TIER_1"
           )
         else
           MACHINE_TYPE="${_METADATA_VM_TYPE}"
-          EXTRA_ARGS=()
+          EXTRA_ARGS=(
+            "--boot-disk-size=30GB"
+          )
         fi
 
         echo "Creating VM: $${VM_NAME} in zone: ${_ZONE}"
@@ -162,7 +251,6 @@ steps:
             --machine-type="$$MACHINE_TYPE" \
             --image-family="ubuntu-2404-lts-amd64" \
             --image-project="ubuntu-os-cloud" \
-            --boot-disk-size="30GB" \
             --scopes="https://www.googleapis.com/auth/cloud-platform,https://www.googleapis.com/auth/devstorage.read_write" \
             --metadata="enable-oslogin=TRUE" \
             --service-account="${_VM_SERVICE_ACCOUNT}" \
@@ -243,6 +331,14 @@ steps:
 
         SETUP_SCRIPT="
           set -e
+          # Setup dedicated high-capacity RAM disk (tmpfs) on /mnt/ramdisk
+          total_mem_gb=\$(awk '/MemTotal:/ {print int(\$2 / 1024 / 1024)}' /proc/meminfo)
+          ramdisk_size_gb=\$(( total_mem_gb * 70 / 100 ))
+          echo \"--- Setting up high-capacity RAM disk (tmpfs) of \$ramdisk_size_gb G on /mnt/ramdisk ---\"
+          sudo mkdir -p /mnt/ramdisk
+          sudo mount -t tmpfs -o size=\"\$ramdisk_size_gb\"G tmpfs /mnt/ramdisk
+          sudo chmod 1777 /mnt/ramdisk
+
           sudo apt-get update > /dev/null
           echo '--- Installing python and other dependencies on VM ---'
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y python3-pip python3-venv git > /dev/null
@@ -252,7 +348,7 @@ steps:
           echo '--- Installing pip packages ---'
           pip install --upgrade pip > /dev/null
           pip install pytest pytest-timeout pytest-subtests pytest-asyncio fusepy google-cloud-storage > /dev/null
-          pip install --upgrade 'git+https://github.com/googleapis/google-cloud-python.git@main#subdirectory=packages/google-cloud-storage'
+
           echo '--- Installing GCSFS packages ---'
           # Manual builds via 'gcloud builds submit' don't upload .git directory,
           # causing hatch-vcs to fail. We use a dummy version in that case.
@@ -304,15 +400,31 @@ steps:
           if [[ " ${_BUCKET_TYPES} " =~ " hns " ]]; then
             BUCKET_ARGS="$${BUCKET_ARGS} --hns-bucket='$${HNS_BUCKET}'"
           fi
+          if [[ " ${_BUCKET_TYPES} " =~ [[:space:]]standard_rcu_(z|warm|cold)[[:space:]] ]]; then
+            BUCKET_ARGS="$${BUCKET_ARGS} --standard-rcu-bucket='$${STANDARD_RCU_BUCKET}'"
+          fi
+          if [[ " ${_BUCKET_TYPES} " =~ [[:space:]]hns_rcu_(z|warm|cold)[[:space:]] ]]; then
+            BUCKET_ARGS="$${BUCKET_ARGS} --hns-rcu-bucket='$${HNS_RCU_BUCKET}'"
+          fi
+          read -r -a BUCKET_TYPES_ARRAY <<< "${_BUCKET_TYPES}"
+          if [ "$${#BUCKET_TYPES_ARRAY[@]}" -gt 0 ]; then
+            BUCKET_ARGS="$${BUCKET_ARGS} --bucket-types $${BUCKET_TYPES_ARRAY[*]}"
+          fi
+
+          PARALLEL_UPLOAD_ARG=""
+          if [ "${_PARALLEL_UPLOAD}" = "true" ]; then
+            PARALLEL_UPLOAD_ARG="--parallel-upload"
+          fi
 
           RUN_SCRIPT="
             set -e
             cd gcsfs
             source env/bin/activate
             export GCSFS_BENCHMARK_CPU_AFFINITY=true
+            export TMPDIR=/mnt/ramdisk
 
-            echo \"Running Command: python gcsfs/tests/perf/microbenchmarks/run.py --group=$$group $$CONFIG_ARG $$BUCKET_ARGS --log=true --log-level=INFO\"
-            python gcsfs/tests/perf/microbenchmarks/run.py --group=$$group $$CONFIG_ARG $$BUCKET_ARGS --log=true --log-level=INFO
+            echo \"Running Command: python gcsfs/tests/perf/microbenchmarks/run.py --group=$$group $$CONFIG_ARG $$BUCKET_ARGS $$PARALLEL_UPLOAD_ARG --log=true --log-level=INFO\"
+            python gcsfs/tests/perf/microbenchmarks/run.py --group=$$group $$CONFIG_ARG $$BUCKET_ARGS $$PARALLEL_UPLOAD_ARG --log=true --log-level=INFO
           "
 
           if gcloud compute ssh "$$VM_NAME" \
@@ -410,6 +522,10 @@ steps:
         set -e
         source /workspace/build_vars.env
 
+        # Initialize the gcloud config before the parallel gcloud calls below so
+        # they do not race to create it.
+        gcloud config list > /dev/null || true
+
         if [[ " ${_BUCKET_TYPES} " =~ " regional " ]]; then
           (
             gcloud storage rm --recursive gs://$$REGIONAL_BUCKET || true
@@ -425,6 +541,22 @@ steps:
             gcloud storage rm --recursive gs://$$HNS_BUCKET || true
           ) &
         fi
+        # rapid-caches disable runs asynchronously; if disablement is still in
+        # progress when buckets delete runs, cleanup-leaked-resources reaps the bucket.
+        if [[ " ${_BUCKET_TYPES} " =~ [[:space:]]standard_rcu_(z|warm|cold)[[:space:]] ]]; then
+          (
+            gcloud storage rm --recursive "gs://$$STANDARD_RCU_BUCKET/*" --project="${PROJECT_ID}" --quiet 2>/dev/null || true
+            gcloud alpha storage buckets rapid-caches disable "$$STANDARD_RCU_BUCKET/${_ZONE}" --project="${PROJECT_ID}" --quiet || true
+            gcloud storage buckets delete "gs://$$STANDARD_RCU_BUCKET" --project="${PROJECT_ID}" --quiet || true
+          ) &
+        fi
+        if [[ " ${_BUCKET_TYPES} " =~ [[:space:]]hns_rcu_(z|warm|cold)[[:space:]] ]]; then
+          (
+            gcloud storage rm --recursive "gs://$$HNS_RCU_BUCKET/*" --project="${PROJECT_ID}" --quiet 2>/dev/null || true
+            gcloud alpha storage buckets rapid-caches disable "$$HNS_RCU_BUCKET/${_ZONE}" --project="${PROJECT_ID}" --quiet || true
+            gcloud storage buckets delete "gs://$$HNS_RCU_BUCKET" --project="${PROJECT_ID}" --quiet || true
+          ) &
+        fi
         wait
     waitFor:
       - "run-benchmarks"
@@ -436,12 +568,13 @@ steps:
     args:
       - "-c"
       - |
+        source /workspace/build_vars.env
         if [[ -f /workspace/FAILED ]]; then
-          echo "GCSFS Microbenchmark Build failed. The following steps reported failures:"
+          echo "GCSFS Microbenchmark Build failed on branch $${BRANCH_NAME}. The following steps reported failures:"
           sort -u /workspace/FAILED | sed 's/^/ - /'
           exit 1
         fi
-        echo "Build successful."
+        echo "Build successful on branch $${BRANCH_NAME}."
     waitFor:
       - "cleanup-vm"
       - "delete-buckets"

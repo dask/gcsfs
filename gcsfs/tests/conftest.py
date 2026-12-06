@@ -1,6 +1,9 @@
+import asyncio
+import contextlib
 import logging
 import os
 import shlex
+import shutil
 import subprocess
 import time
 import uuid
@@ -17,14 +20,18 @@ from google.cloud.storage.asyncio.async_appendable_object_writer import (
 )
 
 from gcsfs import GCSFileSystem
-from gcsfs.extended_gcsfs import BucketType
+from gcsfs.extended_gcsfs import BucketLayout, CachingTier, ExtendedGcsFileSystem
+from gcsfs.tests import layouts
+from gcsfs.tests.lro_fakes import FakeLroFactory
 from gcsfs.tests.settings import (
     TEST_BUCKET,
     TEST_HNS_BUCKET,
+    TEST_HNS_RCU_BUCKET,
     TEST_HNS_REQUESTER_PAYS_BUCKET,
     TEST_PROJECT,
     TEST_REGION,
     TEST_REQUESTER_PAYS_BUCKET,
+    TEST_STANDARD_RCU_BUCKET,
     TEST_VERSIONED_BUCKET,
     TEST_ZONAL_BUCKET,
 )
@@ -102,6 +109,12 @@ BUCKET_NAME_MAP = {
     "regional": TEST_BUCKET,
     "zonal": TEST_ZONAL_BUCKET,
     "hns": TEST_HNS_BUCKET,
+    "standard_rcu_z": TEST_STANDARD_RCU_BUCKET,
+    "standard_rcu_warm": TEST_STANDARD_RCU_BUCKET,
+    "standard_rcu_cold": TEST_STANDARD_RCU_BUCKET,
+    "hns_rcu_z": TEST_HNS_RCU_BUCKET,
+    "hns_rcu_warm": TEST_HNS_RCU_BUCKET,
+    "hns_rcu_cold": TEST_HNS_RCU_BUCKET,
 }
 
 
@@ -123,20 +136,133 @@ def _avoid_adc_timeout(monkeypatch):
     yield
 
 
-@pytest.fixture(scope="session", autouse=True)
-def _mock_get_bucket_type_on_emulator():
-    """Mock _get_bucket_type to return UNKNOWN instantly on emulator."""
-    from gcsfs.tests.utils import _patch_get_bucket_type_for_emulator
+def _split_host_port(address):
+    """Split ``host[:port]`` (IPv6 in brackets) into ``(host, port)``.
 
-    patch = _patch_get_bucket_type_for_emulator()
-    if patch:
-        with patch:
-            yield
+    A missing port defaults to 443, as the Google API clients assume.
+    """
+    if address.startswith("["):
+        host, _, rest = address[1:].partition("]")
+        port = rest[1:] if rest.startswith(":") else ""
+    elif address.count(":") == 1:
+        host, port = address.split(":")
     else:
+        host, port = address, ""
+    return host, port or "443"
+
+
+def _http_emulator_addresses():
+    """``(host, port)`` of the configured GCS emulator, which only speaks HTTP."""
+    return {
+        _split_host_port(location.split("://", 1)[-1].split("/", 1)[0])
+        for location in (os.getenv("STORAGE_EMULATOR_HOST"), params.get("endpoint_url"))
+        if location and location != "default"
+    }
+
+
+def _is_local_grpc_target(target):
+    """Whether a gRPC target is a gRPC server run by the tests themselves.
+
+    That is a unix socket or a loopback address other than the HTTP emulator.
+    gcsfs points its gRPC clients at the emulator address too, and connecting
+    there starts the same resolver and connection threads as a real host.
+    """
+    target = str(target)
+    if target.startswith("unix:"):
+        return True
+    if "://" in target:
+        scheme, rest = target.split("://", 1)
+        if scheme != "dns":
+            # e.g. google-c2p:///localhost: DirectPath resolves through xDS and
+            # the metadata server, whatever the host is.
+            return False
+        target = rest.rsplit("/", 1)[-1]
+    elif target.startswith("dns:"):
+        target = target[len("dns:") :]
+    address = _split_host_port(target)
+    if address in _http_emulator_addresses():
+        return False
+    host = address[0]
+    return host in ("localhost", "0.0.0.0", "::1") or host.startswith("127.")
+
+
+@pytest.fixture(autouse=True)
+def _forbid_remote_grpc_connections(request, monkeypatch):
+    """Fail a unit test that leaves a gRPC channel to a remote host connecting.
+
+    Creating a channel is lazy and harmless, but once a call starts, gRPC
+    resolves DNS and connects on its own threads, which call getenv(). On older
+    glibc (e.g. Ubuntu 24.04 CI runners) that races with any setenv() in the
+    test process (pytest, monkeypatch.setenv) and can crash the whole run with
+    SIGSEGV. Stub the client instead. Runs against real GCS and benchmark runs
+    are exempt.
+    """
+    if is_real_gcs() or request.config.getoption("--run-benchmarks"):
+        yield
+        return
+
+    import grpc
+    import grpc.aio
+
+    remote_channels = []
+    connected = set()
+    idle = (grpc.ChannelConnectivity.IDLE, grpc.ChannelConnectivity.SHUTDOWN)
+
+    def check(target, channel):
+        if channel.get_state(try_to_connect=False) not in idle:
+            connected.add(target)
+
+    def record_remote(create_channel):
+        def wrapper(target, *args, **kwargs):
+            channel = create_channel(target, *args, **kwargs)
+            if not _is_local_grpc_target(target):
+                remote_channels.append((target, channel))
+                close = channel._close
+
+                # Fixtures such as gcs or extended_gcsfs close their channels
+                # before this autouse fixture tears down, and a closed channel
+                # reads SHUTDOWN. So also check the state just before closing;
+                # close() and "async with" both go through _close().
+                async def checked_close(grace=None):
+                    check(target, channel)
+                    await close(grace)
+
+                channel._close = checked_close
+            return channel
+
+        return wrapper
+
+    for name in ("secure_channel", "insecure_channel"):
+        monkeypatch.setattr(grpc.aio, name, record_remote(getattr(grpc.aio, name)))
+
+    yield
+
+    for target, channel in remote_channels:
+        check(target, channel)
+    if connected:
+        pytest.fail(
+            f"Unit test connected gRPC channel(s) to {sorted(connected)}; stub "
+            "the client instead of reaching a real host."
+        )
+
+
+@pytest.fixture(scope="session", autouse=True)
+def _stub_environment_detection(request):
+    """Keep host-specific environment telemetry and metadata server probes out of tests."""
+    if request.config.getoption("--run-benchmarks"):
+        yield
+        return
+
+    from gcsfs.telemetry.detector import EnvironmentDetector
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(EnvironmentDetector, "detect", lambda self: None)
         yield
 
 
 def stop_docker(container):
+    if not shutil.which("docker"):
+        return
     cmd = shlex.split('docker ps -a -q --filter "name=%s"' % container)
     cid = subprocess.check_output(cmd).strip().decode()
     if cid:
@@ -153,6 +279,15 @@ def docker_gcs():
 
         yield _location()
         return
+
+    if not shutil.which("docker"):
+        pytest.skip(
+            "Docker is not available and STORAGE_EMULATOR_HOST is not set. "
+            "To run tests, set STORAGE_EMULATOR_HOST (e.g. "
+            "export STORAGE_EMULATOR_HOST=https://storage.googleapis.com) "
+            "or run a fake-gcs-server emulator."
+        )
+
     container = "gcsfs_test"
     cmd = (
         "docker run -d -p 4443:4443 --name gcsfs_test fsouza/fake-gcs-server:latest -scheme "
@@ -178,7 +313,7 @@ def docker_gcs():
 
 
 @pytest.fixture(scope="session")
-def gcs_factory(docker_gcs):
+def _session_gcs_factory(docker_gcs):
     params["endpoint_url"] = docker_gcs
     if is_real_gcs():
         params["default_location"] = TEST_REGION
@@ -191,6 +326,22 @@ def gcs_factory(docker_gcs):
         return fsspec.filesystem("gcs", **combined_params)
 
     return factory
+
+
+@pytest.fixture
+def gcs_factory(_session_gcs_factory):
+    created_instances = []
+
+    def factory(**kwargs):
+        fs = _session_gcs_factory(**kwargs)
+        created_instances.append(fs)
+        return fs
+
+    try:
+        yield factory
+    finally:
+        for fs in {id(fs): fs for fs in created_instances}.values():
+            _close_gcs(fs)
 
 
 @pytest.fixture(scope="session")
@@ -344,7 +495,7 @@ async def _close_gcs_async(gcs):
 
 
 @pytest.fixture(scope="session", autouse=True)
-def final_cleanup(gcs_factory, buckets_to_delete):
+def final_cleanup(_session_gcs_factory, buckets_to_delete):
     """
     A session-scoped, auto-use fixture that deletes all buckets registered
     in the `buckets_to_delete` set after the entire test session is complete.
@@ -352,17 +503,22 @@ def final_cleanup(gcs_factory, buckets_to_delete):
     yield
     # This code runs after the entire test session finishes
 
-    gcs = gcs_factory(requester_pays=True)
-    for bucket in buckets_to_delete:
-        # The cleanup logic attempts to delete every bucket that was
-        # added to the set during the session. For real GCS, only delete if
-        # created by the test suite.
-        try:
-            if gcs.exists(bucket):
-                gcs.rm(bucket, recursive=True)
-                logging.info(f"Cleaned up bucket: {bucket}")
-        except Exception as e:
-            logging.error(f"Failed to perform final cleanup for bucket {bucket}: {e}")
+    gcs = _session_gcs_factory(requester_pays=True)
+    try:
+        for bucket in buckets_to_delete:
+            # The cleanup logic attempts to delete every bucket that was
+            # added to the set during the session. For real GCS, only delete if
+            # created by the test suite.
+            try:
+                if gcs.exists(bucket):
+                    gcs.rm(bucket, recursive=True)
+                    logging.info(f"Cleaned up bucket: {bucket}")
+            except Exception as e:
+                logging.error(
+                    f"Failed to perform final cleanup for bucket {bucket}: {e}"
+                )
+    finally:
+        _close_gcs(gcs)
 
 
 @pytest.fixture
@@ -371,17 +527,17 @@ def gcs_versioned(gcs_factory, buckets_to_delete):
     gcs.version_aware = True
     try:  # ensure we're empty.
         # The versioned bucket might be created by `is_versioning_enabled`
-        # in test_core_versioned.py. We must register it for cleanup only if
+        # in test_flat_versioned.py. We must register it for cleanup only if
         # it was created by this test run.
         try:
-            from gcsfs.tests.test_core_versioned import (
+            from gcsfs.tests.test_flat_versioned import (
                 _VERSIONED_BUCKET_CREATED_BY_TESTS,
             )
 
             if _VERSIONED_BUCKET_CREATED_BY_TESTS:
                 buckets_to_delete.add(TEST_VERSIONED_BUCKET)
         except ImportError:
-            pass  # test_core_versioned is not being run
+            pass  # test_flat_versioned is not being run
         if is_real_gcs():
             cleanup_versioned_bucket(gcs, TEST_VERSIONED_BUCKET)
         else:
@@ -504,11 +660,11 @@ def gcs_hns(gcs_factory, buckets_to_delete):
 
 
 @pytest.fixture(scope="session")
-def flat_bucket_name(gcs_factory, buckets_to_delete):
+def flat_bucket_name(_session_gcs_factory, buckets_to_delete):
     """
     Creates a dedicated standard (non-HNS) bucket once per test session.
     """
-    gcs = gcs_factory()
+    gcs = _session_gcs_factory()
     try:
         bucket_name = f"gcsfs-test-flat-{uuid.uuid4().hex}"
         gcs.mkdir(bucket_name)
@@ -534,16 +690,87 @@ def flat_bucket(flat_bucket_name, gcs_factory):
         _close_gcs(gcs)
 
 
+# Bucket layouts whose appendable writes use the gRPC writer (RCU layouts only
+# with ``rcu_rapid_write``); pass them to ``zonal_write_mocks`` as indirect params.
+RAPID_WRITE_LAYOUTS = [
+    layouts.ZONAL_HIERARCHICAL,
+    layouts.STANDARD_RCU,
+    layouts.HIERARCHICAL_RCU,
+]
+
+
+_live_bucket_layouts: dict[str, BucketLayout] = {}
+
+
+def _get_live_zonal_bucket_layout() -> BucketLayout:
+    cached = _live_bucket_layouts.get(TEST_ZONAL_BUCKET)
+    if cached is not None:
+        return cached
+    fs = ExtendedGcsFileSystem(project=TEST_PROJECT, skip_instance_cache=True)
+    try:
+        layout = fs._sync_lookup_bucket_layout(TEST_ZONAL_BUCKET)
+    finally:
+        _close_gcs(fs)
+    if layout != BucketLayout.UNKNOWN:
+        _live_bucket_layouts[TEST_ZONAL_BUCKET] = layout
+    return layout
+
+
+def _rapid_write_filesystems(request, layout):
+    """Return the test's filesystems that need rcu_rapid_write=True for RAPID writes."""
+    if not layout.is_rcu:
+        return []
+    fixturenames = getattr(request, "fixturenames", ())
+    return [
+        request.getfixturevalue(name)
+        for name in ("extended_gcsfs", "async_gcs")
+        if name in fixturenames
+    ]
+
+
 @pytest.fixture
-def zonal_write_mocks():
-    """A fixture for mocking Zonal bucket write functionality."""
+def zonal_write_mocks(request):
+    """A fixture for mocking Zonal and RCU bucket write functionality.
+
+    Accepts an optional indirect ``BucketLayout`` param (default ``ZONAL_HIERARCHICAL``).
+    On real GCS it yields ``None`` when the live bucket matches the requested
+    layout (or uses the gRPC data path when unparametrized) and skips otherwise.
+    For RCU layouts (live or mocked) it sets ``rcu_rapid_write`` on the test's
+    ``extended_gcsfs`` or ``async_gcs`` filesystem, so writes use the appendable writer.
+    """
+    has_param = hasattr(request, "param")
+    layout = getattr(request, "param", layouts.ZONAL_HIERARCHICAL)
 
     if is_real_gcs():
-        yield None
+        live_layout = _get_live_zonal_bucket_layout()
+        if has_param:
+            if live_layout != layout:
+                pytest.skip(
+                    f"Live bucket {TEST_ZONAL_BUCKET} has layout {live_layout}, "
+                    f"skipping {layout} case"
+                )
+        elif not live_layout.uses_grpc_data_path:
+            pytest.skip(
+                f"Live write tests require a Zonal or RCU bucket, got {live_layout}"
+            )
+        with contextlib.ExitStack() as stack:
+            for fs in _rapid_write_filesystems(request, live_layout):
+                stack.enter_context(mock.patch.object(fs, "rcu_rapid_write", True))
+            yield None
         return
 
-    patch_target_get_bucket_type = (
-        "gcsfs.extended_gcsfs.ExtendedGcsFileSystem._get_bucket_type"
+    rapid_write_filesystems = _rapid_write_filesystems(request, layout)
+    # Layouts are cached per filesystem, so drop what setup (e.g. bucket
+    # cleanup on the emulator) already looked up; otherwise the mocked
+    # _get_bucket_layout below is never consulted.
+    test_filesystems = [
+        request.getfixturevalue(name)
+        for name in ("extended_gcsfs", "async_gcs")
+        if name in getattr(request, "fixturenames", ())
+    ]
+
+    patch_target_get_bucket_layout = (
+        "gcsfs.extended_gcsfs.ExtendedGcsFileSystem._get_bucket_layout"
     )
     patch_target_init_aaow = "gcsfs.zb_hns_utils.init_aaow"
     patch_target_gcsfs_info = "gcsfs.core.GCSFileSystem._info"
@@ -551,7 +778,16 @@ def zonal_write_mocks():
     mock_aaow = mock.AsyncMock(spec=AsyncAppendableObjectWriter)
     mock_aaow.offset = 0
     mock_aaow._is_stream_open = True
-    mock_init_aaow = mock.AsyncMock(return_value=mock_aaow)
+
+    async def init_aaow_side_effect(grpc_client, bucket_name, object_name, *a, **k):
+        # Every open gets an open writer for its own object.
+        mock_aaow._is_stream_open = True
+        mock_aaow.offset = 0
+        mock_aaow.bucket_name = bucket_name
+        mock_aaow.object_name = object_name
+        return mock_aaow
+
+    mock_init_aaow = mock.AsyncMock(side_effect=init_aaow_side_effect)
     mock_gcsfs_info = mock.AsyncMock(
         return_value={"generation": "12345", "type": "file", "name": "mock_file"}
     )
@@ -573,19 +809,61 @@ def zonal_write_mocks():
     mock_aaow.finalize.side_effect = finalize_side_effect
 
     with (
-        mock.patch(
-            patch_target_get_bucket_type,
-            return_value=BucketType.ZONAL_HIERARCHICAL,
-        ),
+        mock.patch(patch_target_get_bucket_layout, return_value=layout),
         mock.patch(patch_target_gcsfs_info, mock_gcsfs_info),
         mock.patch(patch_target_init_aaow, mock_init_aaow),
+        contextlib.ExitStack() as stack,
     ):
+        for fs in test_filesystems:
+            fs.invalidate_storage_layout_cache()
+            stack.callback(fs.invalidate_storage_layout_cache)
+        for fs in rapid_write_filesystems:
+            stack.enter_context(mock.patch.object(fs, "rcu_rapid_write", True))
         mocks = {
             "aaow": mock_aaow,
             "init_aaow": mock_init_aaow,
             "_gcsfs_info": mock_gcsfs_info,
+            "storage_class": (
+                "RAPID"
+                if layout.caching_tier == CachingTier.RAPID_CACHE_ULTRA
+                else None
+            ),
         }
         yield mocks
+
+
+@pytest.fixture
+def fake_lro():
+    """Factory for LRO test doubles (see gcsfs/tests/lro_fakes.py)."""
+    return FakeLroFactory()
+
+
+class FakeClock:
+    """Virtual clock for ``gcsfs.poller``: sleeps return at once and advance ``now``."""
+
+    def __init__(self):
+        self.now = 0.0
+        self.sleeps: list[float] = []
+
+    def time(self) -> float:
+        return self.now
+
+    async def sleep(self, delay: float) -> None:
+        self.sleeps.append(delay)
+        self.now += delay
+        # Yield like asyncio.sleep, so a pending cancel is delivered here.
+        await asyncio.sleep(0)
+
+    def patch(self, monkeypatch) -> "FakeClock":
+        monkeypatch.setattr("gcsfs.poller._monotonic", self.time)
+        monkeypatch.setattr("gcsfs.poller._sleep", self.sleep)
+        return self
+
+
+@pytest.fixture
+def fake_clock(monkeypatch):
+    """Virtual clock for gcsfs.poller's polling loop."""
+    return FakeClock().patch(monkeypatch)
 
 
 @pytest.fixture
@@ -605,6 +883,188 @@ async def async_gcs():
         yield gcs
     finally:
         await _close_gcs_async(gcs)
+
+
+@pytest.fixture
+def skip_if_zonal(gcs):
+    """Skips tests validating HTTP REST write mechanics when writes use gRPC."""
+    if (
+        hasattr(gcs, "_sync_lookup_bucket_layout")
+        and hasattr(gcs, "_uses_grpc_write_path")
+        and gcs._uses_grpc_write_path(gcs._sync_lookup_bucket_layout(TEST_BUCKET))
+    ):
+        pytest.skip(
+            "Test validates HTTP REST mechanics specific to non-gRPC regional writes"
+        )
+
+
+@pytest.fixture
+def skip_if_grpc_read(gcs):
+    """Skips tests of HTTP read mechanics; Zonal and RCU buckets read over gRPC."""
+    if (
+        hasattr(gcs, "_sync_lookup_bucket_layout")
+        and gcs._sync_lookup_bucket_layout(TEST_BUCKET).uses_grpc_data_path
+    ):
+        pytest.skip(
+            "Test validates HTTP read mechanics; Zonal and RCU buckets read over gRPC"
+        )
+
+
+@pytest.fixture
+def mock_gcs_harness(request, monkeypatch):
+    """
+    Harness that mocks GCSFileSystem HTTP transport and records the exact
+    User-Agent and feature headers sent on every outgoing GCS request.
+
+    Parametrize indirectly with "core" (default) or "extended" to select
+    `gcsfs.core.GCSFileSystem` or `ExtendedGcsFileSystem` (on a standard,
+    non-hierarchical bucket).
+    """
+    fs_kind = getattr(request, "param", "core")
+    captured_user_agents = []
+    captured_feature_headers = []
+    sample_pt_data = b"MOCK_PT_BINARY_DATA_FOR_TORCH_LOADER_TESTING_12345"
+    sample_csv_data = b"col1,col2,col3\n1,2,3\n4,5,6\n"
+
+    async def mock_call(self, method, path, *args, **kwargs):
+        from gcsfs.telemetry.context import HTTP_HEADER_KEY
+
+        if args:
+            path = path.format(*args)
+        headers = kwargs.get("headers") or {}
+        resolved = self._get_headers(
+            headers,
+            cache_type=kwargs.get("cache_type"),
+            cache_source=kwargs.get("cache_source"),
+        )
+        captured_user_agents.append(
+            next((v for k, v in resolved.items() if k.lower() == "user-agent"), "")
+            or ""
+        )
+        feature_key = HTTP_HEADER_KEY.lower()
+        captured_feature_headers.append(
+            next((v for k, v in resolved.items() if k.lower() == feature_key), "") or ""
+        )
+
+        # Mock initiate_upload (resumable upload session)
+        if kwargs.get("uploadType") == "resumable":
+            return {
+                "Location": "http://mock-gcs/upload/session-12345678901234567890"
+            }, b""
+
+        # Mock upload chunk / upload completion
+        if "http://mock-gcs/upload" in str(path):
+            return {}, b'{"generation": "1"}'
+
+        # Mock batch delete: one "204 No Content" part per object in the request
+        if str(path) == getattr(self, "batch_url_base", None):
+            n_parts = str(kwargs.get("data", "")).count("Content-ID")
+            boundary = "batch_mock_boundary"
+            body = "".join(
+                f"--{boundary}\nContent-Type: application/http\n\nHTTP/1.1 204 No Content\n\n"
+                for _ in range(n_parts)
+            )
+            return {
+                "Content-Type": f"multipart/mixed; boundary={boundary}"
+            }, f"{body}--{boundary}--".encode()
+
+        # Mock object metadata response (json_out=True returns dict directly)
+        if kwargs.get("json_out"):
+            if path in ["b", "b?"] or str(path).startswith("b?"):
+                return {"kind": "storage#buckets", "items": [{"name": "test-bucket"}]}
+            if str(path).startswith("b/") and "/o" not in str(path):
+                return {
+                    "kind": "storage#bucket",
+                    "name": "test-bucket",
+                    "items": [{"name": "test-bucket"}],
+                }
+            if str(path).endswith("/o") or "/o?" in str(path):
+                return {
+                    "items": [
+                        {
+                            "name": "model.pt" if "model" in str(path) else "file.txt",
+                            "bucket": "test-bucket",
+                            "size": str(len(sample_pt_data)),
+                            "generation": "1",
+                        }
+                    ]
+                }
+            obj_name = path.split("/o/")[-1] if "/o/" in path else path.split("/")[-1]
+            size = len(sample_csv_data) if "csv" in obj_name else len(sample_pt_data)
+            return {
+                "name": obj_name,
+                "bucket": "test-bucket",
+                "size": str(size),
+                "generation": "1",
+                "timeCreated": "2026-01-01T00:00:00.000Z",
+                "updated": "2026-01-01T00:00:00.000Z",
+            }
+
+        # Mock object data content
+        if "csv" in str(path):
+            return {}, sample_csv_data
+        return {}, sample_pt_data
+
+    from fsspec.registry import _registry
+
+    from gcsfs.core import GCSFileSystem as CoreGCSFileSystem
+    from gcsfs.extended_gcsfs import ExtendedGcsFileSystem
+
+    monkeypatch.setattr(CoreGCSFileSystem, "_call", mock_call)
+    # HTTP is fully mocked, so skip credential refresh: filesystems created internally by
+    # frameworks (e.g. Lightning, Pandas) use default credentials, which may be a fake
+    # service account (GOOGLE_APPLICATION_CREDENTIALS in CI) that cannot be refreshed.
+    from gcsfs.credentials import GoogleCredentials
+
+    monkeypatch.setattr(GoogleCredentials, "apply", lambda self, out: None)
+    if fs_kind == "extended":
+        fs_cls = ExtendedGcsFileSystem
+
+        async def mock_lookup_bucket_layout(self, bucket):
+            return layouts.STANDARD
+
+        monkeypatch.setattr(
+            ExtendedGcsFileSystem, "_lookup_bucket_layout", mock_lookup_bucket_layout
+        )
+    else:
+        fs_cls = CoreGCSFileSystem
+
+    protocols = ("gcs", "gs")
+    # fsspec exposes the registry read-only; use the private dict to restore it exactly
+    saved_registry = {proto: _registry.get(proto) for proto in protocols}
+    for proto in protocols:
+        fsspec.register_implementation(proto, fs_cls, clobber=True)
+
+    class Harness:
+        def __init__(self):
+            self.user_agents = captured_user_agents
+            self.feature_headers = captured_feature_headers
+            self.fs = fs_cls(
+                token="anon",
+                project="test-project",
+                consistency="none",
+                skip_instance_cache=True,
+            )
+
+        def clear(self):
+            self.user_agents.clear()
+            self.feature_headers.clear()
+
+        def last_user_agent(self) -> str:
+            assert len(self.user_agents) > 0, "No User-Agent was captured!"
+            return self.user_agents[-1]
+
+    try:
+        yield Harness()
+    finally:
+        # Drop filesystems created by frameworks via fsspec while the mocks were active
+        fs_cls.clear_instance_cache()
+        # Restore the registry exactly as it was (including "not registered")
+        for proto, cls in saved_registry.items():
+            if cls is None:
+                _registry.pop(proto, None)
+            else:
+                _registry[proto] = cls
 
 
 def pytest_addoption(parser):
@@ -634,6 +1094,7 @@ def pytest_ignore_collect(collection_path, config):
             return True
 
         benchmark_subdirs = {
+            "cat",
             "delete",
             "listing",
             "read",
@@ -644,6 +1105,8 @@ def pytest_ignore_collect(collection_path, config):
             "open",
             "glob",
             "put",
+            "comparison",
+            "cat_ranges",
         }
 
         path_parts = set(path_str.replace(os.sep, "/").split("/"))

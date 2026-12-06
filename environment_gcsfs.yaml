@@ -2,12 +2,11 @@ name: gcsfs_test
 channels:
   - conda-forge
 dependencies:
-  - python==3.11
+  - python
   - aiohttp
-  - build
+  - python-build
   - crcmod
   - decorator
-  - fsspec
   - google-api-core
   - google-api-python-client
   - google-auth
@@ -17,12 +16,17 @@ dependencies:
   - grpcio
   - hatchling
   - hatch-vcs
+  - lightning
+  - pandas
+  - pip
+  - proto-plus
   - pytest
   - pytest-timeout
   - pytest-asyncio
   - pytest-cov
   - pytest-subtests
   - pytest-xdist
+  - pytorch-cpu
   - requests
   - ujson
   - pip:

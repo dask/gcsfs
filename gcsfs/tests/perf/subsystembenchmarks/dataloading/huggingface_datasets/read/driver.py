@@ -1,10 +1,20 @@
-"""HuggingFace datasets streaming read driver for subsystem benchmarks."""
+"""HuggingFace datasets streaming read driver for subsystem benchmarks.
 
+CPU/GPU/TPU batch delivery (pinning, non-blocking copies, per-round sync) comes
+from the shared ``dataloading.device`` module. ``with_format("torch", device=...)``
+is not used because it would create accelerator tensors inside DataLoader workers.
+"""
+
+import dataclasses
 import time
 
+from gcsfs.tests.perf.subsystembenchmarks._common import launcher
+from gcsfs.tests.perf.subsystembenchmarks.dataloading import device as device_lib
 from gcsfs.tests.perf.subsystembenchmarks.dataloading.driver import (
     ReadResult,
     measure_epochs,
+    run_rank_epochs_distributed,
+    run_single_rank_isolated,
     spawn_rank_epochs,
 )
 
@@ -48,11 +58,11 @@ def _build_dataset(
     return ds
 
 
-def _build_loader(ds, *, batch_size, num_workers, prefetch_factor):
+def _build_loader(ds, *, batch_size, num_workers, prefetch_factor, pin_memory=False):
     """DataLoader with prefetch and persistent workers."""
     from torch.utils.data import DataLoader
 
-    kwargs = dict(batch_size=batch_size, num_workers=num_workers)
+    kwargs = dict(batch_size=batch_size, num_workers=num_workers, pin_memory=pin_memory)
     if num_workers > 0:
         kwargs["prefetch_factor"] = prefetch_factor
         kwargs["persistent_workers"] = True
@@ -78,6 +88,7 @@ def run_epochs(
     """
     import datasets  # noqa: F401
 
+    device = device_lib.rank_device(0)
     build_start = time.perf_counter()
     ds = _build_dataset(
         prefix,
@@ -93,10 +104,11 @@ def run_epochs(
         batch_size=batch_size,
         num_workers=num_workers,
         prefetch_factor=prefetch_factor,
+        pin_memory=device_lib.pin_memory(device),
     )
     # Reseed shuffle buffer per epoch so workers iterate different orders.
     per_epoch, ttfb = measure_epochs(
-        loader,
+        device_lib.feed(loader, device),
         rounds,
         _rows_in_batch,
         on_epoch=ds.set_epoch,
@@ -112,13 +124,14 @@ def _split(ds, rank, world_size):
     return split_dataset_by_node(ds, rank=rank, world_size=world_size)
 
 
-def run_rank_epochs(rank, world_size, prefix, params, barrier=None):
-    """Run persistent split DataLoader for a single rank across `rounds` epochs.
+def run_rank_epochs(rank, world_size, prefix, params, barrier=None, *, split=True):
+    """Run persistent DataLoader for a single rank across `rounds` epochs.
 
     Returns (per_epoch_timestamps, ttfb, build_seconds).
     """
     import datasets  # noqa: F401
 
+    device = device_lib.rank_device(rank)
     build_start = time.perf_counter()
     ds = _build_dataset(
         prefix,
@@ -128,17 +141,20 @@ def run_rank_epochs(rank, world_size, prefix, params, barrier=None):
         shuffle_buffer_size=params.shuffle_buffer_size,
         max_buffer_input_shards=params.max_buffer_input_shards,
     )
-    ds = _split(ds, rank, world_size).with_format("torch")
+    if split:
+        ds = _split(ds, rank, world_size)
+    ds = ds.with_format("torch")
     build_seconds = time.perf_counter() - build_start
     loader = _build_loader(
         ds,
         batch_size=params.batch_size,
         num_workers=params.num_workers,
         prefetch_factor=params.prefetch_factor,
+        pin_memory=device_lib.pin_memory(device),
     )
     # Barrier absorbs dataset construction skew before round 1.
     per_epoch, ttfb = measure_epochs(
-        loader,
+        device_lib.feed(loader, device),
         params.rounds,
         _rows_in_batch,
         barrier=barrier,
@@ -156,6 +172,12 @@ def run_split_epochs(prefix, params):
     return spawn_rank_epochs(_rank_entry, prefix, params)
 
 
+def worker_entry(rank, world_size, prefix, params, barrier, extra):
+    """Rank entry point run by ``dataloading._worker`` on accelerator hosts."""
+    split = extra.get("split", True) if extra else True
+    return run_rank_epochs(rank, world_size, prefix, params, barrier, split=split)
+
+
 class HFReadDriver:
     """Driver for single and multi-rank HuggingFace streaming read benchmarks."""
 
@@ -163,18 +185,35 @@ class HFReadDriver:
 
     def run_read(self, prefix, params, manifest):
         del manifest  # HuggingFace reads full shards rather than a sample budget.
-        if params.split_by_node:
-            durations, rows_list, ttfb, build_seconds = run_split_epochs(prefix, params)
+        if not launcher.use_torchrun(None):
+            # CPU keeps main's process model: mp.spawn ranks in this process group.
+            if params.split_by_node:
+                durations, rows_list, ttfb, build_seconds = run_split_epochs(
+                    prefix, params
+                )
+            else:
+                durations, rows_list, ttfb, build_seconds = run_epochs(
+                    prefix=prefix,
+                    fmt=params.fmt,
+                    access=params.access,
+                    num_workers=params.num_workers,
+                    batch_size=params.batch_size,
+                    prefetch_factor=params.prefetch_factor,
+                    rounds=params.rounds,
+                    shuffle_buffer_size=params.shuffle_buffer_size,
+                    max_buffer_input_shards=params.max_buffer_input_shards,
+                )
+        elif params.split_by_node and params.world_size > 1:
+            durations, rows_list, ttfb, build_seconds = run_rank_epochs_distributed(
+                worker_entry, prefix, params
+            )
         else:
-            durations, rows_list, ttfb, build_seconds = run_epochs(
-                prefix=prefix,
-                fmt=params.fmt,
-                access=params.access,
-                num_workers=params.num_workers,
-                batch_size=params.batch_size,
-                prefetch_factor=params.prefetch_factor,
-                rounds=params.rounds,
-                shuffle_buffer_size=params.shuffle_buffer_size,
-                max_buffer_input_shards=params.max_buffer_input_shards,
+            # Isolate accelerator init inside a subprocess so the pytest parent
+            # never initializes CUDA or locks libtpu.
+            durations, rows_list, ttfb, build_seconds = run_single_rank_isolated(
+                worker_entry,
+                prefix,
+                dataclasses.replace(params, world_size=1),
+                extra={"split": False},
             )
         return ReadResult(durations, rows_list, ttfb, build_seconds)

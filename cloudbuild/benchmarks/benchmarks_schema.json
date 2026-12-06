@@ -4,7 +4,7 @@
   "csvOptions": {
     "skipLeadingRows": 1,
     "sourceColumnMatch": "NAME",
-    "nullMarker": "N/A"
+    "nullMarkers": ["N/A", ""]
   },
   "schema": {
     "fields": [
@@ -33,6 +33,20 @@
       {"name": "min_chunk_size", "type": "STRING"},
       {"name": "max_chunk_size", "type": "STRING"},
       {"name": "seq_probability", "type": "STRING"},
+      {"name": "engine", "type": "STRING"},
+      {"name": "method", "type": "STRING"},
+      {"name": "batch_size", "type": "INTEGER"},
+      {"name": "max_gap", "type": "INTEGER"},
+      {"name": "num_ranges", "type": "INTEGER"},
+      {"name": "total_bytes", "type": "INTEGER"},
+      {"name": "concurrency", "type": "INTEGER"},
+      {"name": "parallel_upload", "type": "BOOLEAN"},
+      {"name": "requests_total", "type": "INTEGER"},
+      {"name": "requests_per_op", "type": "FLOAT"},
+      {"name": "requests_download", "type": "INTEGER"},
+      {"name": "requests_object_get", "type": "INTEGER"},
+      {"name": "requests_list", "type": "INTEGER"},
+      {"name": "requests_other", "type": "INTEGER"},
       {"name": "min", "type": "FLOAT"},
       {"name": "max", "type": "FLOAT"},
       {"name": "mean", "type": "FLOAT"},
