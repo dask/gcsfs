@@ -20,7 +20,7 @@ import uuid
 
 import pytest
 
-from gcsfs.extended_gcsfs import BucketType
+from gcsfs.tests import layouts
 from gcsfs.tests.conftest import requires_hns, requires_real_gcs
 from gcsfs.tests.settings import TEST_HNS_BUCKET
 
@@ -356,7 +356,7 @@ class TestExtendedGcsFileSystemMkdir:
     def test_mkdir_in_non_existent_bucket_fails(self, gcs_hns):
         """Test that mkdir fails when the target bucket does not exist."""
         gcsfs = gcs_hns
-        bucket_name = f"gcsfs-non-existent-bucket-{uuid.uuid4()}"
+        bucket_name = f"gcsfs-test-non-existent-bucket-{uuid.uuid4().hex[:12]}"
         dir_path = f"{bucket_name}/some_dir"
 
         with pytest.raises(FileNotFoundError, match=f"{bucket_name}"):
@@ -367,7 +367,7 @@ class TestExtendedGcsFileSystemMkdir:
     ):
         """Test that mkdir with create_parents=True creates the bucket."""
         gcsfs = gcs_hns
-        bucket_name = f"gcsfs-bucket-mkdir-{uuid.uuid4()}"
+        bucket_name = f"gcsfs-test-bucket-mkdir-{uuid.uuid4().hex[:12]}"
         dir_path = f"{bucket_name}/some_dir"
         buckets_to_delete.add(bucket_name)
 
@@ -380,7 +380,7 @@ class TestExtendedGcsFileSystemMkdir:
     ):
         """Test mkdir with create_parents and enable_hierarchical_namespace creates an HNS bucket."""
         gcsfs = gcs_hns
-        bucket_name = f"gcsfs-hns-bucket-mkdir-{uuid.uuid4()}"
+        bucket_name = f"gcsfs-test-hns-bucket-mkdir-{uuid.uuid4().hex[:12]}"
         dir_path = f"{bucket_name}/some_dir"
         buckets_to_delete.add(bucket_name)
 
@@ -389,12 +389,15 @@ class TestExtendedGcsFileSystemMkdir:
         assert gcsfs.exists(bucket_name)
         assert gcsfs.exists(dir_path)
 
-        assert gcsfs._sync_lookup_bucket_type(bucket_name) is BucketType.HIERARCHICAL
+        assert (
+            gcsfs._sync_lookup_bucket_layout(bucket_name)
+            == layouts.STANDARD_HIERARCHICAL
+        )
 
     def test_mkdir_for_zonal_bucket(self, gcs_hns, buckets_to_delete):
         """Test creating a Zonal bucket using the placement parameter (string)."""
         gcsfs = gcs_hns
-        bucket_name = f"gcsfs-zonal-bucket-{uuid.uuid4()}"
+        bucket_name = f"gcsfs-test-zonal-bucket-{uuid.uuid4().hex[:12]}"
         dir_path = f"{bucket_name}/some_dir"
         buckets_to_delete.add(bucket_name)
 
@@ -409,7 +412,7 @@ class TestExtendedGcsFileSystemMkdir:
         assert gcsfs.exists(bucket_name)
         assert gcsfs.exists(dir_path)
         assert (
-            gcsfs._sync_lookup_bucket_type(bucket_name) == BucketType.ZONAL_HIERARCHICAL
+            gcsfs._sync_lookup_bucket_layout(bucket_name) == layouts.ZONAL_HIERARCHICAL
         )
 
         info = gcsfs.info(bucket_name)
@@ -418,20 +421,18 @@ class TestExtendedGcsFileSystemMkdir:
     def test_mkdir_create_non_hns_bucket(self, gcs_hns, buckets_to_delete):
         """Test creating a new non-HNS bucket by default."""
         gcsfs = gcs_hns
-        bucket_path = f"new-non-hns-bucket-{uuid.uuid4()}"
+        bucket_path = f"gcsfs-test-non-hns-bucket-{uuid.uuid4().hex[:12]}"
         buckets_to_delete.add(bucket_path)
 
         assert not gcsfs.exists(bucket_path)
         gcsfs.mkdir(bucket_path)
         assert gcsfs.exists(bucket_path)
-        assert (
-            gcsfs._sync_lookup_bucket_type(bucket_path) is BucketType.NON_HIERARCHICAL
-        )
+        assert gcsfs._sync_lookup_bucket_layout(bucket_path) == layouts.STANDARD
 
     def test_mkdir_create_bucket_with_parent_params(self, gcs_hns, buckets_to_delete):
         """Test creating a bucket passes parent-level parameters like enable_versioning."""
         gcsfs = gcs_hns
-        bucket_path = f"new-versioned-bucket-{uuid.uuid4()}"
+        bucket_path = f"gcsfs-test-versioned-bucket-{uuid.uuid4().hex[:12]}"
         buckets_to_delete.add(bucket_path)
 
         assert not gcsfs.exists(bucket_path)
@@ -441,13 +442,16 @@ class TestExtendedGcsFileSystemMkdir:
     def test_mkdir_enable_hierarchical_namespace(self, gcs_hns, buckets_to_delete):
         """Test creating a new HNS-enabled bucket."""
         gcsfs = gcs_hns
-        bucket_path = f"new-hns-bucket-{uuid.uuid4()}"
+        bucket_path = f"gcsfs-test-hns-bucket-{uuid.uuid4().hex[:12]}"
         buckets_to_delete.add(bucket_path)
 
         assert not gcsfs.exists(bucket_path)
         gcsfs.mkdir(bucket_path, enable_hierarchical_namespace=True)
         assert gcsfs.exists(bucket_path)
-        assert gcsfs._sync_lookup_bucket_type(bucket_path) is BucketType.HIERARCHICAL
+        assert (
+            gcsfs._sync_lookup_bucket_layout(bucket_path)
+            == layouts.STANDARD_HIERARCHICAL
+        )
 
     def test_hns_mkdir_existing_file_error(self, gcs_hns):
         """Test mkdir raises FileExistsError if a file exists at the path."""
@@ -510,7 +514,7 @@ class TestExtendedGcsFileSystemMakedirs:
     def test_makedirs_in_non_existent_bucket_fails(self, gcs_hns):
         """Test that makedirs raises FileNotFoundError if the target bucket does not exist."""
         gcsfs = gcs_hns
-        bucket_name = f"gcsfs-non-existent-{uuid.uuid4().hex[:12]}"
+        bucket_name = f"gcsfs-test-non-existent-{uuid.uuid4().hex[:12]}"
         dir_path = f"{bucket_name}/some/nested/dir"
 
         assert not gcsfs.exists(bucket_name)
@@ -521,7 +525,7 @@ class TestExtendedGcsFileSystemMakedirs:
         """Test makedirs on bucket-only paths raises FileNotFoundError if
         bucket doesn't exist, and FileExistsError if exists and not exist_ok."""
         gcsfs = gcs_hns
-        non_existent_bucket = f"gcsfs-non-existent-{uuid.uuid4().hex[:12]}"
+        non_existent_bucket = f"gcsfs-test-non-existent-{uuid.uuid4().hex[:12]}"
 
         # Case 1: Bucket does not exist
         with pytest.raises(FileNotFoundError, match="Bucket does not exist"):
@@ -822,10 +826,65 @@ class TestExtendedGcsFileSystemRm:
         assert not gcsfs.exists(nested_dir)
         assert not gcsfs.exists(nested_file)
 
+    @pytest.mark.parametrize(
+        "suffix",
+        [
+            pytest.param("", id="parent_dir"),
+            pytest.param("/*", id="glob"),
+            pytest.param("/a", id="shared_name"),
+        ],
+    )
+    @pytest.mark.parametrize(
+        "with_nested_object",
+        [
+            pytest.param(False, id="subfolder_only"),
+            pytest.param(True, id="subfolder_and_object"),
+        ],
+    )
+    def test_rm_recursive_object_and_folder_sharing_name(
+        self, gcs_hns, suffix, with_nested_object
+    ):
+        """
+        Test that recursive rm deletes an object that shares its name with a
+        folder (object 'a' and folder 'a/'), which can coexist in HNS buckets.
+
+        With `with_nested_object`, folder 'a/' also contains the object
+        'a/x.txt', so listing the prefix 'a/' does not return the object 'a'.
+        """
+        gcsfs = gcs_hns
+        base_dir = f"{TEST_HNS_BUCKET}/rm_shared_name"
+        shared = f"{base_dir}/a"
+        gcsfs.pipe(shared, b"file")  # object 'a'
+        gcsfs.makedirs(f"{shared}/b")  # folders 'a/' and 'a/b/'
+        if with_nested_object:
+            gcsfs.pipe(f"{shared}/x.txt", b"nested")  # object 'a/x.txt'
+        gcsfs.invalidate_cache()
+        # Populate the cached parent listing, which holds entries for 'a'.
+        assert shared in gcsfs.ls(base_dir)
+
+        gcsfs.rm(f"{base_dir}{suffix}", recursive=True)
+
+        def assert_removed():
+            # exists() is True while either the object 'a' or the folder 'a/'
+            # exists.
+            assert not gcsfs.exists(shared)
+            if suffix:
+                assert gcsfs.ls(base_dir) == []
+            else:
+                # Only removing the parent directory itself deletes it.
+                assert not gcsfs.exists(base_dir)
+
+        # Check the cached state first, so that a stale cache entry left
+        # behind by rm is caught, then the actual bucket state.
+        assert_removed()
+        gcsfs.invalidate_cache()
+        assert_removed()
+
     def test_rm_folder_with_placeholder(self, gcs_hns):
         """
         Test deleting a folder that contains a placeholder object.
-        Covers rm on directory path, directory path with trailing slash, and parent directory.
+        Covers rm on directory path, directory path with trailing slash,
+        non-recursive rm, recursive rm with maxdepth=1, and parent directory.
         """
         gcsfs = gcs_hns
         base_dir = f"{TEST_HNS_BUCKET}/rm_placeholder_test"
@@ -858,17 +917,39 @@ class TestExtendedGcsFileSystemRm:
         assert not gcsfs.exists(dir_path_2)
         assert not gcsfs.exists(file_path_2)
 
-        # Case 3: rm on parent containing placeholder
+        # Case 3: non-recursive rm on empty folder containing only its placeholder
         dir_path_3 = f"{base_dir}/dir3"
         placeholder_3 = f"{dir_path_3}/"
-        file_path_3 = f"{dir_path_3}/file"
 
         gcsfs.touch(placeholder_3)
-        gcsfs.touch(file_path_3)
-
         assert gcsfs.exists(dir_path_3)
-        assert gcsfs.exists(file_path_3)
+        gcsfs.rm(dir_path_3, recursive=False)
+        assert not gcsfs.exists(dir_path_3)
+
+        # Case 4: recursive rm with maxdepth=1 where child folder has a placeholder
+        dir_path_4 = f"{base_dir}/dir4"
+        sub_dir_4 = f"{dir_path_4}/sub"
+        sub_placeholder_4 = f"{sub_dir_4}/"
+
+        gcsfs.touch(sub_placeholder_4)
+        assert gcsfs.exists(sub_dir_4)
+        gcsfs.rm(dir_path_4, recursive=True, maxdepth=1)
+        assert not gcsfs.exists(sub_dir_4)
+        assert not gcsfs.exists(dir_path_4)
+
+        # Case 5: rm on parent containing placeholder
+        dir_path_5 = f"{base_dir}/dir5"
+        placeholder_5 = f"{dir_path_5}/"
+        file_path_5 = f"{dir_path_5}/file"
+
+        gcsfs.touch(placeholder_5)
+        gcsfs.touch(file_path_5)
+
+        assert gcsfs.exists(dir_path_5)
+        assert gcsfs.exists(file_path_5)
         gcsfs.rm(base_dir, recursive=True)
+        assert not gcsfs.exists(dir_path_5)
+        assert not gcsfs.exists(file_path_5)
         assert not gcsfs.exists(base_dir)
 
     def test_rm_non_existent_path_raises_error(self, gcs_hns):
@@ -1903,7 +1984,7 @@ class TestExtendedGcsFileSystemHnsRequesterPays:
         fs = gcs_factory(requester_pays=True)
 
         # Clear cache to force lookup
-        fs._storage_layout_cache.clear()
+        fs.invalidate_storage_layout_cache()
 
-        bucket_type = fs._sync_lookup_bucket_type(hns_requester_pays_bucket)
-        assert bucket_type == BucketType.HIERARCHICAL
+        bucket_layout = fs._sync_lookup_bucket_layout(hns_requester_pays_bucket)
+        assert bucket_layout == layouts.STANDARD_HIERARCHICAL

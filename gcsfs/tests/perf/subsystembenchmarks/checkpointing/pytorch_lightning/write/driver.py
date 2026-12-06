@@ -7,6 +7,7 @@ import torch.distributed as dist
 from torch.utils.data import DataLoader
 
 from gcsfs.tests.perf.subsystembenchmarks.checkpointing._dist import (
+    cpu_main_path,
     run_split,
     setup_distributed_env,
 )
@@ -14,11 +15,16 @@ from gcsfs.tests.perf.subsystembenchmarks.checkpointing.driver import (
     CheckpointDriver,
     CheckpointResult,
 )
+from gcsfs.tests.perf.subsystembenchmarks.checkpointing.model_staging import (
+    stage_gcs_model,
+)
 from gcsfs.tests.perf.subsystembenchmarks.checkpointing.pytorch_lightning.common import (
     DummyDataset,
     DummyModel,
     get_strategy,
     is_distributed_strategy,
+    run_single_worker,
+    run_worker,
 )
 
 
@@ -68,9 +74,14 @@ class PLCheckpointWriteDriver(CheckpointDriver):
     """Driver for PyTorch Lightning checkpoint save benchmarks."""
 
     def setup(self, prefix: str, params):
-        pass
+        # CPU: run-ci.sh / setup.sh pre-staged the model in /tmp.
+        if not cpu_main_path():
+            stage_gcs_model(params.model_id)
 
     def run(self, prefix, params):
+        if not cpu_main_path():
+            return self._run_accelerator(prefix, params)
+
         if is_distributed_strategy(params.strategy):
             durations = run_split(prefix, params, _rank_save)
             return CheckpointResult(durations=durations)
@@ -103,3 +114,17 @@ class PLCheckpointWriteDriver(CheckpointDriver):
             durations.append(end - begin)
 
         return CheckpointResult(durations=durations)
+
+    def _run_accelerator(self, prefix, params):
+        if is_distributed_strategy(params.strategy):
+            data = run_worker(
+                "save",
+                prefix,
+                params,
+                world_size=params.world_size,
+                rdzv_id=f"{params.name}-save",
+                expect_result=True,
+            )
+        else:
+            data = run_single_worker("single_save", prefix, params, expect_result=True)
+        return CheckpointResult(durations=data["durations"])

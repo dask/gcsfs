@@ -17,6 +17,12 @@ _BUCKET = {
     "hns": "hns",
     "rapid_cache_cold": "rccold",
     "rapid_cache_warm": "rcwarm",
+    "standard_rcu_z": "rcuz",
+    "standard_rcu_warm": "rcuwarm",
+    "standard_rcu_cold": "rcucold",
+    "hns_rcu_z": "hnsrcuz",
+    "hns_rcu_warm": "hnsrcuwarm",
+    "hns_rcu_cold": "hnsrcucold",
 }
 
 # Traversal patterns published in the read_access_pattern column.
@@ -79,6 +85,12 @@ class ReadParameters:
     def extra_columns(self):
         """Loader-specific CSV columns (merged onto shared columns by runner)."""
         return {}
+
+    def max_world_size(self) -> int:
+        return self.world_size if self.split_by_node else 1
+
+    def host_only(self) -> bool:
+        return False
 
     def benchmark_name(self):
         """Stable, param-encoding pytest-benchmark id using swept values."""

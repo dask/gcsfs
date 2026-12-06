@@ -1,5 +1,7 @@
 """Driver for Ray checkpoint save benchmark."""
 
+from __future__ import annotations
+
 import os
 import shutil
 import time
@@ -8,17 +10,23 @@ import ray
 import torch.distributed as dist
 
 from gcsfs.tests.perf.subsystembenchmarks.checkpointing._dist import (
-    find_free_port,
+    cpu_main_path,
+    reduce_durations,
     setup_distributed_env,
 )
 from gcsfs.tests.perf.subsystembenchmarks.checkpointing.driver import (
     CheckpointDriver,
     CheckpointResult,
 )
+from gcsfs.tests.perf.subsystembenchmarks.checkpointing.model_staging import (
+    stage_gcs_model,
+)
 from gcsfs.tests.perf.subsystembenchmarks.checkpointing.ray_pytorch.common import (
-    ensure_ray_initialized,
     resolve_storage,
+    run_ray_workers,
+    run_subprocess_worker,
     setup_model_and_optimizer,
+    shutdown_ray,
     stage_checkpoint_locally,
     upload_checkpoint,
 )
@@ -26,7 +34,7 @@ from gcsfs.tests.perf.subsystembenchmarks.checkpointing.ray_pytorch.common impor
 
 @ray.remote(num_cpus=1)
 class RayCheckpointSaveWorker:
-    """Ray Actor executing distributed checkpoint save operations on CPU."""
+    """Ray Actor executing distributed checkpoint save operations."""
 
     def __init__(self, rank, world_size, port, prefix, params):
         self.rank = rank
@@ -36,8 +44,8 @@ class RayCheckpointSaveWorker:
         self.params = params
 
     def setup(self):
-        setup_distributed_env(self.rank, self.world_size, self.port)
-        self.model, self.optimizer = setup_model_and_optimizer(self.params)
+        self.device = setup_distributed_env(self.rank, self.world_size, self.port)
+        self.model, self.optimizer = setup_model_and_optimizer(self.params, self.device)
         self.fs, self.arrow_fs, self.base_path = resolve_storage(self.prefix)
         self.destination_ckpt = f"{self.base_path.rstrip('/')}/model.ckpt"
 
@@ -77,42 +85,40 @@ class RayCheckpointSaveWorker:
                         shutil.rmtree(local_dir, ignore_errors=True)
             return durations
         finally:
-            dist.destroy_process_group()
+            if dist.is_initialized():
+                dist.destroy_process_group()
 
 
-def run_ray_save(prefix, params):
+def run_ray_save(prefix, params, *, tmp_root: str | None = None):
     """Runs single or distributed checkpoint save benchmark across Ray actor workers."""
-    ensure_ray_initialized()
     world_size = params.world_size
-    port = find_free_port()
-
-    workers = [
-        RayCheckpointSaveWorker.remote(rank, world_size, port, prefix, params)
-        for rank in range(world_size)
-    ]
-    ray.get([w.setup.remote() for w in workers])
-    results = ray.get([w.save_rounds.remote() for w in workers])
-
-    durations = []
-    for r in range(params.rounds):
-        begins = [results[rank][r][0] for rank in range(world_size)]
-        ends = [results[rank][r][1] for rank in range(world_size)]
-        durations.append(max(ends) - min(begins))
-    return durations
+    results = run_ray_workers(
+        RayCheckpointSaveWorker,
+        world_size,
+        prefix,
+        params,
+        setup_method="setup",
+        run_method="save_rounds",
+        tmp_root=tmp_root,
+    )
+    return reduce_durations(results, world_size, params.rounds)
 
 
 class RayCheckpointWriteDriver(CheckpointDriver):
     """Driver for Ray checkpoint save benchmarks."""
 
     def setup(self, prefix: str, params):
-        """No-op for checkpoint save; setup is handled per-round in run()."""
-        pass
+        """Stages GCS model weights for the accelerator path (CPU: pre-staged)."""
+        if not cpu_main_path():
+            stage_gcs_model(params.model_id)
 
     def run(self, prefix: str, params) -> CheckpointResult:
         """Executes the checkpoint save benchmark across Ray actor workers."""
+        if not cpu_main_path():
+            data = run_subprocess_worker("save", prefix, params, expect_result=True)
+            return CheckpointResult(durations=data["durations"])
         try:
             durations = run_ray_save(prefix, params)
             return CheckpointResult(durations=durations)
         finally:
-            if ray.is_initialized():
-                ray.shutdown()
+            shutdown_ray()

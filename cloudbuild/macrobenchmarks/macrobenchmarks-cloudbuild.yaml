@@ -25,7 +25,7 @@ substitutions:
   # auto-generated per-run seed; with _SEED_CHECKPOINT=false, fresh run / no restore.
   _CHECKPOINT_LOAD_PATH: ""
   _REQUIREMENTS: ""
-  _IMAGE: "nvcr.io/nvidia/pytorch:26.05-py3"
+  _IMAGE: "nvcr.io/nvidia/pytorch:26.10-py3"
   _TRAINING_STRATEGY: "ddp"
   # ModelParallelStrategy mesh (model_parallel_* only). TP x DP must equal
   # _NODES x _RANKS_PER_NODE. Default: TP=4 intra-node, DP=2 across nodes.
@@ -46,9 +46,10 @@ substitutions:
   _EPOCHS: "3"
   # HF streaming shuffle buffer size (0 to disable). Seed is fixed at 42.
   _SHUFFLE_BUFFER_SIZE: "10000"
-  # Shards the shuffle buffer interleaves. Higher = better mixing, but it divides
-  # the shard count; keep the result a multiple of _NODES x _RANKS_PER_NODE or
-  # every rank re-reads the whole dataset.
+  # Shards the shuffle buffer interleaves per node/worker. Higher = better
+  # mixing; it does not change the shard count (datasets >= 5.1), so keep the
+  # dataset's Parquet file count a multiple of _NODES x _RANKS_PER_NODE or every
+  # rank re-reads the whole dataset.
   _SHUFFLE_MAX_BUFFER_INPUT_SHARDS: "10"
   # Batches to prefetch per dataloader worker.
   _DATALOADER_PREFETCH_FACTOR: "2"
@@ -58,6 +59,18 @@ substitutions:
   _WORKLOAD_TIMEOUT_SECONDS: "14400"
   _JOBSET_VERSION: "v0.12.0"
   _SKIP_CLEANUP: "false"
+  # manual | scheduled (only scheduled runs upload to the BigQuery-ingested prefix)
+  _RUN_SOURCE: "manual"
+  # *_rcu_warm only: seconds to wait after the warm-up reads for the cache to
+  # ingest the objects. Empty => 120 + 1.5 per GiB of the warmed objects.
+  _RCU_WARMUP_SETTLE_SECONDS: ""
+  # _WORKLOAD=adk-agent only: iterative-workspace, genmedia-pipeline or
+  # hitl-handoff. Needs _SEED_CHECKPOINT=false.
+  _SCENARIO: "iterative-workspace"
+  # _WORKLOAD=hf-datasets-pytorch-lightning only: "" (gcsfs default), true or
+  # false turns gcsfs parallel upload on or off for the measured run. true needs
+  # _TRAINING_STRATEGY ddp, fsdp_full or model_parallel_full.
+  _PARALLEL_UPLOAD: ""
 
 # Each step's logic lives in scripts/<step>.sh; the step bodies below are just
 # the env wiring (Cloud Build substitutions reach the scripts as environment
@@ -74,6 +87,7 @@ steps:
       - "_ZONE=${_ZONE}"
       - "_GKE_SERVICE_ACCOUNT=${_GKE_SERVICE_ACCOUNT}"
       - "_WORKLOAD=${_WORKLOAD}"
+      - "_SCENARIO=${_SCENARIO}"
       - "_DATASET_PATH=${_DATASET_PATH}"
       - "_REQUIREMENTS=${_REQUIREMENTS}"
       - "_BUCKET_TYPE=${_BUCKET_TYPE}"
@@ -100,6 +114,9 @@ steps:
       - "_DATALOADER_PREFETCH_FACTOR=${_DATALOADER_PREFETCH_FACTOR}"
       - "_TORCH_DISTRIBUTED_TIMEOUT_SECONDS=${_TORCH_DISTRIBUTED_TIMEOUT_SECONDS}"
       - "_WORKLOAD_TIMEOUT_SECONDS=${_WORKLOAD_TIMEOUT_SECONDS}"
+      - "_RCU_WARMUP_SETTLE_SECONDS=${_RCU_WARMUP_SETTLE_SECONDS}"
+      - "_RUN_SOURCE=${_RUN_SOURCE}"
+      - "_PARALLEL_UPLOAD=${_PARALLEL_UPLOAD}"
     args: ["cloudbuild/macrobenchmarks/scripts/init_variables.sh"]
     waitFor: ["-"]
 
@@ -122,6 +139,7 @@ steps:
       - "LOCATION=${LOCATION}"
       - "_BUCKET_TYPE=${_BUCKET_TYPE}"
       - "_ZONE=${_ZONE}"
+      - "_WORKLOAD=${_WORKLOAD}"
       - "_DATASET_PATH=${_DATASET_PATH}"
     args: ["cloudbuild/macrobenchmarks/scripts/create_buckets.sh"]
     waitFor: ["init-variables"]
@@ -141,6 +159,22 @@ steps:
     args: ["cloudbuild/macrobenchmarks/scripts/create_cluster.sh"]
     waitFor: ["init-variables"]
 
+  # *_rcu_* only: stage the dataset in the state the bucket type measures.
+  - name: "gcr.io/google.com/cloudsdktool/cloud-sdk"
+    id: "rcu-stage"
+    entrypoint: "bash"
+    allowFailure: true
+    env:
+      - "PROJECT_ID=${PROJECT_ID}"
+      - "_ZONE=${_ZONE}"
+      - "_BUCKET_TYPE=${_BUCKET_TYPE}"
+      - "_DATASET_PATH=${_DATASET_PATH}"
+      - "_IMAGE=${_IMAGE}"
+      - "_REQUIREMENTS=${_REQUIREMENTS}"
+      - "_MACHINE_TYPE=${_MACHINE_TYPE}"
+    args: ["cloudbuild/macrobenchmarks/scripts/rcu_stage.sh"]
+    waitFor: ["create-cluster", "create-buckets"]
+
   - name: "gcr.io/google.com/cloudsdktool/cloud-sdk"
     id: "seed-checkpoint"
     entrypoint: "bash"
@@ -149,6 +183,7 @@ steps:
       - "PROJECT_ID=${PROJECT_ID}"
       - "_ZONE=${_ZONE}"
       - "_WORKLOAD=${_WORKLOAD}"
+      - "_BUCKET_TYPE=${_BUCKET_TYPE}"
       - "_DATASET_PATH=${_DATASET_PATH}"
       - "_MODEL_ID=${_MODEL_ID}"
       - "_IMAGE=${_IMAGE}"
@@ -171,7 +206,26 @@ steps:
       - "_TORCH_DISTRIBUTED_TIMEOUT_SECONDS=${_TORCH_DISTRIBUTED_TIMEOUT_SECONDS}"
       - "_WORKLOAD_TIMEOUT_SECONDS=${_WORKLOAD_TIMEOUT_SECONDS}"
     args: ["cloudbuild/macrobenchmarks/scripts/seed_checkpoint.sh"]
-    waitFor: ["create-cluster", "create-buckets"]
+    waitFor: ["rcu-stage"]
+
+  # *_rcu_* only: put the seed checkpoint and the dataset in the state the
+  # bucket type measures (warm-up reads, or fresh copies for cold) before
+  # run-workload starts the clock.
+  - name: "gcr.io/google.com/cloudsdktool/cloud-sdk"
+    id: "rcu-prepare-reads"
+    entrypoint: "bash"
+    allowFailure: true
+    env:
+      - "PROJECT_ID=${PROJECT_ID}"
+      - "_ZONE=${_ZONE}"
+      - "_BUCKET_TYPE=${_BUCKET_TYPE}"
+      - "_DATASET_PATH=${_DATASET_PATH}"
+      - "_IMAGE=${_IMAGE}"
+      - "_REQUIREMENTS=${_REQUIREMENTS}"
+      - "_MACHINE_TYPE=${_MACHINE_TYPE}"
+      - "_RCU_WARMUP_SETTLE_SECONDS=${_RCU_WARMUP_SETTLE_SECONDS}"
+    args: ["cloudbuild/macrobenchmarks/scripts/rcu_prepare_reads.sh"]
+    waitFor: ["seed-checkpoint"]
 
   - name: "gcr.io/google.com/cloudsdktool/cloud-sdk"
     id: "run-workload"
@@ -181,6 +235,8 @@ steps:
       - "PROJECT_ID=${PROJECT_ID}"
       - "_ZONE=${_ZONE}"
       - "_WORKLOAD=${_WORKLOAD}"
+      - "_SCENARIO=${_SCENARIO}"
+      - "_BUCKET_TYPE=${_BUCKET_TYPE}"
       - "_DATASET_PATH=${_DATASET_PATH}"
       - "_CHECKPOINT_LOAD_PATH=${_CHECKPOINT_LOAD_PATH}"
       - "_MODEL_ID=${_MODEL_ID}"
@@ -207,10 +263,14 @@ steps:
       - "_DATALOADER_PREFETCH_FACTOR=${_DATALOADER_PREFETCH_FACTOR}"
       - "_TORCH_DISTRIBUTED_TIMEOUT_SECONDS=${_TORCH_DISTRIBUTED_TIMEOUT_SECONDS}"
       - "_WORKLOAD_TIMEOUT_SECONDS=${_WORKLOAD_TIMEOUT_SECONDS}"
+      - "_PARALLEL_UPLOAD=${_PARALLEL_UPLOAD}"
     args: ["cloudbuild/macrobenchmarks/scripts/run_workload.sh"]
-    waitFor: ["seed-checkpoint"]
+    waitFor: ["rcu-prepare-reads"]
 
-  - name: "gcr.io/google.com/cloudsdktool/cloud-sdk"
+  # Runs our Python metrics code, so it uses a pinned Python image: the gcloud
+  # image deliberately ships no system python3/pip3. It must not call gcloud;
+  # upload-summary (below) uploads its result.
+  - name: "python:3.12-slim"
     id: "scrape-metrics"
     entrypoint: "bash"
     allowFailure: true
@@ -222,6 +282,7 @@ steps:
       - "_CHECKPOINT_LOAD_PATH=${_CHECKPOINT_LOAD_PATH}"
       - "_SEED_CHECKPOINT=${_SEED_CHECKPOINT}"
       - "_WORKLOAD=${_WORKLOAD}"
+      - "_SCENARIO=${_SCENARIO}"
       - "_REQUIREMENTS=${_REQUIREMENTS}"
       - "_IMAGE=${_IMAGE}"
       - "_BUCKET_TYPE=${_BUCKET_TYPE}"
@@ -242,8 +303,16 @@ steps:
       - "_SHUFFLE_BUFFER_SIZE=${_SHUFFLE_BUFFER_SIZE}"
       - "_SHUFFLE_MAX_BUFFER_INPUT_SHARDS=${_SHUFFLE_MAX_BUFFER_INPUT_SHARDS}"
       - "_DATALOADER_PREFETCH_FACTOR=${_DATALOADER_PREFETCH_FACTOR}"
+      - "_PARALLEL_UPLOAD=${_PARALLEL_UPLOAD}"
     args: ["cloudbuild/macrobenchmarks/scripts/scrape_metrics.sh"]
     waitFor: ["run-workload"]
+
+  - name: "gcr.io/google.com/cloudsdktool/cloud-sdk"
+    id: "upload-summary"
+    entrypoint: "bash"
+    allowFailure: true
+    args: ["cloudbuild/macrobenchmarks/scripts/upload_summary.sh"]
+    waitFor: ["scrape-metrics"]
 
   - name: "gcr.io/google.com/cloudsdktool/cloud-sdk"
     id: "cleanup-helm"
@@ -278,7 +347,7 @@ steps:
     id: "check-failure"
     entrypoint: "bash"
     args: ["cloudbuild/macrobenchmarks/scripts/check_failure.sh"]
-    waitFor: ["cleanup-cluster", "delete-buckets"]
+    waitFor: ["cleanup-cluster", "delete-buckets", "upload-summary"]
 
 timeout: "21600s"
 

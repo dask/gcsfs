@@ -86,7 +86,16 @@ def test_extra_columns_and_id_hooks_default_empty(tmp_path):
 
 @pytest.mark.parametrize(
     ("bucket_type", "token"),
-    [("rapid_cache_cold", "rccold"), ("rapid_cache_warm", "rcwarm")],
+    [
+        ("rapid_cache_cold", "rccold"),
+        ("rapid_cache_warm", "rcwarm"),
+        ("standard_rcu_z", "rcuz"),
+        ("standard_rcu_warm", "rcuwarm"),
+        ("standard_rcu_cold", "rcucold"),
+        ("hns_rcu_z", "hnsrcuz"),
+        ("hns_rcu_warm", "hnsrcuwarm"),
+        ("hns_rcu_cold", "hnsrcucold"),
+    ],
 )
 def test_rapid_cache_bucket_types_produce_expected_id_tokens(
     tmp_path, monkeypatch, bucket_type, token
@@ -99,3 +108,17 @@ def test_rapid_cache_bucket_types_produce_expected_id_tokens(
     cases = _write(tmp_path, text).generate_cases()
     assert cases[0].name == f"read-fk-ptpq-seq-nw8-fc8x4096-{token}"
     assert cases[0].rounds == 3
+
+
+def test_max_world_size_matches_active_ranks(tmp_path):
+    text = _YAML.replace(
+        "    split_by_node: false\n    world_size: 1\n",
+        "    split_by_node: true\n    world_size: 8\n",
+    ).replace(
+        '      - {axis: "bucket_type", bucket_type: "hns"}   # run-level key -> must reject\n',
+        '      - {axis: "nosplit", split_by_node: false}\n',
+    )
+    by_axis = {c.sweep_axis: c for c in _write(tmp_path, text).generate_cases()}
+    assert by_axis["baseline"].max_world_size() == 8
+    assert by_axis["nosplit"].world_size == 8
+    assert by_axis["nosplit"].max_world_size() == 1

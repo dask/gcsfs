@@ -1,21 +1,25 @@
 #!/usr/bin/env bash
 # scrape-metrics: scrape Cloud Logging into raw CSVs and aggregate them into one
-# summary row, retrying for Cloud Logging ingestion lag, then upload the summary
-# to the results bucket. calculate exits non-zero until the required metrics are
-# complete, gating the upload.
+# summary row, retrying for Cloud Logging ingestion lag. calculate exits non-zero
+# until the required metrics are complete, gating the hand-off.
+#
+# Runs on a Python image (not the gcloud image, which ships no system python3),
+# so it must not call gcloud: it records the summary's local path and
+# destination in the build vars file, and the upload-summary step (gcloud
+# image) copies it to the results bucket.
 set -e
 source "$(dirname "$0")/lib.sh"
 trap 'record_failure scrape-metrics' ERR
 skip_if_failed
 source "${BUILD_VARS_FILE}"
-pip3 install --break-system-packages --quiet -r cloudbuild/macrobenchmarks/metrics/requirements.txt
-START_TIME=$(cat /workspace/start_time.txt)
-END_TIME=$(cat /workspace/end_time.txt)
-RAW_DIR=/workspace/raw_metrics
+python3 -m pip install --quiet --no-cache-dir --disable-pip-version-check --root-user-action=ignore -r cloudbuild/macrobenchmarks/metrics/requirements.txt
+START_TIME=$(cat "${WORKSPACE_DIR}/start_time.txt")
+END_TIME=$(cat "${WORKSPACE_DIR}/end_time.txt")
+RAW_DIR="${WORKSPACE_DIR}/raw_metrics"
 cd cloudbuild/macrobenchmarks
 DATE_DIR=$(date +%Y%m%d)
 TS_DIR=$(date +%Y%m%d-%H%M%S)
-SUMMARY=/workspace/${TS_DIR}.csv
+SUMMARY="${WORKSPACE_DIR}/${TS_DIR}.csv"
 MIN_WRITE_DATAPOINTS=$((${_STEPS} / ${_CHECKPOINT_INTERVAL}))
 if [ "$MIN_WRITE_DATAPOINTS" -lt 1 ]; then
   MIN_WRITE_DATAPOINTS=1
@@ -29,7 +33,20 @@ if [ -n "${_CHECKPOINT_LOAD_PATH}" ] || [ "${_SEED_CHECKPOINT}" = "true" ]; then
   MIN_RESTORE_DATAPOINTS=1
   RESUME_ARGS=(--resume-run)
 fi
+# Bucket whose read traffic monitoring.py reports as dataset_* columns.
+MONITORED_DATASET_BUCKET="$DATASET_BUCKET"
 case "${_WORKLOAD}" in
+  adk-agent)
+    # One row per scenario, so each scenario is its own BigQuery series.
+    WORKLOAD_ID="adk-${_SCENARIO}"
+    PARSER_MODULE=metrics.parsers.adk
+    PROFILE_ARGS=(--require-artifact-metrics)
+    MIN_WRITE_DATAPOINTS=0
+    MIN_RESTORE_DATAPOINTS=0
+    RESUME_ARGS=()
+    # No dataset bucket is created for the ADK workload.
+    MONITORED_DATASET_BUCKET=""
+    ;;
   ray-data-ray-train-pytorch)
     WORKLOAD_ID="${_WORKLOAD}"
     PARSER_MODULE=metrics.parsers.ray_train
@@ -69,6 +86,7 @@ run_calculate() {
       --training-strategy "${_TRAINING_STRATEGY}" \
       --tensor-parallel-size "${_TENSOR_PARALLEL_SIZE}" \
       --data-parallel-size "${_DATA_PARALLEL_SIZE}" \
+      --parallel-upload "${_PARALLEL_UPLOAD:-}" \
       --simulated-step-compute-seconds "${_SIMULATED_STEP_COMPUTE_SECONDS}" \
       --per-device-batch "${_PER_DEVICE_BATCH}" --grad-accum "${_GRAD_ACCUM}" \
       --dataloader-workers "${_DATALOADER_WORKERS}" \
@@ -128,9 +146,15 @@ sleep "${SYSTEM_METRICS_SETTLE_SECONDS:-900}"
 python3 -m metrics.monitoring \
   --project "${PROJECT_ID}" --run-id "$RUN_ID" \
   --start-time "$START_TIME" --end-time "$END_TIME" \
-  --checkpoint-bucket "$CHECKPOINT_BUCKET" --dataset-bucket "$DATASET_BUCKET" \
+  --checkpoint-bucket "$CHECKPOINT_BUCKET" --dataset-bucket "$MONITORED_DATASET_BUCKET" \
   --cluster "$CLUSTER_NAME" \
   --out-dir "$RAW_DIR" || true
 run_calculate "$SUMMARY" \
   || echo "Warning: recompute with system metrics failed; uploading summary without them."
-gcloud storage cp "$SUMMARY" "gs://$RESULTS_BUCKET/branch=$BRANCH_NAME/$DATE_DIR/$RUN_ID/${TS_DIR}.csv"
+echo "export SUMMARY_FILE=${SUMMARY}" >> "${BUILD_VARS_FILE}"
+if [ "${RUN_SOURCE:-manual}" = "scheduled" ]; then
+  SUMMARY_PREFIX=""
+else
+  SUMMARY_PREFIX="manual/"
+fi
+echo "export SUMMARY_URI=gs://${RESULTS_BUCKET}/${SUMMARY_PREFIX}branch=${BRANCH_NAME}/${DATE_DIR}/${RUN_ID}/${TS_DIR}.csv" >> "${BUILD_VARS_FILE}"
