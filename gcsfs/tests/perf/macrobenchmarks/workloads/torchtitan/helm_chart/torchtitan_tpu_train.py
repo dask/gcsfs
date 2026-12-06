@@ -23,15 +23,13 @@ from torchtitan.components.data.dataset import SingleDatasetConfig
 from torchtitan.components.data.loader import GrainDataLoader
 from torchtitan.components.data.packing import ConcatThenSplitPackingConfig
 from torchtitan.components.data.sources import HuggingFaceStreamingSource
+from torchtitan.components.loss import CrossEntropyLoss
 from torchtitan.components.metrics import MetricsProcessor
 from torchtitan.components.validate import Validator
 from torchtitan.config.configs import ParallelismConfig
-from torchtitan.config.transform import (
-    ContextParallelTransform,
-    transform_model_config_,
-)
 from torchtitan.experiments.tpu import gmain, tpu_flags
 from torchtitan.experiments.tpu import train as tpu_train
+from torchtitan.experiments.tpu.components.loss import PallasCrossEntropyLoss
 from torchtitan.experiments.tpu.llama3.config_registry import (
     llama3_70b as tpu_llama3_70b,
 )
@@ -43,10 +41,6 @@ from torchtitan.experiments.tpu.llama3.infra.parallelize import (
 )
 from torchtitan.experiments.tpu.tpu_job_config import TPUTrainerConfig
 from torchtitan.hf_datasets.text_datasets import TextProcessor
-from torchtitan.models.common.attention import (
-    ScaledDotProductInnerAttention,
-    VarlenInnerAttention,
-)
 from torchtitan.models.llama3.config_registry import model_registry
 from torchtitan.tools.profiler import Profiler
 
@@ -72,6 +66,11 @@ _SPLASH_BLOCK_FIELDS = (
 # backward kernel at 2048-wide blocks (CompileTimeScopedVmemOom). 131072 matches
 # the upstream llama3_70b_scan recipe.
 _SCOPED_VMEM_FLAGS = {"xla_tpu_scoped_vmem_limit_kib": 131072}
+# Pre-construction LM-head override that upstream llama3_70b() pairs with
+# PallasCrossEntropyLoss.
+_FUSED_LOSS_OVERRIDE = (
+    "torchtitan.experiments.tpu.overrides.fused_loss.fused_loss_lm_head"
+)
 
 
 def _supports_tpu_topo_mesh() -> bool:
@@ -180,20 +179,48 @@ def _clamp_splash_blocks(splash_config: Any, seq_len: int) -> Any:
     return dataclasses.replace(splash_config, **updates) if updates else splash_config
 
 
-def _apply_tpu_context_parallel(model_config: Any) -> Any:
-    from torchtitan.experiments.tpu.distributed.cp_attention import (
-        KVAllGatherCPScaledDotProductInnerAttention,
-        KVAllGatherCPVarlenInnerAttention,
-    )
+def _override_target(entry: Any) -> str:
+    """``OverrideConfig.imports`` entries are a target or a ``(target, kwargs)`` pair."""
+    return entry if isinstance(entry, str) else entry[0]
 
-    cp_map = {
-        ScaledDotProductInnerAttention: KVAllGatherCPScaledDotProductInnerAttention,
-        VarlenInnerAttention: KVAllGatherCPVarlenInnerAttention,
-    }
-    return transform_model_config_(
-        model_config,
-        [ContextParallelTransform(inner_attention_map=cp_map)],
+
+def _select_loss(
+    base: TPUTrainerConfig, *, tp_degree: int, tokens_per_microbatch: int
+) -> tuple[Any, Any]:
+    """Keep upstream's fused Pallas loss only where it computes the right loss.
+
+    The fused loss and its LM-head override compute cross entropy over the local
+    vocab shard with no tensor-parallel reduction, and the Mosaic kernel needs
+    the per-rank token count to be a multiple of ``b_block_size``. Otherwise
+    fall back to ``CrossEntropyLoss`` and drop the override.
+    """
+    loss = base.loss
+    if not isinstance(loss, PallasCrossEntropyLoss.Config):
+        return loss, base.override
+    if tp_degree > 1:
+        reason = f"TENSOR_PARALLEL_SIZE={tp_degree} (no tensor-parallel reduction)"
+    elif loss.implementation == "mosaic_tpu" and (
+        tokens_per_microbatch % loss.b_block_size
+    ):
+        reason = (
+            f"{tokens_per_microbatch} tokens per microbatch is not a multiple of "
+            f"b_block_size={loss.b_block_size}"
+        )
+    else:
+        return loss, base.override
+    if common.global_rank() == 0:
+        common.emit_line(
+            f"WARNING: Using CrossEntropyLoss instead of the fused Pallas loss: {reason}."
+        )
+    override = dataclasses.replace(
+        base.override,
+        imports=[
+            entry
+            for entry in base.override.imports
+            if _override_target(entry) != _FUSED_LOSS_OVERRIDE
+        ],
     )
+    return CrossEntropyLoss.Config(), override
 
 
 def llama3_70b_tpu_gcsfs() -> TPUTrainerConfig:
@@ -230,17 +257,22 @@ def llama3_70b_tpu_gcsfs() -> TPUTrainerConfig:
         pp_size=common.env_int("PIPELINE_PARALLEL_SIZE", 1),
         base=base.parallelism,
     )
+    if parallelism.context_parallel_degree > 1:
+        raise ValueError(
+            "CONTEXT_PARALLEL_SIZE > 1 is not supported by the TPU recipe: "
+            "google-pytorch/torchtitan context-parallel attention is not wired up here."
+        )
 
     attn_backend = common.env_str("ATTN_BACKEND", "sdpa")
     model_spec = model_registry(flavor, seq_len=seq_len, attn_backend=attn_backend)
     model_spec.parallelize_fn = tpu_parallelize_llama
-    if parallelism.context_parallel_degree > 1:
-        model_spec = dataclasses.replace(
-            model_spec,
-            model=_apply_tpu_context_parallel(model_spec.model),
-        )
 
     tokens_per_microbatch = per_device_batch * model_spec.max_context_length
+    loss, override = _select_loss(
+        base,
+        tp_degree=parallelism.tensor_parallel_degree,
+        tokens_per_microbatch=tokens_per_microbatch,
+    )
     dp_degree = (
         parallelism.data_parallel_replicate_degree
         * parallelism.data_parallel_shard_degree
@@ -288,6 +320,8 @@ def llama3_70b_tpu_gcsfs() -> TPUTrainerConfig:
     kwargs.update(
         {
             "model_spec": model_spec,
+            "loss": loss,
+            "override": override,
             "parallelism": parallelism,
             "training": training,
             "lr_scheduler": lr_scheduler,

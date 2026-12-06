@@ -107,6 +107,40 @@ class TestTpuRecipe:
         assert cfg.splash_attention_kernel.sa_block_q == 512
         assert cfg.splash_attention_kernel.sa_block_kv == 512
 
+    def test_70b_keeps_fused_pallas_loss_by_default(self, tpu_recipe_env):
+        cfg = tt_tpu.llama3_70b_tpu_gcsfs()
+        assert isinstance(cfg.loss, tt_tpu.PallasCrossEntropyLoss.Config)
+        targets = [tt_tpu._override_target(e) for e in cfg.override.imports]
+        assert tt_tpu._FUSED_LOSS_OVERRIDE in targets
+
+    @pytest.mark.parametrize(
+        "env",
+        [
+            # 512 tokens per rank is not a multiple of the 1024-token loss block.
+            {"SEQ_LEN": "512"},
+            # The fused loss has no tensor-parallel reduction.
+            {
+                "TRAINING_STRATEGY": "model_parallel_sharded",
+                "TENSOR_PARALLEL_SIZE": "2",
+                "DATA_PARALLEL_SIZE": "16",
+            },
+        ],
+    )
+    def test_70b_falls_back_to_cross_entropy(self, tpu_recipe_env, env):
+        for key, value in env.items():
+            tpu_recipe_env.setenv(key, value)
+        cfg = tt_tpu.llama3_70b_tpu_gcsfs()
+        assert isinstance(cfg.loss, tt_tpu.CrossEntropyLoss.Config)
+        targets = [tt_tpu._override_target(e) for e in cfg.override.imports]
+        assert tt_tpu._FUSED_LOSS_OVERRIDE not in targets
+
+    def test_rejects_context_parallel(self, tpu_recipe_env):
+        tpu_recipe_env.setenv("TRAINING_STRATEGY", "model_parallel_sharded")
+        tpu_recipe_env.setenv("CONTEXT_PARALLEL_SIZE", "2")
+        tpu_recipe_env.setenv("DATA_PARALLEL_SIZE", "16")
+        with pytest.raises(ValueError, match="CONTEXT_PARALLEL_SIZE > 1"):
+            tt_tpu.llama3_70b_tpu_gcsfs()
+
     def test_debugmodel_flavor(self, tpu_recipe_env):
         tpu_recipe_env.setenv("TORCHTITAN_FLAVOR", "debugmodel")
         tpu_recipe_env.setenv("WORLD_SIZE", "8")
