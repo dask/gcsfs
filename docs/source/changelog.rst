@@ -142,9 +142,9 @@ Unreleased
   fetches) requests that generation, so a file that is overwritten while open
   keeps returning the version that was opened (on a bucket without object
   versioning, where the old generation is deleted, those reads fail instead of
-  mixing bytes from two versions). Reads from a file opened with an explicit
-  ``generation=`` or a ``#<generation>`` path also request that generation
-  instead of the latest version (#601).
+  mixing bytes from two versions). To find the current generation, ``open()``
+  looks the object up with one objects.get request instead of using the
+  listings cache, which can be stale (#601).
 
 2026.10.0
 ---------

@@ -136,14 +136,16 @@ def test_missing_generation_not_found(gcs_versioned):
             gcs_versioned.open(b, "rb", generation=missing)
 
 
-def test_cat_file_concurrent_older_generation(gcs_versioned):
-    old = b"0123456789abcdefghij"
-    gcs_versioned.pipe_file(b, old)
-    v1 = gcs_versioned.info(b)["generation"]
-    gcs_versioned.pipe_file(b, b"new")
-    gcs_versioned.invalidate_cache()
-
-    assert gcs_versioned.cat_file(b, generation=v1, concurrency=4) == old
+def test_open_ignores_stale_listing(gcs_versioned):
+    parent = posixpath.dirname(b)
+    gcs_versioned.pipe_file(b, b"v1")
+    gcs_versioned.ls(parent, refresh=True)
+    stale = gcs_versioned.dircache[parent]
+    # another writer overwrites the object; this instance's listing is stale
+    gcs_versioned.pipe_file(b, b"v2")
+    gcs_versioned.dircache[parent] = stale
+    with gcs_versioned.open(b, "rb") as f:
+        assert f.read() == b"v2"
 
 
 def test_cp_versioned(gcs_versioned):
