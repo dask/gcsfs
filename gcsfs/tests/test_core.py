@@ -5878,3 +5878,110 @@ def test_cat_file_negative_offsets_with_pinned_generation_differing_live_size(
             fs.cat_file(path, start=-4, concurrency=concurrency, generation="111")
             == v1[-4:]
         )
+
+
+@pytest.mark.asyncio
+async def test_info_and_dircache_consistent_for_coexisting_file_and_folder():
+    """Coexisting file `run/a` and folder `run/a/` return consistent info/isdir/mv
+    results regardless of whether nothing, ls(), or find() populated dircache (#1123).
+    """
+    from gcsfs.extended_gcsfs import ExtendedGcsFileSystem
+
+    fs = ExtendedGcsFileSystem(token="anon", skip_instance_cache=True)
+    run = "hns-bucket/repro"
+    path_a = f"{run}/a"
+    file_a = {
+        "bucket": "hns-bucket",
+        "name": path_a,
+        "size": 4,
+        "type": "file",
+        "generation": "1",
+    }
+    file_nested = {
+        "bucket": "hns-bucket",
+        "name": f"{path_a}/b/f",
+        "size": 1,
+        "type": "file",
+        "generation": "2",
+    }
+    dir_a = {
+        "bucket": "hns-bucket",
+        "name": path_a,
+        "size": 0,
+        "storageClass": "DIRECTORY",
+        "type": "directory",
+    }
+    dir_b = {
+        "bucket": "hns-bucket",
+        "name": f"{path_a}/b",
+        "size": 0,
+        "storageClass": "DIRECTORY",
+        "type": "directory",
+    }
+
+    # 1. Uncached _info/_isdir prefers the file object over the coexisting directory.
+    with (
+        mock.patch.object(fs, "_get_object", new=mock.AsyncMock(return_value=file_a)),
+        mock.patch.object(
+            fs, "_get_directory_info", new=mock.AsyncMock(return_value=dir_a)
+        ),
+    ):
+        assert (await fs._info(path_a))["type"] == "file"
+        assert await fs._isdir(path_a) is False
+
+    # 2. After _ls(run) caches [directory, file], _info/_isdir still returns the file.
+    fs.invalidate_cache()
+    with mock.patch.object(
+        fs,
+        "_do_list_objects",
+        new=mock.AsyncMock(return_value=([file_a], ["repro/a/"])),
+    ):
+        await fs._ls(run)
+        assert (await fs._info(path_a))["type"] == "file"
+        assert await fs._isdir(path_a) is False
+
+    # 3. After _get_dirs_and_update_cache (used by find()), both file and directory
+    #    entries are retained in dircache regardless of input order, and _info/_isdir
+    #    consistently resolves to the file.
+    for objs in (
+        [file_a, file_nested, dir_a, dir_b],
+        [file_nested, file_a, dir_a, dir_b],
+    ):
+        fs.invalidate_cache()
+        fs._get_dirs_and_update_cache(run, objs)
+        cached_types = {
+            e["type"] for e in fs.dircache[run] if e["name"].rstrip("/") == path_a
+        }
+        assert cached_types == {"file", "directory"}
+        assert (await fs._info(path_a))["type"] == "file"
+        assert await fs._isdir(path_a) is False
+
+    # 4. Directory-only path and directory-marker + pseudodir still resolve as directory.
+    fs.invalidate_cache()
+    fs.dircache[run] = [
+        {"name": f"{path_a}/", "size": 0, "type": "file"},
+        dir_a,
+    ]
+    assert (await fs._info(path_a))["type"] == "directory"
+    assert await fs._isdir(path_a) is True
+
+    # 5. ExtendedGcsFileSystem._mv routes consistently to object move (_mv_file) after ls().
+    fs.invalidate_cache()
+    with (
+        mock.patch.object(
+            fs,
+            "_do_list_objects",
+            new=mock.AsyncMock(return_value=([file_a], ["repro/a/"])),
+        ),
+        mock.patch.object(
+            fs, "_is_bucket_hns_enabled", new=mock.AsyncMock(return_value=True)
+        ),
+        mock.patch.object(fs, "_mv_file", new=mock.AsyncMock()) as mock_mv_file,
+        mock.patch.object(
+            fs, "_get_control_plane_client", new=mock.AsyncMock()
+        ) as mock_ctrl,
+    ):
+        await fs._ls(run)
+        await fs._mv(path_a, f"{run}/z")
+        mock_mv_file.assert_awaited_once_with(path_a, f"{run}/z")
+        mock_ctrl.assert_not_awaited()
