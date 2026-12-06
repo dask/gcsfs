@@ -18,18 +18,19 @@
 {{- with .Values.zone }}
 {{- $_ := set $nodeSelector "topology.kubernetes.io/zone" (toString .) -}}
 {{- end }}
+{{- $tpuPriority := and (eq $acc "tpu") (ne (toString .Values.tpu.priority) "") -}}
 
 apiVersion: jobset.x-k8s.io/v1alpha2
 kind: JobSet
 metadata:
   name: {{ .Release.Name | quote }}
   namespace: {{ .Release.Namespace | quote }}
-  {{- if or (eq $acc "tpu") .Values.kueueQueue }}
+  {{- if or $tpuPriority .Values.kueueQueue }}
   labels:
     {{- if .Values.kueueQueue }}
     kueue.x-k8s.io/queue-name: {{ .Values.kueueQueue | quote }}
     {{- end }}
-    {{- if eq $acc "tpu" }}
+    {{- if $tpuPriority }}
     kueue.x-k8s.io/priority-class: {{ .Values.tpu.priority | quote }}
     {{- end }}
   {{- end }}
@@ -73,7 +74,7 @@ spec:
             {{- if .Values.network.createHeadlessService }}
             subdomain: {{ .Release.Name | quote }}
             {{- end }}
-            {{- if eq $acc "tpu" }}
+            {{- if $tpuPriority }}
             # Match the Kueue priority label; otherwise the cluster default applies.
             priorityClassName: {{ .Values.tpu.priority | quote }}
             {{- else if $useDra }}

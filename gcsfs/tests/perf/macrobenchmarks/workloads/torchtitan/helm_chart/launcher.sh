@@ -19,7 +19,7 @@ def normalize(name):
 
 constraints_path, *pairs = sys.argv[1:]
 pins = {}
-for pkg in os.environ.get("PIN_PACKAGES", "torch torch-tpu libtpu jax jaxlib").split():
+for pkg in os.environ.get("PIN_PACKAGES", "torch torch-tpu libtpu").split():
     try:
         pins[normalize(pkg)] = f"{pkg}=={importlib.metadata.version(pkg)}"
     except importlib.metadata.PackageNotFoundError:
@@ -296,8 +296,10 @@ PY
       "${TORCHTITAN_CLONE_DIR}/requirements.txt" "${BASE_REQS_FILTERED}"
 
     echo "Installing google-pytorch/torchtitan TPU dependencies..."
-    # torch-tpu:0.3.0-rc1 bundles jax 0.11.2 with flax 0.12.9, whose nnx module
-    # fails under tokamax->qwix on removed jax.experimental.hijax.HiPrimitive.
+    # jax and jaxlib come from these requirements (tokamax needs jax>=0.12), while
+    # torch, torch_tpu and libtpu stay at the image's builds. The image's flax
+    # 0.12.9 nnx module fails under tokamax->qwix on the removed
+    # jax.experimental.hijax.HiPrimitive, so require a newer flax.
     pip install -r "${TPU_REQS_FILTERED}" "flax>=0.12.10"
     echo "Installing google-pytorch/torchtitan base dependencies..."
     pip install -r "${BASE_REQS_FILTERED}"

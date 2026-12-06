@@ -62,9 +62,11 @@ Choose a workload with the Cloud Build substitution `_WORKLOAD`.
 - **TPU (`accelerator=tpu`):** runs the latest `google-pytorch/torchtitan`
   `main` (`torchtitan/experiments/tpu`) via `python -m torchtitan_tpu_train`
   with recipe `torchtitan_tpu_train.llama3_70b_tpu_gcsfs`. Keeps the container's
-  pre-installed `torch`, `torch_tpu`, `libtpu`, `jax`, and `jaxlib` constrained
-  in a `--system-site-packages` venv (auto-skips cloning if the image already
-  bundles `torchtitan.experiments.tpu`), installs `gcsfs` last, and defaults to
+  pre-installed `torch`, `torch_tpu`, and `libtpu` constrained in a
+  `--system-site-packages` venv, installs `jax` and `jaxlib` from
+  `google-pytorch/torchtitan`'s TPU requirements (auto-skips cloning if the
+  image already bundles `torchtitan.experiments.tpu`), installs `gcsfs` last,
+  and defaults to
   `sdpa` (with SplashAttention on `70B`) and `fsdp_sharded` (SimpleFSDP,
   enabling `enable_tpu_topo_mesh` when `DeviceMesh` supports
   `preserve_rank_order` on `torch>=2.15`).
@@ -256,9 +258,12 @@ and never sets `workload.gpu`, so default Cloud Build runs are CPU only.
   - **TPU:** requests `tpu.chipsPerNode` (`google.com/tpu`, default 4 chips for
     `tpu7x-standard-4t`) with `workload.ranksPerNode` ranks per host (default 8,
     one TensorCore per rank). Requires `serviceAccount` (Workload Identity) and
-    a release name of at most 20 characters. Uses the digest-pinned
-    `torch-tpu:0.3.0-rc1` image by default (upgrading bundled `flax` to
-    `>=0.12.10` for `jax 0.11.2` compatibility). Full FP32 Llama 3.1 70B with
+    a release name of at most 20 characters. `tpu.priority` (default `low`) sets
+    both the Kueue priority label and `priorityClassName`, so the cluster needs
+    that PriorityClass. Set `tpu.priority=""` to leave both unset. Uses the
+    digest-pinned `torch-tpu:0.3.0-rc1` image by default, with `jax` and
+    `jaxlib` from the TorchTitan requirements and `flax>=0.12.10`. Full FP32
+    Llama 3.1 70B with
     AdamW requires at least 4 `tpu7x-standard-4t` nodes (`2x2x4`, 32
     TensorCores) because 2 nodes (`2x2x2`, 96 GiB per TensorCore) hits HBM OOM
     even with full activation checkpointing.

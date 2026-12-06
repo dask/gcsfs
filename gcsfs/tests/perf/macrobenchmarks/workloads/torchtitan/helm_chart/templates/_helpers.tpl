@@ -40,8 +40,8 @@
     {{- fail "network.gibVersion is only supported when accelerator=gpu" -}}
   {{- end -}}
   {{- $prio := toString .Values.tpu.priority -}}
-  {{- if not (has $prio (list "medium" "low" "very-low")) -}}
-    {{- fail (printf "tpu.priority must be one of medium, low, very-low (got %q)" $prio) -}}
+  {{- if and $prio (not (has $prio (list "medium" "low" "very-low"))) -}}
+    {{- fail (printf "tpu.priority must be empty or one of medium, low, very-low (got %q)" $prio) -}}
   {{- end -}}
   {{- $duration := int .Values.tpu.durationMinutes -}}
   {{- if or (lt $duration 1) (gt $duration 180) -}}

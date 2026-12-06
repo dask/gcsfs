@@ -232,6 +232,13 @@ class TestHelmChartRendering:
         assert "NCCL_DEBUG" not in env
         assert "TORCH_NIGHTLY_INDEX" not in env
 
+    def test_tpu_empty_priority_omits_priority_class(self):
+        resources = _render(*TPU_REQUIRED_SETS, "workload.nodes=1", "tpu.priority=")
+        jobset = next(r for r in resources if r.get("kind") == "JobSet")
+        labels = jobset["metadata"].get("labels") or {}
+        assert "kueue.x-k8s.io/priority-class" not in labels
+        assert "priorityClassName" not in _pod_spec(resources)
+
     def test_tpu_single_node_omits_gloo_ifname_and_anti_affinity(self):
         resources = _render(*TPU_REQUIRED_SETS, "workload.nodes=1")
         pod = _pod_spec(resources)
@@ -353,7 +360,7 @@ class TestHelmChartRendering:
             (
                 "tt-tpu",
                 (*TPU_REQUIRED_SETS, "tpu.priority=high"),
-                "tpu.priority must be one of",
+                "tpu.priority must be empty or one of",
             ),
             (
                 "tt-tpu",
