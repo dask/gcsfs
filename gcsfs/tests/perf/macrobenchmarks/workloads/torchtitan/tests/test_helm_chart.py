@@ -47,7 +47,11 @@ def _render_raw(
         str(HELM_CHART_DIR / "values_base.yaml"),
     ]
     for value in sets:
-        cmd += ["--set", value]
+        # "string:key=value" passes the value with --set-string.
+        if value.startswith("string:"):
+            cmd += ["--set-string", value.removeprefix("string:")]
+        else:
+            cmd += ["--set", value]
     return subprocess.run(cmd, capture_output=True, text=True)
 
 
@@ -105,13 +109,12 @@ class TestHelmChartRendering:
         assert jobset["metadata"]["labels"]["kueue.x-k8s.io/queue-name"] == "gpu-queue"
         replicated = jobset["spec"]["replicatedJobs"][0]["template"]["spec"]
         assert replicated["parallelism"] == 2
-        assert (
-            replicated["template"]["metadata"]["annotations"][
-                "kueue.x-k8s.io/podset-preferred-topology"
-            ]
-            == "kubernetes.io/hostname"
+        # Two pods on separate hosts: no Kueue hint to pack them on one host.
+        assert "kueue.x-k8s.io/podset-preferred-topology" not in (
+            replicated["template"]["metadata"]["annotations"]
         )
         pod = _pod_spec(resources)
+        assert pod["affinity"]["podAntiAffinity"]
         assert not pod.get("hostNetwork")
         assert not pod.get("initContainers")
         assert pod["resourceClaims"] == [
@@ -172,13 +175,45 @@ class TestHelmChartRendering:
         assert env["ATTN_BACKEND"] == "varlen"
         assert env["TRAINING_STRATEGY"] == "fsdp_sharded"
 
-    @pytest.mark.parametrize(("value", "expected"), [("14400", 14400), ("0", None)])
-    def test_active_deadline_is_optional(self, value, expected):
-        jobset = next(
-            r
-            for r in _render(f"activeDeadlineSeconds={value}")
-            if r.get("kind") == "JobSet"
+    @pytest.mark.parametrize(
+        ("sets", "annotated"),
+        [
+            (("workload.nodes=1",), True),
+            (("workload.nodes=2", "workload.singlePodPerNode=false"), True),
+            (("workload.nodes=2",), False),
+        ],
+    )
+    def test_kueue_hostname_hint_only_without_anti_affinity(self, sets, annotated):
+        resources = _render("kueueQueue=gpu-queue", *sets)
+        jobset = next(r for r in resources if r.get("kind") == "JobSet")
+        template = jobset["spec"]["replicatedJobs"][0]["template"]["spec"]["template"]
+        hinted = "kueue.x-k8s.io/podset-preferred-topology" in (
+            template["metadata"]["annotations"]
         )
+        assert hinted is annotated
+        assert ("affinity" in template["spec"]) is not annotated
+
+    def test_zone_merges_with_node_selector(self):
+        pod = _pod_spec(_render("zone=europe-west1-b", "nodeSelector.pool=a3-ultra"))
+        assert pod["nodeSelector"] == {
+            "pool": "a3-ultra",
+            "topology.kubernetes.io/zone": "europe-west1-b",
+        }
+
+    @pytest.mark.parametrize(
+        ("value", "expected"),
+        [
+            ("14400", 14400),
+            ("0", None),
+            ("string:activeDeadlineSeconds=0", None),
+            ("string:activeDeadlineSeconds=", None),
+        ],
+    )
+    def test_active_deadline_is_optional(self, value, expected):
+        setting = (
+            value if value.startswith("string:") else f"activeDeadlineSeconds={value}"
+        )
+        jobset = next(r for r in _render(setting) if r.get("kind") == "JobSet")
         job_spec = jobset["spec"]["replicatedJobs"][0]["template"]["spec"]
         assert job_spec.get("activeDeadlineSeconds") == expected
 
@@ -189,6 +224,19 @@ class TestHelmChartRendering:
                 "tt-llama70b",
                 ("network.gibVersion=gcr.io/x/gib:v1",),
                 "cannot both be set",
+            ),
+            (
+                "tt-llama70b",
+                ("network.hostNetwork=true",),
+                "cannot claim the DRA RDMA devices",
+            ),
+            (
+                "tt-llama70b",
+                (
+                    "zone=europe-west1-b",
+                    "nodeSelector.topology\\.kubernetes\\.io/zone=europe-west1-c",
+                ),
+                "conflicts with nodeSelector",
             ),
         ],
     )

@@ -4,7 +4,12 @@
 {{- $worldSize := mul $nodes $ranksPerNode -}}
 {{- $useDra := ne (toString .Values.gpu.rdmaClaimTemplate) "" -}}
 {{- $useGib := ne (toString .Values.network.gibVersion) "" -}}
-{{- $hasNodeSelector := or (ne (toString .Values.zone) "") (gt (len .Values.nodeSelector) 0) -}}
+{{- $spreadPods := and .Values.workload.singlePodPerNode (gt $nodes 1) -}}
+{{- $deadline := int (.Values.activeDeadlineSeconds | default 0) -}}
+{{- $nodeSelector := deepCopy (.Values.nodeSelector | default dict) -}}
+{{- with .Values.zone }}
+{{- $_ := set $nodeSelector "topology.kubernetes.io/zone" (toString .) -}}
+{{- end }}
 
 apiVersion: jobset.x-k8s.io/v1alpha2
 kind: JobSet
@@ -29,15 +34,16 @@ spec:
         completions: {{ $nodes }}
         backoffLimit: 0
         completionMode: Indexed
-        {{- with .Values.activeDeadlineSeconds }}
-        activeDeadlineSeconds: {{ int . }}
+        {{- if gt $deadline 0 }}
+        activeDeadlineSeconds: {{ $deadline }}
         {{- end }}
         ttlSecondsAfterFinished: 43200
         template:
           metadata:
             annotations:
               kubectl.kubernetes.io/default-container: workload
-              {{- if .Values.kueueQueue }}
+              {{- /* Packing on one host would contradict the one-pod-per-host anti-affinity below. */}}
+              {{- if and .Values.kueueQueue (not $spreadPods) }}
               kueue.x-k8s.io/podset-preferred-topology: kubernetes.io/hostname
               {{- end }}
           spec:
@@ -60,16 +66,11 @@ spec:
             {{- end }}
             restartPolicy: Never
             terminationGracePeriodSeconds: 120
-            {{- if $hasNodeSelector }}
+            {{- if $nodeSelector }}
             nodeSelector:
-              {{- if .Values.zone }}
-              topology.kubernetes.io/zone: {{ .Values.zone | quote }}
-              {{- end }}
-              {{- if .Values.nodeSelector }}
-{{ toYaml .Values.nodeSelector | indent 14 }}
-              {{- end }}
+              {{- toYaml $nodeSelector | nindent 14 }}
             {{- end }}
-            {{- if and .Values.workload.singlePodPerNode (gt $nodes 1) }}
+            {{- if $spreadPods }}
             affinity:
               podAntiAffinity:
                 requiredDuringSchedulingIgnoredDuringExecution:
