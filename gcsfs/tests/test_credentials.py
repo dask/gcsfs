@@ -442,3 +442,33 @@ def test_unmatched_cache_filesystem_reads_anonymously(
     )
     assert fs.credentials.method == "anon"
     assert fs.cat_file(path) == b"public emulator content"
+
+
+def test_connect_auto_cache_miss_falls_through_to_cloud(monkeypatch):
+    monkeypatch.delenv("NO_GCE_CHECK", raising=False)
+    monkeypatch.setattr(
+        GoogleCredentials, "tokens", {("other-project", "read_only"): Mock()}
+    )
+    cloud_cred = Mock()
+
+    def _fake_cloud(self):
+        self.credentials = cloud_cred
+
+    with (
+        patch.object(
+            GoogleCredentials,
+            "_connect_google_default",
+            side_effect=ValueError("no default"),
+        ),
+        patch.object(
+            GoogleCredentials,
+            "_connect_cloud",
+            autospec=True,
+            side_effect=_fake_cloud,
+        ) as mock_cloud,
+    ):
+        creds = GoogleCredentials(project="p1", access="read_only", token=None)
+
+    mock_cloud.assert_called_once()
+    assert creds.method == "cloud"
+    assert creds.credentials is cloud_cred

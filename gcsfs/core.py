@@ -355,7 +355,9 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
     - ``token='google_default'``, your default gcloud credentials will be used,
       which are typically established by doing ``gcloud login`` in a terminal.
     - ``token='cache'``, credentials from previously successful gcsfs
-      authentication will be used (use this after "browser" auth succeeded)
+      authentication will be used (use this after "browser" auth succeeded);
+      raises ``ValueError`` if no cached token matches ``project`` and
+      ``access``.
     - ``token='anon'``, no authentication is performed, and you can only
       access data which is accessible to allUsers (in this case, the project and
       access level parameters are meaningless)
@@ -2670,21 +2672,35 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
         -------
         URL : str
             The signed URL
+
+        Raises
+        ------
+        ValueError
+            If the filesystem has anonymous credentials and neither explicit
+            signing ``credentials`` nor both ``service_account_email`` and
+            ``access_token`` are provided.
         """
         from google.auth.credentials import AnonymousCredentials, Signing
         from google.cloud import storage
 
+        for key in ("credentials", "service_account_email", "access_token"):
+            if key in kwargs and kwargs[key] is None:
+                kwargs.pop(key)
+
         credentials = self.credentials.credentials
-        signing_credentials = (
-            kwargs["credentials"] if "credentials" in kwargs else credentials
+        has_explicit_sign_blob = bool(
+            kwargs.get("service_account_email") and kwargs.get("access_token")
         )
-        if signing_credentials is None or isinstance(
-            signing_credentials, AnonymousCredentials
+        signing_credentials = kwargs.get("credentials") or credentials
+        if not has_explicit_sign_blob and (
+            signing_credentials is None
+            or isinstance(signing_credentials, AnonymousCredentials)
         ):
             raise ValueError(
                 "Cannot sign URL without signing credentials; "
-                "initialize GCSFileSystem with credentials or pass explicit "
-                "`credentials=`."
+                "initialize GCSFileSystem with credentials, pass explicit "
+                "`credentials=`, or pass both `service_account_email` and "
+                "`access_token`."
             )
 
         if (

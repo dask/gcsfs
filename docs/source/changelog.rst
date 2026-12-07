@@ -7,6 +7,10 @@ releasing in step with fsspec.
 Unreleased
 ----------
 
+* ``GCSFileSystem.sign()`` no longer falls back to Application Default
+  Credentials when the filesystem uses anonymous credentials; it raises
+  ``ValueError`` unless explicit signing ``credentials`` or both
+  ``service_account_email`` and ``access_token`` are provided (#1192).
 * ``get()`` / ``get_file()`` on Zonal and RCU buckets now honours ``consistency``
   (``"size"``, ``"md5"`` or ``"crc32c"``, from the call or the filesystem default)
   on single-stream gRPC downloads. A hash mismatch raises ``ChecksumError`` and
