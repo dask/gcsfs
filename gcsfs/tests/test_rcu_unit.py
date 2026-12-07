@@ -408,6 +408,112 @@ async def test_rcu_http_writes_keep_upload_params_by_default(default_fs, caplog)
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("layout", [layouts.STANDARD_RCU, layouts.HIERARCHICAL_RCU])
+async def test_rcu_default_http_initiate_open_pipe_and_put_forward_kms_key_name(
+    default_fs, layout, tmp_path
+):
+    """Without rcu_rapid_write, initiate_upload, open('wb'), _pipe_file, and _put_file
+    all forward kmsKeyName over HTTP."""
+    fs, init_aaow = default_fs
+    fs._storage_layout_cache[BUCKET] = layout
+    lpath = tmp_path / "data"
+    lpath.write_bytes(b"data")
+
+    with (
+        mock.patch.object(
+            fs,
+            "_call",
+            new_callable=mock.AsyncMock,
+            side_effect=_fake_http_call,
+        ) as http_call,
+        mock.patch.object(
+            fs, "call", return_value=({}, '{"generation": "1"}')
+        ) as http_upload,
+    ):
+        await initiate_upload(fs, BUCKET, "key", kms_key_name="kms-key")
+        assert http_call.await_args.kwargs["kmsKeyName"] == "kms-key"
+
+        http_call.reset_mock()
+        with fs.open(PATH, "wb", kms_key_name="kms-key") as f:
+            f.write(b"data")
+        # call_args holds a memoryview of the upload buffer.
+        http_upload.reset_mock()
+        assert type(f) is core.GCSFile
+        assert http_call.await_args.kwargs["kmsKeyName"] == "kms-key"
+
+        http_call.reset_mock()
+        await fs._pipe_file(PATH, b"data", kms_key_name="kms-key")
+        assert http_call.await_args.kwargs["kmsKeyName"] == "kms-key"
+
+        http_call.reset_mock()
+        await fs._put_file(str(lpath), PATH, kms_key_name="kms-key")
+        assert http_call.await_args.kwargs["kmsKeyName"] == "kms-key"
+
+    init_aaow.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "preconditions", [None, object()], ids=["no_preconditions", "with_preconditions"]
+)
+@pytest.mark.parametrize("layout", [layouts.STANDARD_RCU, layouts.HIERARCHICAL_RCU])
+@pytest.mark.parametrize(
+    "entry_point",
+    [
+        "open_wb",
+        "open_ab",
+        "open_xb",
+        "initiate_upload",
+        "simple_upload",
+        "core.initiate_upload",
+        "core.simple_upload",
+        "pipe_file",
+        "put_file",
+        "direct_init_aaow",
+    ],
+)
+async def test_rcu_rapid_write_rejects_kms_key_name_before_init_aaow(
+    rcu_fs, preconditions, layout, entry_point, tmp_path
+):
+    """With rcu_rapid_write=True, kms_key_name raises NotImplementedError before opening
+    AAOW regardless of whether Preconditions is available."""
+    fs, init_aaow = rcu_fs
+    fs._storage_layout_cache[BUCKET] = layout
+    lpath = tmp_path / "data"
+    lpath.write_bytes(b"data")
+
+    with (
+        mock.patch("gcsfs.zb_hns_utils.Preconditions", preconditions),
+        pytest.raises(
+            NotImplementedError,
+            match=(
+                "kms_key_name is not supported for gRPC RAPID uploads to RCU buckets; "
+                "use rcu_rapid_write=False to write with kms_key_name over HTTP."
+            ),
+        ),
+    ):
+        if entry_point.startswith("open_"):
+            mode = entry_point.removeprefix("open_")
+            fs.open(PATH, mode, kms_key_name="kms-key")
+        elif entry_point == "initiate_upload":
+            await initiate_upload(fs, BUCKET, "key", kms_key_name="kms-key")
+        elif entry_point == "simple_upload":
+            await simple_upload(fs, BUCKET, "key", b"data", kms_key_name="kms-key")
+        elif entry_point == "core.initiate_upload":
+            await core.initiate_upload(fs, BUCKET, "key", kms_key_name="kms-key")
+        elif entry_point == "core.simple_upload":
+            await core.simple_upload(fs, BUCKET, "key", b"data", kms_key_name="kms-key")
+        elif entry_point == "pipe_file":
+            await fs._pipe_file(PATH, b"data", kms_key_name="kms-key")
+        elif entry_point == "put_file":
+            await fs._put_file(str(lpath), PATH, kms_key_name="kms-key")
+        else:
+            await fs._init_aaow(BUCKET, "key", kms_key_name="kms-key")
+
+    init_aaow.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "cached, fresh",
     [
@@ -466,6 +572,34 @@ async def test_init_aaow_rcu_open_failure_lookup_unknown_reraises(rcu_fs, open_e
     assert excinfo.value is open_error
     assert fs._storage_layout_cache[BUCKET] == layouts.STANDARD_RCU
     fs._get_bucket_layout.assert_awaited_once_with(BUCKET)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "lookup_error, still_cached",
+    [
+        # A transient failure says nothing about the layout: keep it.
+        (api_exceptions.RetryError("budget exhausted", cause=None), True),
+        # The bucket is gone: like _lookup_bucket_layout, don't keep its layout.
+        (api_exceptions.NotFound("bucket gone"), False),
+    ],
+)
+async def test_init_aaow_rcu_refresh_lookup_error_keeps_open_error(
+    rcu_fs, open_error, lookup_error, still_cached
+):
+    """A re-check lookup that raises surfaces the original open error,
+    without the lookup error attached as its context."""
+    fs, init_aaow = rcu_fs
+    fs._storage_layout_cache[BUCKET] = layouts.STANDARD_RCU
+    init_aaow.side_effect = open_error
+    fs._get_bucket_layout.side_effect = lookup_error
+
+    with pytest.raises(type(open_error)) as excinfo:
+        await fs._init_aaow(BUCKET, "key")
+
+    assert excinfo.value is open_error
+    assert excinfo.value.__context__ is None
+    assert (BUCKET in fs._storage_layout_cache) is still_cached
 
 
 @pytest.mark.asyncio
@@ -545,6 +679,42 @@ async def test_init_aaow_rcu_failure_reuses_layout_refreshed_by_another_writer(
 
     assert excinfo.value.__cause__ is open_error
     fs._get_bucket_layout.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "fresh, raises_disabled",
+    [(layouts.STANDARD, True), (layouts.STANDARD_RCU, False)],
+)
+async def test_init_aaow_rcu_failure_rechecks_after_fallback(
+    rcu_fs, open_error, fresh, raises_disabled
+):
+    """A fallback recorded while an RCU open is in flight is not an answer:
+    re-check and store whatever real layout GCS reports, RCU included."""
+    fs, init_aaow = rcu_fs
+    fs._storage_layout_cache[BUCKET] = layouts.STANDARD_RCU
+    fs._get_bucket_layout.return_value = fresh
+
+    def fall_back_then_fail(*args, **kwargs):
+        # Another lookup fell back (e.g. after invalidate_storage_layout_cache())
+        # while this open was in flight.
+        fs._storage_layout_cache.pop(BUCKET, None)
+        fs._remember_fallback(BUCKET)
+        raise open_error
+
+    init_aaow.side_effect = fall_back_then_fail
+
+    if raises_disabled:
+        with pytest.raises(RapidCacheUltraDisabledError) as excinfo:
+            await fs._init_aaow(BUCKET, "key")
+        assert excinfo.value.__cause__ is open_error
+    else:
+        with pytest.raises(type(open_error)) as excinfo:
+            await fs._init_aaow(BUCKET, "key")
+        assert excinfo.value is open_error
+    assert fs._storage_layout_cache[BUCKET] == fresh
+    assert BUCKET not in fs._storage_layout_fallbacks
+    fs._get_bucket_layout.assert_awaited_once_with(BUCKET)
 
 
 @pytest.mark.asyncio

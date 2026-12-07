@@ -8,7 +8,7 @@ source "$(dirname "$0")/lib.sh"
 trap 'record_failure run-workload' ERR
 skip_if_failed
 source "${BUILD_VARS_FILE}"
-curl -fsSL https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 | bash
+install_helm
 gcloud container clusters get-credentials "$CLUSTER_NAME" --zone="${CLUSTER_LOCATION:-${_ZONE}}" --project="${PROJECT_ID}"
 CHART="gcsfs/tests/perf/macrobenchmarks/workloads/${_WORKLOAD}/helm_chart"
 # Restore precedence: an external checkpoint wins; otherwise, when seeding is on,
@@ -23,8 +23,18 @@ echo "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "${WORKSPACE_DIR}/start_time.txt"
 # checkpoint writes stay RAPID, while *_rcu_warm and *_rcu_cold write STANDARD
 # over HTTP by default.
 shared_workload_helm_args
+# Parallel upload is set on the measured run only, so both arms restore the same
+# seed checkpoint. Zonal writes use parallel upload only when finalized.
+PARALLEL_UPLOAD_ARGS=()
+if [ -n "${_PARALLEL_UPLOAD:-}" ]; then
+  PARALLEL_UPLOAD_ARGS+=(--set-string gcsfs.parallelUpload="${_PARALLEL_UPLOAD}")
+  if [ "${_PARALLEL_UPLOAD}" = "true" ] && [ "${_BUCKET_TYPE}" = "zonal" ]; then
+    PARALLEL_UPLOAD_ARGS+=(--set gcsfs.finalizeOnClose=true)
+  fi
+fi
 helm install "$RUN_ID" "$CHART" -f "$CHART/values_base.yaml" \
   "${SHARED_HELM_ARGS[@]}" \
+  "${PARALLEL_UPLOAD_ARGS[@]}" \
   --set gcsfs.ckptWritePath="gs://$CHECKPOINT_BUCKET/checkpoints" \
   --set-string gcsfs.ckptLoadPath="${EFFECTIVE_LOAD_PATH}" \
   --set workload.steps="${_STEPS}" \
@@ -32,7 +42,8 @@ helm install "$RUN_ID" "$CHART" -f "$CHART/values_base.yaml" \
   --set workload.ckptToKeep="${_CKPT_TO_KEEP}" \
   --set workload.perDeviceBatch="${_PER_DEVICE_BATCH}" \
   --set workload.gradAccum="${_GRAD_ACCUM}" \
-  --set workload.simulatedStepComputeSeconds="${_SIMULATED_STEP_COMPUTE_SECONDS}"
+  --set workload.simulatedStepComputeSeconds="${_SIMULATED_STEP_COMPUTE_SECONDS}" \
+  --set-string workload.scenario="${_SCENARIO:-}"
 if ! wait_for_jobset "$RUN_ID" run-workload; then
   exit 1
 fi

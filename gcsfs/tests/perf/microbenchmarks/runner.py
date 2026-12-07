@@ -7,6 +7,7 @@ import os
 from concurrent.futures import ThreadPoolExecutor
 
 from gcsfs.tests.perf.microbenchmarks.conftest import (
+    parallel_upload_kwargs,
     publish_benchmark_extra_info,
     publish_fixed_duration_benchmark_extra_info,
     publish_multi_process_benchmark_extra_info,
@@ -245,18 +246,6 @@ def run_multi_threaded_fixed_duration(
     benchmark.pedantic(lambda: None, rounds=1, iterations=1, warmup_rounds=0)
 
 
-def _multiprocess_worker_wrapper(worker_target, args):
-    """Wrapper to apply emulator mock inside spawned child processes."""
-    from gcsfs.tests.utils import _patch_get_bucket_layout_for_emulator
-
-    patch = _patch_get_bucket_layout_for_emulator()
-    if patch:
-        with patch:
-            worker_target(*args)
-    else:
-        worker_target(*args)
-
-
 def run_multi_process(
     benchmark,
     monitor_cls,
@@ -289,6 +278,7 @@ def run_multi_process(
     gcs_kwargs = {
         **(gcs_kwargs or {}),
         **rcu_rapid_write_kwargs(getattr(params, "bucket_type", None)),
+        **parallel_upload_kwargs(params),
     }
     worker_gcs_instances = [
         extended_gcs_factory(**gcs_kwargs) for _ in range(params.processes)
@@ -328,8 +318,8 @@ def run_multi_process(
                             worker_gcs_instances[i], i, process_data_shared
                         )
                     p = ctx.Process(
-                        target=_multiprocess_worker_wrapper,
-                        args=(worker_target, p_args),
+                        target=worker_target,
+                        args=p_args,
                     )
                     processes.append(p)
                     p.start()

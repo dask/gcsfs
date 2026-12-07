@@ -9,4 +9,5 @@ from gcsfs.tests.perf.subsystembenchmarks.checkpointing.configurator import (
 class PLCheckpointParameters(CheckpointParameters):
     """Parameters for a PyTorch Lightning checkpoint save benchmark case."""
 
-    pass
+    # Lightning has no TorchTPU strategy (limitations.md); placement skips these.
+    UNSUPPORTED_DEVICES = ("tpu",)

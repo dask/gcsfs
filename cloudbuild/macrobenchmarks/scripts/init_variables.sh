@@ -10,15 +10,37 @@ SAFE_BRANCH=$(echo -n "${BRANCH_NAME:-unknown}" | tr -c 'a-zA-Z0-9_.-' '-')
 if [ "${SAFE_BRANCH}" = "unknown" ]; then
   echo "ERROR: BRANCH_NAME unset."; exit 1
 fi
-if [ -z "${_INFRA_PREFIX}" ] || [ -z "${_ZONE}" ] || [ -z "${_GKE_SERVICE_ACCOUNT}" ] || [ -z "${_DATASET_PATH}" ] || [ -z "${_REQUIREMENTS}" ]; then
-  echo "ERROR: required substitution missing (_INFRA_PREFIX,_ZONE,_GKE_SERVICE_ACCOUNT,_DATASET_PATH,_REQUIREMENTS)."; exit 1
+if [ -z "${_INFRA_PREFIX}" ] || [ -z "${_ZONE}" ] || [ -z "${_GKE_SERVICE_ACCOUNT}" ] || [ -z "${_REQUIREMENTS}" ]; then
+  echo "ERROR: required substitution missing (_INFRA_PREFIX,_ZONE,_GKE_SERVICE_ACCOUNT,_REQUIREMENTS)."; exit 1
 fi
 # Reject an unknown workload before provisioning anything (lib.sh defaults
 # _WORKLOAD and normalizes legacy hf-pytorch-lightning-cpu to
 # hf-datasets-pytorch-lightning).
 case "${_WORKLOAD}" in
-  hf-datasets-pytorch-lightning|ray-data-ray-train-pytorch) ;;
-  *) echo "ERROR: _WORKLOAD must be hf-datasets-pytorch-lightning or ray-data-ray-train-pytorch (got '${_WORKLOAD}')."; exit 1 ;;
+  hf-datasets-pytorch-lightning|ray-data-ray-train-pytorch)
+    if [ -z "${_DATASET_PATH}" ]; then
+      echo "ERROR: _DATASET_PATH is required for ${_WORKLOAD}."; exit 1
+    fi
+    ;;
+  adk-agent)
+    # The ADK workload reads no dataset and restores no checkpoint: it writes
+    # artifacts to the per-run checkpoint bucket and reads them back.
+    case "${_SCENARIO}" in
+      iterative-workspace|genmedia-pipeline|hitl-handoff) ;;
+      *) echo "ERROR: _SCENARIO must be iterative-workspace, genmedia-pipeline or hitl-handoff (got '${_SCENARIO}')."; exit 1 ;;
+    esac
+    if [ "${_SEED_CHECKPOINT}" != "false" ] || [ -n "${_CHECKPOINT_LOAD_PATH}" ]; then
+      echo "ERROR: _WORKLOAD=adk-agent needs _SEED_CHECKPOINT=false and an empty _CHECKPOINT_LOAD_PATH."; exit 1
+    fi
+    # One pod: every pod would run the same scenario on the same paths.
+    if [ "${_NODES}" != "1" ]; then
+      echo "ERROR: _WORKLOAD=adk-agent needs _NODES=1 (got '${_NODES}')."; exit 1
+    fi
+    if ! [[ "${_BUCKET_TYPE}" =~ ^(regional|zonal|hns)$ ]]; then
+      echo "ERROR: _WORKLOAD=adk-agent supports _BUCKET_TYPE regional, zonal or hns (got '${_BUCKET_TYPE}')."; exit 1
+    fi
+    ;;
+  *) echo "ERROR: _WORKLOAD must be hf-datasets-pytorch-lightning, ray-data-ray-train-pytorch or adk-agent (got '${_WORKLOAD}')."; exit 1 ;;
 esac
 # Validate config before provisioning anything: an unsupported _BUCKET_TYPE
 # silently skips checkpoint-bucket creation, and a non-positive _CHECKPOINT_INTERVAL
@@ -41,6 +63,21 @@ case "${_TRAINING_STRATEGY:-ddp}" in
   model_parallel_sharded|model_parallel_full) ;;
   *) echo "ERROR: _TRAINING_STRATEGY must be ddp, fsdp_sharded, fsdp_full, or a model_parallel_* value (got '${_TRAINING_STRATEGY}')."; exit 1 ;;
 esac
+case "${_PARALLEL_UPLOAD:-}" in
+  "") ;;
+  true|false)
+    if [ "${_WORKLOAD}" != "hf-datasets-pytorch-lightning" ]; then
+      echo "ERROR: _PARALLEL_UPLOAD needs _WORKLOAD=hf-datasets-pytorch-lightning (got '${_WORKLOAD}')."; exit 1
+    fi
+    if [ "${_PARALLEL_UPLOAD}" = "true" ]; then
+      case "${_TRAINING_STRATEGY:-ddp}" in
+        ddp|fsdp_full|model_parallel_full) ;;
+        *) echo "ERROR: _PARALLEL_UPLOAD=true needs _TRAINING_STRATEGY ddp, fsdp_full or model_parallel_full (got '${_TRAINING_STRATEGY}')."; exit 1 ;;
+      esac
+    fi
+    ;;
+  *) echo "ERROR: _PARALLEL_UPLOAD must be true, false or empty (got '${_PARALLEL_UPLOAD}')."; exit 1 ;;
+esac
 # Reject an unknown seed-checkpoint toggle before provisioning anything.
 case "${_SEED_CHECKPOINT:-true}" in
   true|false) ;;
@@ -50,6 +87,13 @@ esac
 case "${_ENABLE_TIER1_NETWORKING:-true}" in
   true|false) ;;
   *) echo "ERROR: _ENABLE_TIER1_NETWORKING must be true|false (got '${_ENABLE_TIER1_NETWORKING}')."; exit 1 ;;
+esac
+# Reject an unknown run source before provisioning anything; default to manual
+# (fail-closed) so ad-hoc runs never land in the scheduled BigQuery dataset.
+RUN_SOURCE="${_RUN_SOURCE:-manual}"
+case "${RUN_SOURCE}" in
+  manual|scheduled) ;;
+  *) echo "ERROR: _RUN_SOURCE must be manual|scheduled (got '${_RUN_SOURCE}')."; exit 1 ;;
 esac
 # An external checkpoint, if supplied, takes precedence and the seed step
 # no-ops; note it so a run that set both does not look mis-wired.
@@ -132,7 +176,9 @@ validate_bucket() {
   esac
   echo "OK: $KIND bucket gs://$BUCKET matches ${_BUCKET_TYPE} in $LOC."
 }
-validate_bucket "${_DATASET_PATH}" dataset
+if [ "${_WORKLOAD}" != "adk-agent" ]; then
+  validate_bucket "${_DATASET_PATH}" dataset
+fi
 if [ -n "${_CHECKPOINT_LOAD_PATH}" ]; then validate_bucket "${_CHECKPOINT_LOAD_PATH}" checkpoint-load; fi
 
 
@@ -148,8 +194,11 @@ echo "export CLUSTER_NAME=${_INFRA_PREFIX}-gke-${SHORT_BUILD_ID}" >> "${BUILD_VA
 echo "export NETWORK_NAME=${_INFRA_PREFIX}-net-${SHORT_BUILD_ID}" >> "${BUILD_VARS_FILE}"
 echo "export SUBNET_NAME=${_INFRA_PREFIX}-subnet-${SHORT_BUILD_ID}" >> "${BUILD_VARS_FILE}"
 echo "export CHECKPOINT_BUCKET=${_INFRA_PREFIX}-macrobench-checkpoint-${SHORT_BUILD_ID}" >> "${BUILD_VARS_FILE}"
-echo "export DATASET_BUCKET=${_INFRA_PREFIX}-macrobench-dataset-${SHORT_BUILD_ID}" >> "${BUILD_VARS_FILE}"
+if [ -n "${_DATASET_PATH:-}" ]; then
+  echo "export DATASET_BUCKET=${_INFRA_PREFIX}-macrobench-dataset-${SHORT_BUILD_ID}" >> "${BUILD_VARS_FILE}"
+fi
 echo "export RESULTS_BUCKET=${_INFRA_PREFIX}-macrobench-results" >> "${BUILD_VARS_FILE}"
 echo "export REGION=${REGION}" >> "${BUILD_VARS_FILE}"
 echo "export TORCH_DISTRIBUTED_TIMEOUT_SECONDS=${_TORCH_DISTRIBUTED_TIMEOUT_SECONDS:-900}" >> "${BUILD_VARS_FILE}"
 echo "export WORKLOAD_TIMEOUT_SECONDS=${_WORKLOAD_TIMEOUT_SECONDS:-14400}" >> "${BUILD_VARS_FILE}"
+echo "export RUN_SOURCE=${RUN_SOURCE}" >> "${BUILD_VARS_FILE}"

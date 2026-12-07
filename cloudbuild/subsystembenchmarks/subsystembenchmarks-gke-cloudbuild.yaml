@@ -1,0 +1,221 @@
+# GPU/TPU subsystem benchmarks on a shared GKE cluster (A3 Ultra or tpu7x).
+# The CPU pipeline is subsystembenchmarks-cloudbuild.yaml; this one lets a run
+# queue in Kueue for many hours, so its timeout is Cloud Build's maximum.
+substitutions:
+  _ZONE: ""  # bucket/cache zone; must be in the cluster's region
+  _INFRA_PREFIX: ""
+  _GROUP: "dataloading/huggingface_datasets"
+  _BUCKET_TYPE: "regional"  # regional | zonal | hns | rapid_cache_cold | rapid_cache_warm | {standard,hns}_rcu_{z,warm,cold}
+  _REQUIREMENTS: ""
+  _SWEEP_AXES: ""
+  _FILTER: ""
+  _MODEL_ID: ""
+  _ACCELERATOR: ""  # gpu | tpu (required)
+  _GKE_CLUSTER: ""  # required
+  _GKE_CLUSTER_PROJECT: ""  # required
+  _GKE_CLUSTER_LOCATION: ""  # cluster region/zone for get-credentials; required
+  _GKE_DNS_ENDPOINT: "false"  # true | false (opt in for clusters reached via their DNS endpoint)
+  _GKE_NAMESPACE: "default"  # target Kubernetes namespace
+  _GKE_QUEUE: ""  # Kueue LocalQueue label; required for gpu
+  _GKE_SERVICE_ACCOUNT: ""  # Kubernetes service account for the pods; required for tpu, gpu defaults to "default"
+  _TPU_PRIORITY: "low"  # medium | low | very-low
+  _TPU_DURATION: "180"  # declared-duration-minutes (1-180), at most the namespace's limit
+  _TPU_PLACEMENT_POLICY: ""  # optional placement policy for multi-node TPU releases
+  _MAX_CASES_PER_RELEASE: ""  # optional max cases per release on GPU or TPU (exact case IDs)
+  _GCSFS_REPO: "https://github.com/fsspec/gcsfs.git"  # repo cloned by GKE pods at COMMIT_SHA
+  _RUN_SOURCE: "manual"  # manual | scheduled (only scheduled runs upload to the BigQuery-ingested prefix)
+
+steps:
+  # 1. Validate the substitutions; write /workspace/build_vars.env and gke_vars.env.
+  - name: "gcr.io/google.com/cloudsdktool/cloud-sdk"
+    id: "init-gke-variables"
+    entrypoint: "bash"
+    env:
+      - "BUILD_ID=${BUILD_ID}"
+      - "BRANCH_NAME=${BRANCH_NAME}"
+      - "COMMIT_SHA=${COMMIT_SHA}"
+      - "PROJECT_ID=${PROJECT_ID}"
+      - "_INFRA_PREFIX=${_INFRA_PREFIX}"
+      - "_ZONE=${_ZONE}"
+      - "_GROUP=${_GROUP}"
+      - "_BUCKET_TYPE=${_BUCKET_TYPE}"
+      - "_REQUIREMENTS=${_REQUIREMENTS}"
+      - "_SWEEP_AXES=${_SWEEP_AXES}"
+      - "_FILTER=${_FILTER}"
+      - "_MODEL_ID=${_MODEL_ID}"
+      - "_ACCELERATOR=${_ACCELERATOR}"
+      - "_GKE_CLUSTER=${_GKE_CLUSTER}"
+      - "_GKE_CLUSTER_PROJECT=${_GKE_CLUSTER_PROJECT}"
+      - "_GKE_CLUSTER_LOCATION=${_GKE_CLUSTER_LOCATION}"
+      - "_GKE_DNS_ENDPOINT=${_GKE_DNS_ENDPOINT}"
+      - "_GKE_NAMESPACE=${_GKE_NAMESPACE}"
+      - "_GKE_QUEUE=${_GKE_QUEUE}"
+      - "_GKE_SERVICE_ACCOUNT=${_GKE_SERVICE_ACCOUNT}"
+      - "_TPU_PRIORITY=${_TPU_PRIORITY}"
+      - "_TPU_DURATION=${_TPU_DURATION}"
+      - "_TPU_PLACEMENT_POLICY=${_TPU_PLACEMENT_POLICY}"
+      - "_MAX_CASES_PER_RELEASE=${_MAX_CASES_PER_RELEASE}"
+      - "_GCSFS_REPO=${_GCSFS_REPO}"
+      - "_RUN_SOURCE=${_RUN_SOURCE}"
+    args:
+      - "-c"
+      - |
+        bash cloudbuild/subsystembenchmarks/scripts/init-gke-variables.sh /workspace/build_vars.env /workspace/gke_vars.env
+    waitFor: ["-"]
+
+  # 2. Reap Helm releases leaked by cancelled builds. 26 h is longer than any
+  # build can live (24 h timeout), so a running build's queued releases survive.
+  - name: "gcr.io/google.com/cloudsdktool/cloud-sdk"
+    id: "cleanup-leaked-gke"
+    entrypoint: "bash"
+    args:
+      - "-c"
+      - |
+        record_failure() { echo "cleanup-leaked-gke" >> /workspace/FAILED_CLEANUP; exit 1; }
+        source /workspace/gke_vars.env || record_failure
+        # The cloud-sdk image ships no system python3; gke-cleanup.sh uses it for JSON and age math.
+        DEBIAN_FRONTEND=noninteractive apt-get update -qq || record_failure
+        DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends python3 >/dev/null || record_failure
+        mkdir -p /workspace/.kube || record_failure
+        export KUBECONFIG=/workspace/.kube/config
+        CTX=$$(bash cloudbuild/subsystembenchmarks/scripts/gke-credentials.sh "$$GKE_CLUSTER" "$$GKE_CLUSTER_PROJECT" "$$GKE_CLUSTER_LOCATION" "$${GKE_DNS_ENDPOINT:-false}") || record_failure
+        [ -n "$$CTX" ] || record_failure
+        bash cloudbuild/subsystembenchmarks/scripts/gke-cleanup.sh \
+          --kube-context "$$CTX" \
+          --namespace "$$GKE_NAMESPACE" \
+          --infra-prefix "$$INFRA_PREFIX" \
+          --older-than-hours 26 || record_failure
+    waitFor: ["init-gke-variables"]
+    allowFailure: true
+
+  # 3. Ensure the persistent results bucket exists (the benchmark buckets are the run's own).
+  - name: "gcr.io/google.com/cloudsdktool/cloud-sdk"
+    id: "create-buckets"
+    entrypoint: "bash"
+    args:
+      - "-c"
+      - |
+        set -e
+        trap 'echo "create-buckets" >> /workspace/FAILED' ERR
+        if [[ -f /workspace/FAILED ]]; then echo "Skipping: previous step failed"; exit 0; fi
+        source /workspace/build_vars.env
+
+        # Serial, not backgrounded: bare `wait` returns 0 even when a child failed, so a
+        # backgrounded create that errored would sail past `set -e` unnoticed.
+        if gcloud storage buckets describe gs://$$RESULTS_BUCKET --project=${PROJECT_ID} >/dev/null 2>&1; then
+          echo "Results bucket gs://$${RESULTS_BUCKET} already exists"
+        else
+          gcloud storage buckets create gs://$$RESULTS_BUCKET --project=${PROJECT_ID} \
+            --location=$$REGION --enable-hierarchical-namespace --uniform-bucket-level-access
+        fi
+    waitFor: ["init-gke-variables"]
+    allowFailure: true
+
+  # 4. Install every release and wait for Kueue to admit and finish them.
+  - name: "gcr.io/google.com/cloudsdktool/cloud-sdk"
+    id: "run-subsystembenchmarks-gke"
+    allowFailure: true
+    entrypoint: "bash"
+    args:
+      - "-c"
+      - |
+        set -e
+        if [[ -f /workspace/FAILED ]]; then echo "Skipping: previous step failed"; exit 0; fi
+        record_failure() { echo "run-subsystembenchmarks-gke" >> /workspace/FAILED; }
+        trap 'record_failure' ERR
+        # The cloud-sdk image ships no system python3; run-gke.sh needs python3-venv to list cases.
+        DEBIAN_FRONTEND=noninteractive apt-get update -qq
+        DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends python3-venv >/dev/null
+        mkdir -p /workspace/.kube
+        export KUBECONFIG=/workspace/.kube/config
+        bash cloudbuild/subsystembenchmarks/scripts/gke-run.sh
+    waitFor: ["create-buckets", "cleanup-leaked-gke"]
+
+  # --- Cleanup ---
+  - name: "gcr.io/google.com/cloudsdktool/cloud-sdk"
+    id: "cleanup-gke"
+    entrypoint: "bash"
+    args:
+      - "-c"
+      - |
+        record_failure() { echo "cleanup-gke" >> /workspace/FAILED; }
+        if source /workspace/gke_vars.env \
+          && source /workspace/build_vars.env \
+          && DEBIAN_FRONTEND=noninteractive apt-get update -qq \
+          && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends python3 >/dev/null \
+          && mkdir -p /workspace/.kube; then
+          export KUBECONFIG=/workspace/.kube/config
+          if CTX=$$(bash cloudbuild/subsystembenchmarks/scripts/gke-credentials.sh "$$GKE_CLUSTER" "$$GKE_CLUSTER_PROJECT" "$$GKE_CLUSTER_LOCATION" "$${GKE_DNS_ENDPOINT:-false}") && [ -n "$$CTX" ]; then
+            bash cloudbuild/subsystembenchmarks/scripts/gke-cleanup.sh \
+              --kube-context "$$CTX" \
+              --namespace "$$GKE_NAMESPACE" \
+              --build-id "$$RUN_ID" || record_failure
+          else
+            record_failure
+          fi
+        else
+          record_failure
+        fi
+    waitFor: ["run-subsystembenchmarks-gke"]
+
+  # Safety net: each case deletes its own objects and (for buckets without a cache) its bucket.
+  # Buckets GCS still refuses to delete (Rapid Cache / RCU grace period) are reaped by the
+  # CPU pipeline's cleanup-leaked-resources step on later builds with the same _INFRA_PREFIX.
+  - name: "gcr.io/google.com/cloudsdktool/cloud-sdk"
+    id: "delete-buckets"
+    entrypoint: "bash"
+    args:
+      - "-c"
+      - |
+        source /workspace/build_vars.env
+        LEAKED=$(gcloud storage ls --project=${PROJECT_ID} \
+          | grep "^gs://$${BUCKET_PREFIX}-" || true)
+        TOKEN=$$(gcloud auth print-access-token 2>/dev/null || true)
+        for b in $$LEAKED; do
+          CLEAN_NAME="$${b#gs://}"
+          CLEAN_NAME="$${CLEAN_NAME%/}"
+          # This image ships no python3: list caches with gcloud (one zone<TAB>state
+          # line per cache) and pick the not-yet-disabled ones with awk.
+          CACHES=$$(gcloud storage buckets anywhere-caches list "gs://$$CLEAN_NAME" --format="value(zone,state)" < /dev/null || true)
+          for z in $$(printf '%s\n' "$$CACHES" | awk 'NF && toupper($$2) != "DISABLED" && toupper($$2) != "PAUSED" {print $$1}'); do
+            echo "Disabling active anywhere-cache on $$b in zone $$z"
+            curl -s -X POST -H "Authorization: Bearer $$TOKEN" -H "Content-Type: application/json" -d "{}" "https://storage.googleapis.com/storage/v1/b/$$CLEAN_NAME/anywhereCaches/$$z/disable" < /dev/null >/dev/null || true
+          done
+          # RCU runs: disable any Rapid Cache Ultra cache a case left running (ids are
+          # <bucket>/<zone>). The bucket delete below still fails for a while after the
+          # disable; the reaper retries it.
+          for id in $$(gcloud alpha storage buckets rapid-caches list "gs://$$CLEAN_NAME" --project=${PROJECT_ID} --format="value(id,state)" --quiet < /dev/null \
+              | awk 'toupper($$2) != "DISABLED" {print $$1}' || true); do
+            echo "Disabling Rapid Cache Ultra cache $$id"
+            gcloud alpha storage buckets rapid-caches disable "$$id" --project=${PROJECT_ID} --quiet < /dev/null || true
+          done
+          gcloud storage rm --recursive "gs://$$CLEAN_NAME/**" < /dev/null 2>/dev/null || true
+          if [ -n "$$CACHES" ]; then
+            echo "Objects removed from $$b; retaining empty bucket during 1-hour Rapid Cache disable grace period (will be reaped by cleanup-leaked-resources)"
+          else
+            echo "sweeping leaked benchmark bucket $$b"
+            gcloud storage rm --recursive "$$b" < /dev/null || gcloud storage buckets delete "$$b" --quiet < /dev/null || true
+          fi
+        done
+    waitFor: ["cleanup-gke"]
+
+  - name: "gcr.io/google.com/cloudsdktool/cloud-sdk"
+    id: "check-failure"
+    entrypoint: "bash"
+    args:
+      - "-c"
+      - |
+        if [[ -f /workspace/FAILED || -f /workspace/FAILED_CLEANUP ]]; then
+          echo "Build failed. Steps that reported failures:"
+          cat /workspace/FAILED /workspace/FAILED_CLEANUP 2>/dev/null | sort -u | sed 's/^/ - /'
+          exit 1
+        fi
+        echo "Build successful."
+    waitFor: ["delete-buckets", "cleanup-gke"]
+
+# Cloud Build's maximum: queued releases may wait many hours for capacity.
+timeout: "86400s"
+options:
+  logging: CLOUD_LOGGING_ONLY
+  pool:
+    name: "projects/${PROJECT_ID}/locations/${LOCATION}/workerPools/cloud-build-worker-pool"

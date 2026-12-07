@@ -48,18 +48,30 @@ def _get_creds_from_raw_token(token):
     should_fetch_expiry = env_val not in ("false", "0", "off", "no")
 
     if should_fetch_expiry:
-        response = requests.get(
-            "https://oauth2.googleapis.com/tokeninfo",
-            params={"access_token": token},
-            timeout=TOKEN_INFO_TIMEOUT_SECONDS,
-        )
+        try:
+            with requests.Session() as session:
+                with session.post(
+                    "https://oauth2.googleapis.com/tokeninfo",
+                    data={"access_token": token},
+                    timeout=TOKEN_INFO_TIMEOUT_SECONDS,
+                ) as response:
+                    if response.status_code == 400:
+                        # Token is likely expired or invalid format
+                        raise ValueError(
+                            "Provided token is either not valid, or expired."
+                        )
 
-        if response.status_code == 400:
-            # Token is likely expired or invalid format
-            raise ValueError("Provided token is either not valid, or expired.")
-
-        response.raise_for_status()
-        expiry = datetime.utcfromtimestamp(float(response.json()["exp"]))
+                    response.raise_for_status()
+                    try:
+                        data = response.json()
+                        expiry = datetime.utcfromtimestamp(float(data["exp"]))
+                    except (ValueError, KeyError, TypeError, OverflowError):
+                        raise ValueError("Invalid tokeninfo response format.") from None
+        except requests.exceptions.HTTPError as e:
+            status = e.response.status_code if e.response is not None else "unknown"
+            raise OSError(f"Failed to fetch token expiry (HTTP {status}).") from None
+        except requests.exceptions.RequestException:
+            raise OSError("Network error while validating token expiry.") from None
 
         time_remaining = max(
             0,
@@ -124,15 +136,13 @@ class GoogleCredentials:
             req = Request(session)
             credentials, project = gauth.default(scopes=[self.scope], request=req)
 
-        msg = textwrap.dedent(
-            """\
+        msg = textwrap.dedent("""\
         User-provided project '{}' does not match the google default project '{}'. Either
 
           1. Accept the google-default project by not passing a `project` to GCSFileSystem
           2. Configure the default project to match the user-provided project (gcloud config set project)
           3. Use an authorization method other than 'google_default' by providing 'token=...'
-        """
-        )
+        """)
         if self.project and self.project != project:
             raise ValueError(msg.format(self.project, project))
         self.project = project
@@ -155,7 +165,7 @@ class GoogleCredentials:
 
         project, access = self.project, self.access
         if (project, access) not in self.tokens:
-            raise ValueError("No cached token for this project and access")
+            raise ValueError("No cached tokens for this project and access level")
         self.credentials = self.tokens[(project, access)]
 
     def _dict_to_credentials(self, token):

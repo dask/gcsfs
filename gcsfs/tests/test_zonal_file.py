@@ -8,6 +8,7 @@ test_hns_unit.py or test_hns.py.
 
 import array
 import asyncio
+import concurrent.futures
 import logging
 import os
 import sys
@@ -25,7 +26,10 @@ from google.cloud.storage.asyncio.async_appendable_object_writer import (
 )
 
 from gcsfs import zb_hns_utils
+from gcsfs.core import GCSFileSystem
 from gcsfs.extended_gcsfs import CachingTier, ExtendedGcsFileSystem
+
+_REAL_GCSFS_INFO = GCSFileSystem._info
 from gcsfs.retry import GenerationMismatchError, HttpError
 from gcsfs.tests import layouts
 from gcsfs.tests.conftest import RAPID_WRITE_LAYOUTS, requires_rapid
@@ -743,6 +747,147 @@ def test_zonal_file_text_mode_failed_write_surfaces_its_error(
     )
 
 
+@pytest.mark.parametrize("mode", ["wb", "xb", "ab"])
+@pytest.mark.parametrize("zonal_write_mocks", RAPID_WRITE_LAYOUTS, indirect=True)
+def test_zonal_file_with_block_exception_closes_without_finalizing(
+    extended_gcsfs, zonal_write_mocks, file_path, mode
+):
+    """An exception raised by other code inside the `with` block propagates, and
+    the file is closed without the closing flush and without finalizing the
+    partial object."""
+    is_rcu = (
+        zonal_write_mocks["storage_class"] == "RAPID"
+        if zonal_write_mocks
+        else extended_gcsfs._sync_lookup_bucket_layout(TEST_ZONAL_BUCKET).is_rcu
+    )
+    open_kwargs = {} if is_rcu else {"finalize_on_close": True}
+
+    seed_gen = None
+    if not zonal_write_mocks and mode == "ab":
+        with extended_gcsfs.open(file_path, "wb", finalize_on_close=False) as seed:
+            seed.write(b"seed-")
+        extended_gcsfs.invalidate_cache(file_path)
+        seed_gen = extended_gcsfs.info(file_path)["generation"]
+
+    with pytest.raises(RuntimeError, match="caller failed"):
+        with extended_gcsfs.open(file_path, mode, **open_kwargs) as f:
+            assert f.finalize_on_close is True
+            f.write(test_data)
+            raise RuntimeError("caller failed")
+
+    assert f.closed
+    if zonal_write_mocks:
+        zonal_write_mocks["aaow"].flush.assert_not_awaited()
+        zonal_write_mocks["aaow"].close.assert_awaited_once_with(
+            finalize_on_close=False
+        )
+    else:
+        extended_gcsfs.invalidate_cache(file_path)
+        info = extended_gcsfs.info(file_path)
+        assert info.get("timeFinalized") is None
+        if seed_gen is not None:
+            assert info["generation"] == seed_gen
+
+
+@pytest.mark.parametrize("mode", ["wb", "xb", "ab"])
+@pytest.mark.parametrize("zonal_write_mocks", RAPID_WRITE_LAYOUTS, indirect=True)
+def test_zonal_file_with_block_exception_before_write_does_not_open_writer(
+    extended_gcsfs, zonal_write_mocks, file_path, mode
+):
+    """Raising before the first write() closes without opening the writer,
+    leaving any existing object intact and the caller's exception unmasked."""
+    parent = extended_gcsfs._parent(file_path)
+    if zonal_write_mocks:
+        zonal_write_mocks["init_aaow"].side_effect = FileExistsError("must not open")
+        extended_gcsfs.dircache[parent] = []
+    else:
+        with extended_gcsfs.open(file_path, "wb", finalize_on_close=True) as existing:
+            existing.write(test_data)
+        extended_gcsfs.invalidate_cache(file_path)
+        before_gen = extended_gcsfs.info(file_path)["generation"]
+
+    with pytest.raises(RuntimeError, match="caller failed"):
+        with extended_gcsfs.open(file_path, mode, finalize_on_close=True) as f:
+            raise RuntimeError("caller failed")
+
+    assert f.closed
+    assert not f.forced
+    if zonal_write_mocks:
+        assert parent in extended_gcsfs.dircache
+        zonal_write_mocks["init_aaow"].assert_not_awaited()
+        zonal_write_mocks["aaow"].close.assert_not_awaited()
+    else:
+        extended_gcsfs.invalidate_cache(file_path)
+        after_info = extended_gcsfs.info(file_path)
+        assert after_info["generation"] == before_gen
+        assert after_info.get("timeFinalized") is not None
+        assert extended_gcsfs.cat(file_path) == test_data
+
+        missing_path = f"{file_path}-missing"
+        with pytest.raises(RuntimeError, match="caller failed"):
+            with extended_gcsfs.open(missing_path, mode, finalize_on_close=True) as f2:
+                raise RuntimeError("caller failed")
+        assert f2.closed
+        extended_gcsfs.invalidate_cache(missing_path)
+        assert not extended_gcsfs.exists(missing_path)
+
+
+@pytest.mark.parametrize(
+    "teardown_error",
+    [FSTimeoutError, concurrent.futures.CancelledError],
+    ids=["failing", "cancelled"],
+)
+@pytest.mark.parametrize("zonal_write_mocks", RAPID_WRITE_LAYOUTS, indirect=True)
+def test_zonal_file_with_block_exception_is_not_masked_by_close_error(
+    extended_gcsfs, zonal_write_mocks, file_path, teardown_error, caplog
+):
+    """A close that fails or is cancelled after the `with` block raised is
+    logged and does not replace the caller's exception."""
+    if not zonal_write_mocks:
+        pytest.skip("Unit test for close failures with mocks.")
+
+    with (
+        caplog.at_level(logging.WARNING, logger="gcsfs.zonal_file"),
+        mock.patch(
+            "gcsfs.zonal_file.sync_teardown", side_effect=teardown_error("close failed")
+        ),
+        pytest.raises(RuntimeError, match="caller failed"),
+    ):
+        with extended_gcsfs.open(file_path, "wb", finalize_on_close=True) as f:
+            f.write(test_data)
+            raise RuntimeError("caller failed")
+
+    assert f.closed
+    assert "Failed to close" in caplog.text
+
+
+@pytest.mark.parametrize("zonal_write_mocks", RAPID_WRITE_LAYOUTS, indirect=True)
+def test_zonal_file_with_block_exception_after_commit_keeps_object_finalized(
+    extended_gcsfs, zonal_write_mocks, file_path, caplog
+):
+    """Raising after commit() leaves the finalized object as it is: no closing
+    flush, no warning about one, and no second close of the stream."""
+    if not zonal_write_mocks:
+        pytest.skip("Unit test for raising after commit() with mocks.")
+    aaow = zonal_write_mocks["aaow"]
+
+    with (
+        caplog.at_level(logging.WARNING, logger="gcsfs.zonal_file"),
+        pytest.raises(RuntimeError, match="caller failed"),
+    ):
+        with extended_gcsfs.open(file_path, "wb", finalize_on_close=True) as f:
+            f.write(test_data)
+            f.commit()
+            raise RuntimeError("caller failed")
+
+    assert f.closed
+    assert f.finalized
+    aaow.finalize.assert_awaited_once()
+    aaow.flush.assert_not_awaited()
+    aaow.close.assert_not_awaited()
+    assert "already finalized" not in caplog.text
+
+
 @pytest.mark.parametrize("zonal_write_mocks", RAPID_WRITE_LAYOUTS, indirect=True)
 def test_zonal_file_open_write_mode_with_if_generation_match(
     extended_gcsfs, zonal_write_mocks, file_path
@@ -911,17 +1056,17 @@ def test_open_write_modes_use_zonal_file_on_rcu_with_rcu_rapid_write(
     [
         ({"metadata": {"k": "v"}}, True),
         ({"fixed_key_metadata": {"cache_control": "no-cache"}}, True),
-        ({"kms_key_name": "projects/p/locations/l/keyRings/r/cryptoKeys/k"}, True),
         ({"content_type": "text/plain"}, True),
         ({"content_type": "application/octet-stream"}, False),
+        ({"kms_key_name": ""}, False),
         ({}, False),
     ],
     ids=[
         "metadata",
         "fixed_key_metadata",
-        "kms_key_name",
         "content_type",
         "default_content_type",
+        "empty_kms_key_name",
         "no_params",
     ],
 )
@@ -938,6 +1083,480 @@ def test_zonal_file_write_mode_warns_on_ignored_upload_params(
         for r in caplog.records
     )
     assert warned is warns
+    assert not any("kms_key_name" in r.message for r in caplog.records)
+
+
+@pytest.mark.parametrize("mode", ["wb", "ab", "xb"])
+@pytest.mark.parametrize("zonal_write_mocks", RAPID_WRITE_LAYOUTS, indirect=True)
+def test_zonal_file_write_modes_reject_kms_key_name_without_preconditions(
+    extended_gcsfs, zonal_write_mocks, file_path, mode
+):
+    """When Preconditions is None (or on RCU), write modes raise NotImplementedError
+    for kms_key_name without creating an object."""
+    with mock.patch.object(zb_hns_utils, "Preconditions", None):
+        with pytest.raises(NotImplementedError, match="kms_key_name"):
+            extended_gcsfs.open(
+                file_path,
+                mode,
+                kms_key_name="projects/p/locations/l/keyRings/r/cryptoKeys/k",
+            )
+
+    if zonal_write_mocks:
+        zonal_write_mocks["init_aaow"].assert_not_called()
+    else:
+        assert not extended_gcsfs.exists(file_path)
+
+
+@pytest.mark.skipif(is_real_gcs(), reason="Unit test using mocked Preconditions.")
+@pytest.mark.parametrize(
+    "mode, extra_kwargs, expected_match",
+    [
+        ("wb", {}, None),
+        ("xb", {}, 0),
+        ("wb", {"if_generation_match": 7}, 7),
+    ],
+    ids=["wb", "xb", "wb_cas"],
+)
+@pytest.mark.parametrize(
+    "zonal_write_mocks", [layouts.ZONAL_HIERARCHICAL], indirect=True
+)
+def test_zonal_file_write_modes_forward_kms_key_name_when_preconditions_available(
+    extended_gcsfs, zonal_write_mocks, file_path, mode, extra_kwargs, expected_match
+):
+    """On Zonal buckets with Preconditions available, write/create/CAS opens forward kms_key_name."""
+    bucket, key, _ = extended_gcsfs.split_path(file_path)
+    kms_key = "projects/p/locations/l/keyRings/r/cryptoKeys/k"
+    with mock.patch.object(zb_hns_utils, "Preconditions", object()):
+        with extended_gcsfs.open(
+            file_path,
+            mode,
+            finalize_on_close=True,
+            kms_key_name=kms_key,
+            **extra_kwargs,
+        ) as f:
+            f.write(test_data)
+
+    zonal_write_mocks["init_aaow"].assert_awaited_once_with(
+        extended_gcsfs.grpc_client,
+        bucket,
+        key,
+        None,
+        _DEFAULT_FLUSH_INTERVAL_BYTES,
+        if_generation_match=expected_match,
+        storage_class=None,
+        kms_key_name=kms_key,
+    )
+
+
+@pytest.mark.skipif(is_real_gcs(), reason="Unit test using mocked Preconditions.")
+@pytest.mark.parametrize(
+    "zonal_write_mocks", [layouts.ZONAL_HIERARCHICAL], indirect=True
+)
+def test_zonal_file_append_nonexistent_creates_with_kms_key_name(
+    extended_gcsfs, zonal_write_mocks, file_path
+):
+    """Appending to a missing Zonal object with kms_key_name creates it with kms_key_name,
+    even when _info/dircache reports an HNS folder entry at the same path."""
+    bucket, key, _ = extended_gcsfs.split_path(file_path)
+    kms_key = "projects/p/locations/l/keyRings/r/cryptoKeys/k"
+    parent = extended_gcsfs._parent(file_path)
+    folder_entry = {
+        "name": file_path,
+        "size": 0,
+        "type": "directory",
+        "storageClass": "DIRECTORY",
+    }
+    zonal_write_mocks["_gcsfs_info"].return_value = folder_entry
+    extended_gcsfs.dircache[parent] = [folder_entry]
+
+    try:
+        with (
+            mock.patch.object(zb_hns_utils, "Preconditions", object()),
+            mock.patch.object(
+                extended_gcsfs,
+                "_call",
+                new_callable=mock.AsyncMock,
+                side_effect=FileNotFoundError,
+            ) as m_call,
+        ):
+            with extended_gcsfs.open(
+                file_path, "ab", finalize_on_close=True, kms_key_name=kms_key
+            ) as f:
+                f.write(test_data)
+    finally:
+        extended_gcsfs.dircache.pop(parent, None)
+
+    m_call.assert_awaited_once_with("GET", "b/{}/o/{}", bucket, key, json_out=True)
+    zonal_write_mocks["_gcsfs_info"].assert_not_awaited()
+    zonal_write_mocks["init_aaow"].assert_awaited_once_with(
+        extended_gcsfs.grpc_client,
+        bucket,
+        key,
+        None,
+        _DEFAULT_FLUSH_INTERVAL_BYTES,
+        if_generation_match=0,
+        storage_class=None,
+        kms_key_name=kms_key,
+    )
+
+
+@pytest.mark.skipif(is_real_gcs(), reason="Unit test using mocked Preconditions.")
+@pytest.mark.parametrize(
+    "zonal_write_mocks", [layouts.ZONAL_HIERARCHICAL], indirect=True
+)
+def test_zonal_file_append_kms_key_name_retries_concurrent_create_matching_key(
+    extended_gcsfs, zonal_write_mocks, file_path
+):
+    """If another writer creates a matching-key object between GET 404 and open(if_generation_match=0),
+    ZonalFile._init_aaow re-checks GET and appends to the new generation."""
+    bucket, key, _ = extended_gcsfs.split_path(file_path)
+    kms_key = "projects/p/locations/l/keyRings/r/cryptoKeys/k"
+    info_dict = {
+        "generation": "999",
+        "type": "file",
+        "name": file_path,
+        "kmsKeyName": f"{kms_key}/cryptoKeyVersions/5",
+    }
+    zonal_write_mocks["init_aaow"].side_effect = [
+        FileExistsError(file_path),
+        zonal_write_mocks["aaow"],
+    ]
+
+    with (
+        mock.patch.object(zb_hns_utils, "Preconditions", object()),
+        mock.patch.object(
+            extended_gcsfs,
+            "_call",
+            new_callable=mock.AsyncMock,
+            side_effect=[FileNotFoundError, info_dict],
+        ) as m_call,
+    ):
+        with extended_gcsfs.open(
+            file_path, "ab", finalize_on_close=True, kms_key_name=kms_key
+        ) as f:
+            f.write(test_data)
+
+    assert m_call.await_args_list == [
+        mock.call("GET", "b/{}/o/{}", bucket, key, json_out=True),
+        mock.call("GET", "b/{}/o/{}", bucket, key, json_out=True),
+    ]
+    assert zonal_write_mocks["init_aaow"].await_args_list == [
+        mock.call(
+            extended_gcsfs.grpc_client,
+            bucket,
+            key,
+            None,
+            _DEFAULT_FLUSH_INTERVAL_BYTES,
+            if_generation_match=0,
+            storage_class=None,
+            kms_key_name=kms_key,
+        ),
+        mock.call(
+            extended_gcsfs.grpc_client,
+            bucket,
+            key,
+            "999",
+            _DEFAULT_FLUSH_INTERVAL_BYTES,
+            if_generation_match=None,
+            storage_class=None,
+        ),
+    ]
+
+
+@pytest.mark.skipif(is_real_gcs(), reason="Unit test using mocked Preconditions.")
+@pytest.mark.parametrize(
+    "existing_kms_key",
+    [None, "projects/p/locations/l/keyRings/r/cryptoKeys/other/cryptoKeyVersions/1"],
+    ids=["unencrypted", "different_key"],
+)
+@pytest.mark.parametrize(
+    "zonal_write_mocks", [layouts.ZONAL_HIERARCHICAL], indirect=True
+)
+def test_zonal_file_append_kms_key_name_concurrent_create_mismatched_key_raises(
+    extended_gcsfs, zonal_write_mocks, file_path, existing_kms_key
+):
+    """If another writer creates an unencrypted or differently-encrypted object between GET 404
+    and open(if_generation_match=0), the retry GET rejects the mismatched key."""
+    bucket, key, _ = extended_gcsfs.split_path(file_path)
+    kms_key = "projects/p/locations/l/keyRings/r/cryptoKeys/k"
+    info_dict = {"generation": "999", "type": "file", "name": file_path}
+    if existing_kms_key is not None:
+        info_dict["kmsKeyName"] = existing_kms_key
+    zonal_write_mocks["init_aaow"].side_effect = FileExistsError(file_path)
+
+    with (
+        mock.patch.object(zb_hns_utils, "Preconditions", object()),
+        mock.patch.object(
+            extended_gcsfs,
+            "_call",
+            new_callable=mock.AsyncMock,
+            side_effect=[FileNotFoundError, info_dict],
+        ) as m_call,
+    ):
+        with pytest.raises(ValueError, match="Cannot append with kms_key_name"):
+            with extended_gcsfs.open(
+                file_path, "ab", finalize_on_close=True, kms_key_name=kms_key
+            ) as f:
+                f.write(test_data)
+
+    assert m_call.await_count == 2
+    assert zonal_write_mocks["init_aaow"].await_count == 1
+    assert f.closed
+
+
+@pytest.mark.skipif(is_real_gcs(), reason="Unit test using mocked Preconditions.")
+@pytest.mark.parametrize(
+    "zonal_write_mocks", [layouts.ZONAL_HIERARCHICAL], indirect=True
+)
+def test_zonal_file_append_kms_key_name_second_file_exists_error_propagates(
+    extended_gcsfs, zonal_write_mocks, file_path
+):
+    """If both create-if-missing attempts hit FileExistsError, the second error propagates."""
+    kms_key = "projects/p/locations/l/keyRings/r/cryptoKeys/k"
+    zonal_write_mocks["init_aaow"].side_effect = FileExistsError(file_path)
+
+    with (
+        mock.patch.object(zb_hns_utils, "Preconditions", object()),
+        mock.patch.object(
+            extended_gcsfs,
+            "_call",
+            new_callable=mock.AsyncMock,
+            side_effect=FileNotFoundError,
+        ) as m_call,
+    ):
+        with pytest.raises(FileExistsError):
+            with extended_gcsfs.open(
+                file_path, "ab", finalize_on_close=True, kms_key_name=kms_key
+            ) as f:
+                f.write(test_data)
+
+    assert m_call.await_count == 2
+    assert zonal_write_mocks["init_aaow"].await_count == 2
+    assert f.closed
+
+
+@pytest.mark.skipif(is_real_gcs(), reason="Unit test using mocked Preconditions.")
+@pytest.mark.parametrize(
+    "existing_kms_key",
+    [
+        "projects/p/locations/l/keyRings/r/cryptoKeys/k",
+        "projects/p/locations/l/keyRings/r/cryptoKeys/k/cryptoKeyVersions/3",
+    ],
+    ids=["exact_unversioned", "versioned_child"],
+)
+@pytest.mark.parametrize(
+    "explicit_gen",
+    [None, "12345", 12345],
+    ids=["lookup_gen", "explicit_str_gen", "explicit_int_gen"],
+)
+@pytest.mark.parametrize(
+    "zonal_write_mocks", [layouts.ZONAL_HIERARCHICAL], indirect=True
+)
+def test_zonal_file_append_existing_matching_kms_key_resumes_without_kms_kwarg(
+    extended_gcsfs, zonal_write_mocks, file_path, existing_kms_key, explicit_gen
+):
+    """Appending to an existing Zonal object whose kmsKeyName matches resumes via
+    AppendObjectSpec(generation=...) with kms_key_name omitted, even when parent
+    dircache lists an HNS folder entry first or another generation."""
+    bucket, key, _ = extended_gcsfs.split_path(file_path)
+    kms_key = "projects/p/locations/l/keyRings/r/cryptoKeys/k"
+    info_dict = {
+        "generation": "12345",
+        "type": "file",
+        "name": file_path,
+        "kmsKeyName": existing_kms_key,
+    }
+    parent = extended_gcsfs._parent(file_path)
+    extended_gcsfs.dircache[parent] = [
+        {
+            "name": file_path,
+            "size": 0,
+            "type": "directory",
+            "storageClass": "DIRECTORY",
+        },
+        {"name": file_path, "type": "file", "size": 10, "generation": "9999"},
+    ]
+
+    async def real_info(*a, **kw):
+        return await _REAL_GCSFS_INFO(extended_gcsfs, *a, **kw)
+
+    zonal_write_mocks["_gcsfs_info"].side_effect = real_info
+
+    open_kwargs = {"finalize_on_close": True, "kms_key_name": kms_key}
+    if explicit_gen is not None:
+        open_kwargs["generation"] = explicit_gen
+
+    try:
+        with (
+            mock.patch.object(zb_hns_utils, "Preconditions", object()),
+            mock.patch.object(
+                extended_gcsfs,
+                "_call",
+                new_callable=mock.AsyncMock,
+                return_value=info_dict,
+            ) as m_call,
+        ):
+            with extended_gcsfs.open(file_path, "ab", **open_kwargs) as f:
+                f.write(test_data)
+    finally:
+        extended_gcsfs.dircache.pop(parent, None)
+
+    expected_call_kwargs = {"json_out": True}
+    if explicit_gen is not None:
+        expected_call_kwargs["generation"] = "12345"
+    m_call.assert_awaited_once_with(
+        "GET", "b/{}/o/{}", bucket, key, **expected_call_kwargs
+    )
+    zonal_write_mocks["_gcsfs_info"].assert_not_awaited()
+    expected_gen = "12345" if explicit_gen is None else explicit_gen
+    zonal_write_mocks["init_aaow"].assert_awaited_once_with(
+        extended_gcsfs.grpc_client,
+        bucket,
+        key,
+        expected_gen,
+        _DEFAULT_FLUSH_INTERVAL_BYTES,
+        if_generation_match=None,
+        storage_class=None,
+    )
+
+
+@pytest.mark.skipif(is_real_gcs(), reason="Unit test using mocked Preconditions.")
+@pytest.mark.parametrize(
+    "existing_kms_key",
+    [
+        None,
+        "projects/p/locations/l/keyRings/r/cryptoKeys/other/cryptoKeyVersions/1",
+        "projects/p/locations/l/keyRings/r/cryptoKeys/k2/cryptoKeyVersions/1",
+    ],
+    ids=["unencrypted", "different_key", "key_name_prefix_mismatch"],
+)
+@pytest.mark.parametrize(
+    "explicit_gen",
+    [None, "12345", 12345],
+    ids=["lookup_gen", "explicit_str_gen", "explicit_int_gen"],
+)
+@pytest.mark.parametrize(
+    "zonal_write_mocks", [layouts.ZONAL_HIERARCHICAL], indirect=True
+)
+def test_zonal_file_append_existing_mismatched_kms_key_raises_before_init_aaow(
+    extended_gcsfs, zonal_write_mocks, file_path, existing_kms_key, explicit_gen
+):
+    """Appending with kms_key_name to an unencrypted or differently-encrypted object
+    raises ValueError without opening AAOW or retrying on close."""
+    bucket, key, _ = extended_gcsfs.split_path(file_path)
+    kms_key = "projects/p/locations/l/keyRings/r/cryptoKeys/k"
+    info_dict = {"generation": "12345", "type": "file", "name": file_path}
+    if existing_kms_key is not None:
+        info_dict["kmsKeyName"] = existing_kms_key
+
+    open_kwargs = {"finalize_on_close": True, "kms_key_name": kms_key}
+    if explicit_gen is not None:
+        open_kwargs["generation"] = explicit_gen
+
+    with (
+        mock.patch.object(zb_hns_utils, "Preconditions", object()),
+        mock.patch.object(
+            extended_gcsfs,
+            "_call",
+            new_callable=mock.AsyncMock,
+            return_value=info_dict,
+        ) as m_call,
+    ):
+        with pytest.raises(ValueError, match="Cannot append with kms_key_name"):
+            with extended_gcsfs.open(file_path, "ab", **open_kwargs) as f:
+                f.write(test_data)
+
+    expected_call_kwargs = {"json_out": True}
+    if explicit_gen is not None:
+        expected_call_kwargs["generation"] = "12345"
+    m_call.assert_awaited_once_with(
+        "GET", "b/{}/o/{}", bucket, key, **expected_call_kwargs
+    )
+    zonal_write_mocks["_gcsfs_info"].assert_not_awaited()
+    zonal_write_mocks["init_aaow"].assert_not_awaited()
+    assert f.closed
+
+
+@pytest.mark.skipif(is_real_gcs(), reason="Unit test using mocked Preconditions.")
+@pytest.mark.parametrize(
+    "zonal_write_mocks", [layouts.ZONAL_HIERARCHICAL], indirect=True
+)
+def test_zonal_file_append_missing_explicit_generation_raises_not_found(
+    extended_gcsfs, zonal_write_mocks, file_path
+):
+    """Appending with kms_key_name and an explicit positive generation raises
+    FileNotFoundError when that generation does not exist."""
+    bucket, key, _ = extended_gcsfs.split_path(file_path)
+    kms_key = "projects/p/locations/l/keyRings/r/cryptoKeys/k"
+
+    with (
+        mock.patch.object(zb_hns_utils, "Preconditions", object()),
+        mock.patch.object(
+            extended_gcsfs,
+            "_call",
+            new_callable=mock.AsyncMock,
+            side_effect=FileNotFoundError,
+        ) as m_call,
+    ):
+        with pytest.raises(FileNotFoundError):
+            with extended_gcsfs.open(
+                file_path,
+                "ab",
+                generation="12345",
+                finalize_on_close=True,
+                kms_key_name=kms_key,
+            ) as f:
+                f.write(test_data)
+
+    m_call.assert_awaited_once_with(
+        "GET", "b/{}/o/{}", bucket, key, json_out=True, generation="12345"
+    )
+    zonal_write_mocks["init_aaow"].assert_not_awaited()
+    assert f.closed
+
+
+@pytest.mark.skipif(is_real_gcs(), reason="Unit test using mocked Preconditions.")
+@pytest.mark.parametrize("mode", ["wb", "ab"])
+@pytest.mark.parametrize(
+    "zero_source", [0, "0", "#0"], ids=["int_0", "str_0", "frag_0"]
+)
+@pytest.mark.parametrize(
+    "zonal_write_mocks", [layouts.ZONAL_HIERARCHICAL], indirect=True
+)
+def test_zonal_file_kms_key_name_normalizes_zero_generation(
+    extended_gcsfs, zonal_write_mocks, file_path, mode, zero_source
+):
+    """generation=0, generation='0', and '#0' paths normalize to integer 0 and forward kms_key_name."""
+    bucket, key, _ = extended_gcsfs.split_path(file_path)
+    kms_key = "projects/p/locations/l/keyRings/r/cryptoKeys/k"
+    open_path = f"gs://{file_path}#0" if zero_source == "#0" else file_path
+    open_kwargs = {"finalize_on_close": True, "kms_key_name": kms_key}
+    if zero_source != "#0":
+        open_kwargs["generation"] = zero_source
+
+    with (
+        mock.patch.object(zb_hns_utils, "Preconditions", object()),
+        mock.patch.object(extended_gcsfs, "version_aware", zero_source == "#0"),
+        mock.patch.object(
+            extended_gcsfs, "_call", new_callable=mock.AsyncMock
+        ) as m_call,
+    ):
+        with extended_gcsfs.open(open_path, mode, **open_kwargs) as f:
+            f.write(test_data)
+
+    m_call.assert_not_awaited()
+    zonal_write_mocks["_gcsfs_info"].assert_not_awaited()
+    zonal_write_mocks["init_aaow"].assert_awaited_once_with(
+        extended_gcsfs.grpc_client,
+        bucket,
+        key,
+        0,
+        _DEFAULT_FLUSH_INTERVAL_BYTES,
+        if_generation_match=None,
+        storage_class=None,
+        kms_key_name=kms_key,
+    )
+    assert type(zonal_write_mocks["init_aaow"].await_args.args[3]) is int
 
 
 def test_zonal_file_flush(extended_gcsfs, zonal_write_mocks, file_path):
@@ -1953,6 +2572,7 @@ def test_zonal_file_failed_init_closes_mrd_pool(mock_gcsfs):
                 gcsfs=mock_gcsfs,
                 path="gs://test-bucket/test-key",
                 mode="rb",
+                cache_type="adaptive",
                 fixed_key_metadata=123,
             )
 
@@ -1961,7 +2581,7 @@ def test_zonal_file_failed_init_closes_mrd_pool(mock_gcsfs):
     prefetcher_close.assert_called_once()
     assert zf.mrd_pool is None
     assert zf.closed is True
-    assert zf.cache._prefetcher is None
+    assert zf.cache is None
 
 
 def test_zonal_file_failed_init_preserves_exception_when_pool_close_fails(
@@ -2062,6 +2682,7 @@ def test_zonal_file_interrupt_while_waiting_for_pool_checkout_closes_mrd_pool(
 def test_zonal_file_failed_write_init_is_marked_closed(mock_gcsfs):
     """A failed write-mode open is marked closed so __del__ never flushes (creates) the object."""
     mock_gcsfs.loop = fsspec.asyn.get_loop()
+    mock_gcsfs.split_path.return_value = ("test-bucket", "test-key", None)
     zf = ZonalFile.__new__(ZonalFile)
 
     with pytest.raises(TypeError):
@@ -2125,6 +2746,114 @@ def test_zonal_file_plus_modes_rejected_before_pool_or_super_init(mock_gcsfs, mo
         )
 
     mock_gcsfs._mrd_pool_cache.get.assert_not_called()
+    assert "_closed" not in zf.__dict__
+
+
+@pytest.mark.parametrize("mode", ["wb", "ab", "xb"])
+def test_zonal_file_direct_write_modes_reject_kms_key_name_before_super_init(
+    mock_gcsfs, mode
+):
+    """When Preconditions is None, direct ZonalFile write opens reject kms_key_name
+    before super().__init__ arms __del__."""
+    mock_gcsfs.loop = fsspec.asyn.get_loop()
+    mock_gcsfs.split_path.return_value = ("test-bucket", "test-key", None)
+    zf = ZonalFile.__new__(ZonalFile)
+
+    with mock.patch.object(zb_hns_utils, "Preconditions", None):
+        with pytest.raises(
+            NotImplementedError,
+            match="AsyncAppendableObjectWriter.from_blob accepts Preconditions",
+        ):
+            zf.__init__(
+                gcsfs=mock_gcsfs,
+                path="gs://test-bucket/test-key",
+                mode=mode,
+                kms_key_name="projects/p/locations/l/keyRings/r/cryptoKeys/k",
+            )
+
+    mock_gcsfs._mrd_pool_cache.get.assert_not_called()
+    assert "_closed" not in zf.__dict__
+
+
+def test_zonal_file_read_mode_ignores_kms_key_name_without_preconditions(mock_gcsfs):
+    """Read mode opens cleanly even when Preconditions is None."""
+    mock_gcsfs.loop = fsspec.asyn.get_loop()
+    mock_gcsfs.split_path.return_value = ("test-bucket", "test-key", None)
+    with mock.patch.object(zb_hns_utils, "Preconditions", None):
+        zf = ZonalFile(
+            gcsfs=mock_gcsfs,
+            path="gs://test-bucket/test-key",
+            mode="rb",
+            kms_key_name="projects/p/locations/l/keyRings/r/cryptoKeys/k",
+        )
+    zf.close()
+
+
+def test_zonal_file_direct_init_reuses_single_bucket_layout_lookup():
+    """Direct ZonalFile construction with kms_key_name and finalize_on_close=None
+    calls _sync_lookup_bucket_layout only once."""
+    fs = ExtendedGcsFileSystem(token="anon", skip_instance_cache=True)
+    with (
+        mock.patch.object(zb_hns_utils, "Preconditions", object()),
+        mock.patch.object(
+            fs, "_sync_lookup_bucket_layout", return_value=layouts.ZONAL_HIERARCHICAL
+        ) as lookup,
+    ):
+        zf = ZonalFile(
+            gcsfs=fs,
+            path="gs://test-bucket/test-key",
+            mode="wb",
+            kms_key_name="projects/p/locations/l/keyRings/r/cryptoKeys/k",
+        )
+    lookup.assert_called_once_with("test-bucket")
+    assert zf.finalize_on_close is False
+    zf.closed = True
+
+
+def test_zonal_file_write_mode_rejects_kms_key_name_with_explicit_generation(
+    mock_gcsfs,
+):
+    """mode='wb' with an explicit positive generation rejects kms_key_name before super().__init__."""
+    mock_gcsfs.loop = fsspec.asyn.get_loop()
+    mock_gcsfs.split_path.return_value = ("test-bucket", "test-key", "123")
+    zf = ZonalFile.__new__(ZonalFile)
+
+    with mock.patch.object(zb_hns_utils, "Preconditions", object()):
+        with pytest.raises(
+            ValueError,
+            match="kms_key_name cannot be set for an existing object generation",
+        ):
+            zf.__init__(
+                gcsfs=mock_gcsfs,
+                path="gs://test-bucket/test-key#123",
+                mode="wb",
+                kms_key_name="projects/p/locations/l/keyRings/r/cryptoKeys/k",
+            )
+
+    assert "_closed" not in zf.__dict__
+
+
+@pytest.mark.parametrize("mode", ["wb", "ab"])
+@pytest.mark.parametrize("bad_gen", [-1, "-5", True, False, 1.5, "not-an-int"])
+def test_zonal_file_write_modes_reject_invalid_kms_generation_before_super_init(
+    mock_gcsfs, mode, bad_gen
+):
+    """Negative, boolean, float, or non-numeric generations with kms_key_name raise
+    ValueError before super().__init__."""
+    mock_gcsfs.loop = fsspec.asyn.get_loop()
+    mock_gcsfs.split_path.return_value = ("test-bucket", "test-key", None)
+    zf = ZonalFile.__new__(ZonalFile)
+
+    with mock.patch.object(zb_hns_utils, "Preconditions", object()):
+        with pytest.raises(ValueError, match="generation"):
+            zf.__init__(
+                gcsfs=mock_gcsfs,
+                path="gs://test-bucket/test-key",
+                mode=mode,
+                generation=bad_gen,
+                kms_key_name="projects/p/locations/l/keyRings/r/cryptoKeys/k",
+            )
+
     assert "_closed" not in zf.__dict__
 
 
@@ -2193,6 +2922,7 @@ def test_close_impl_aaow_failure_raises(mock_sync, mock_gcsfs):
 def test_close_impl_flush_failure_still_closes_aaow(mock_gcsfs):
     """If the closing flush fails, the writer is closed without finalizing and the flush error is raised."""
     mock_gcsfs.loop = fsspec.asyn.get_loop()
+    mock_gcsfs.split_path.return_value = ("test-bucket", "test-key", None)
     zf = ZonalFile(
         gcsfs=mock_gcsfs,
         path="gs://test-bucket/test-key",

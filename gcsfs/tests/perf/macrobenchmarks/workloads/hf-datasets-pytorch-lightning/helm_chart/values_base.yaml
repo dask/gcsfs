@@ -78,8 +78,13 @@ workload:
 # Cache Ultra buckets default to HTTP (STANDARD objects); rcuRapidWrite sets
 # FSSPEC_GCS_RCU_RAPID_WRITE="true" so writes go over gRPC as RAPID objects
 # (used by *_rcu_z runs).
+# parallelUpload ("", "true" or "false") sets FSSPEC_GCS_PARALLEL_UPLOAD when
+# not empty, and finalizeOnClose sets FSSPEC_GCS_FINALIZE_ON_CLOSE="true" (Zonal
+# writes use parallel upload only when finalized).
 gcsfs:
   datasetPath: ""
   ckptWritePath: ""
   ckptLoadPath: ""
   rcuRapidWrite: false
+  parallelUpload: ""
+  finalizeOnClose: false

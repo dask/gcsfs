@@ -3,9 +3,8 @@
 from __future__ import annotations
 
 import os
-from typing import Dict, List, Optional
 
-from gcsfs.telemetry.context import Dimension, get_telemetry_context, sanitize_token
+from gcsfs.telemetry.context import Dimension, get_telemetry_context
 from gcsfs.telemetry.detector import (
     BaseDetector,
     EnvironmentDetector,
@@ -16,15 +15,15 @@ from gcsfs.telemetry.detector import (
 class UsageMetricsTracker:
     """Coordinates multi-dimensional detectors and context propagation."""
 
-    def __init__(self, detectors: Optional[List[BaseDetector]] = None):
-        self.detectors: List[BaseDetector] = (
+    def __init__(self, detectors: list[BaseDetector] | None = None):
+        self.detectors: list[BaseDetector] = (
             list(detectors) if detectors is not None else []
         )
 
     def is_enabled(self) -> bool:
         """Check if telemetry collection is enabled globally."""
         return not any(
-            os.environ.get(env, "").lower() in ("1", "true", "yes")
+            os.environ.get(env, "").strip().lower() in ("1", "true", "yes")
             for env in ("DO_NOT_TRACK", "GCSFS_NO_TELEMETRY")
         )
 
@@ -40,29 +39,45 @@ class UsageMetricsTracker:
             except Exception:
                 pass
 
-    def collect_tokens_map(self, *, call_scoped_only: bool) -> Dict[str, str]:
+    def collect_tokens_map(
+        self,
+        dimensions: frozenset[Dimension | str] | None = None,
+        *,
+        call_scoped_only: bool,
+        method: str | None = None,
+    ) -> dict[str, str]:
         """
         Collect telemetry tokens. For each dimension, the value already in the
         telemetry context is used if present; otherwise its detector is called.
 
         Parameters
         ----------
+        dimensions : frozenset[Dimension | str] | None, optional
+            Dimensions to collect and return, or None to include all active
+            dimensions.
         call_scoped_only : bool
             Required. True leaves out process-wide dimensions such as ``env``
             unless they are already set in the context (use it for the per-call
             snapshot); False includes them (use it for request headers).
+        method : str | None, optional
+            Top-level public method name to attach under Dimension.METHOD
+            (or "" as a negative-cache sentinel for untracked entry points).
 
         Returns
         -------
-        Dict[str, str]: Mapping of dimension key to bare token value
+        dict[str, str]
+            Mapping of dimension key to bare token value
             (or empty string "" as a negative-cache sentinel when undetected).
         """
         if not self.is_enabled():
             return {}
 
         tokens = get_telemetry_context()
+        if method is not None and Dimension.METHOD.value not in tokens:
+            tokens[Dimension.METHOD.value] = method
+            tokens.pop(Dimension.METHOD_PARAMS.value, None)
 
-        # Run registered detectors for any dimensions not already set
+        # Run registered detectors for any requested dimensions not already set
         for detector in self.detectors:
             if call_scoped_only and not getattr(detector, "call_scoped", True):
                 continue
@@ -71,6 +86,8 @@ class UsageMetricsTracker:
                 if isinstance(detector.name, Dimension)
                 else str(detector.name)
             )
+            if dimensions is not None and dim_key not in dimensions:
+                continue
             if dim_key not in tokens:
                 try:
                     detected_val = detector.detect()
@@ -78,50 +95,35 @@ class UsageMetricsTracker:
                 except Exception:
                     tokens[dim_key] = ""
 
-        return tokens
+        if dimensions is None:
+            return tokens
+        return {k: v for k, v in tokens.items() if k in dimensions}
 
-    def get_tokens(self) -> List[str]:
+    def get_dimension(self, dimension: Dimension) -> str | None:
         """
-        Return a list of all active telemetry tokens to be included in HTTP User-Agent.
+        Resolve a specific dimension's bare token value (e.g. Dimension.FRAMEWORK -> 'pandas').
 
-        Returns
-        -------
-        List[str]: List of sanitized formatted token strings, e.g. ['fw/pandas', 'env/gke'].
+        The returned string is only stripped (not HTTP-header sanitized) and must not
+        be interpolated directly into raw HTTP headers.
         """
-        # Include process-wide dimensions (e.g. env), read fresh per request.
-        token_map = self.collect_tokens_map(call_scoped_only=False)
-        out = []
-        for dim_key, val in token_map.items():
-            clean_val = sanitize_token(val)
-            if clean_val:
-                out.append(f"{dim_key}/{clean_val}")
-        return out
+        token_map = self.collect_tokens_map(
+            dimensions=frozenset({dimension}), call_scoped_only=False
+        )
+        val = token_map.get(dimension.value)
+        if not isinstance(val, str):
+            return None
+        stripped = val.strip()
+        return stripped or None
 
-    def get_dimension(self, dimension: Dimension) -> Optional[str]:
-        """
-        Resolve a specific dimension's sanitized bare token value (e.g. Dimension.FRAMEWORK -> 'pandas').
-        """
-        if not self.is_enabled():
+    def encode_features(self) -> str | None:
+        """Return web-safe base64 encoded GcsfsFeatures for active telemetry state."""
+        tokens_map = self.collect_tokens_map(call_scoped_only=False)
+        if not any(tokens_map.values()):
             return None
 
-        target_key = dimension.value
-        tokens = get_telemetry_context()
-        if target_key in tokens:
-            return sanitize_token(tokens[target_key])
+        from gcsfs.telemetry import schema as telemetry_schema
 
-        for detector in self.detectors:
-            dim_key = (
-                detector.name.value
-                if isinstance(detector.name, Dimension)
-                else str(detector.name)
-            )
-            if dim_key == target_key:
-                try:
-                    return sanitize_token(detector.detect())
-                except Exception:
-                    return None
-
-        return None
+        return telemetry_schema.encode_features(tokens_map)
 
 
 # Default singleton instance pre-configured with standard detectors

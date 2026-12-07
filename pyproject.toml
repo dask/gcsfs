@@ -31,7 +31,9 @@ dependencies = [
     "google-auth-oauthlib",
     "google-cloud-storage>=3.15.0",
     "google-cloud-storage-control>=1.14.0",
-    "requests",
+    "proto-plus>=1.26.1",
+    # 2.33.0 fixes CVE-2026-25645 and is the floor google-api-core>=2.31.0 already sets.
+    "requests>=2.33.0",
 ]
 
 [project.optional-dependencies]
@@ -79,4 +81,3 @@ markers = [
 [tool.isort]
 profile = "black"
 known_first_party = ["prepare_release", "summarize_test_results"]
-known_third_party = ["aiohttp", "click", "datasets", "decorator", "fsspec", "fuse", "google", "google_auth_oauthlib", "google_crc32c", "grpc", "lightning", "metric_logging", "metrics", "numpy", "prettytable", "psutil", "pyarrow", "pytest", "pytest_asyncio", "ray", "rcu", "requests", "torch", "torchdata", "torchtitan", "torchtitan_recipes", "torchtitan_train", "transformers", "yaml", "yarl"]

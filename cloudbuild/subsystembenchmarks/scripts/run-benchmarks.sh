@@ -17,4 +17,5 @@ python gcsfs/tests/perf/subsystembenchmarks/run.py \
   "--location=$REGION" \
   "--zone=$ZONE" \
   "--model-id=${MODEL_ID:-}" \
-  --require-amplification
+  --require-amplification \
+  ${PARALLEL_UPLOAD:+"--parallel-upload=$PARALLEL_UPLOAD"}

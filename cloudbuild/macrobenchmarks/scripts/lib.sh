@@ -53,6 +53,40 @@ skip_if_failed() {
   fi
 }
 
+# Helm release the helm steps install, pinned with its SHA-256 so the build
+# only ever runs this exact binary. To bump: set HELM_VERSION and copy the
+# digest from https://get.helm.sh/helm-${HELM_VERSION}-linux-amd64.tar.gz.sha256sum
+# (cross-check it against the GitHub release notes).
+HELM_VERSION="v4.3.2"
+HELM_SHA256="d1c0278d46beab79582d7e50f5b3dc206944ba8e577cde618513fd07daa53983"
+
+# Put the pinned helm first on PATH. Downloads the release tarball, verifies it
+# against HELM_SHA256 and only then unpacks it; returns non-zero (with no new
+# helm on PATH and the temp dir removed) on any failure. A no-op when the pinned
+# helm is already on PATH.
+install_helm() {
+  if [[ "$(helm version --template '{{.Version}}' 2>/dev/null)" == "${HELM_VERSION}" ]]; then
+    return 0
+  fi
+  local tarball="helm-${HELM_VERSION}-linux-amd64.tar.gz" dir
+  dir="$(mktemp -d)" || return 1
+  if ! curl -fsSL --retry 3 -o "${dir}/${tarball}" "https://get.helm.sh/${tarball}"; then
+    rm -rf "${dir}"
+    return 1
+  fi
+  if ! echo "${HELM_SHA256}  ${dir}/${tarball}" | sha256sum -c --quiet - >/dev/null 2>&1; then
+    echo "ERROR: ${tarball} does not match the pinned SHA-256 checksum" >&2
+    rm -rf "${dir}"
+    return 1
+  fi
+  if ! tar -xzf "${dir}/${tarball}" -C "${dir}" linux-amd64/helm; then
+    rm -rf "${dir}"
+    return 1
+  fi
+  rm -f "${dir}/${tarball}"
+  export PATH="${dir}/linux-amd64:${PATH}"
+}
+
 # Create a per-run bucket per _BUCKET_TYPE (regional | zonal-RAPID | hns |
 # regional or HNS with a Rapid Cache Ultra cache).
 create_typed_bucket() {
@@ -227,7 +261,7 @@ shared_workload_helm_args() {
     --set workload.hfToken="${_HF_TOKEN}"
     --set workload.nodes="${_NODES}"
     --set workload.ranksPerNode="${_RANKS_PER_NODE}"
-    --set workload.requirements="${_REQUIREMENTS}"
+    --set-literal workload.requirements="${_REQUIREMENTS}"
     --set workload.trainingStrategy="${_TRAINING_STRATEGY}"
     --set workload.tensorParallelSize="${_TENSOR_PARALLEL_SIZE}"
     --set workload.dataParallelSize="${_DATA_PARALLEL_SIZE}"
