@@ -65,7 +65,7 @@ Choose a workload with the Cloud Build substitution `_WORKLOAD`.
   processes).
 - Uses the `flex` attention backend; upstream's default `varlen` needs
   FlashAttention 3 in the image.
-- Trains **Llama 3.1 70B** with FP32 master weights and FP32 AdamW states and
+- Trains **Llama 3.1 70B** with FP32 parameter weights and FP32 AdamW states and
   BF16 compute (FSDP2 mixed precision).
 
 CPU results measure I/O behavior, not model compute speed.
@@ -220,7 +220,8 @@ Cloud Build deletes the cluster at the end of each build (unless
 `_SKIP_CLEANUP=true`), and the cache is deleted with it.
 
 To turn the cache off, set the Helm value `workload.hostCachePath=""`. Cloud
-Build does not expose this setting.
+Build does not expose this setting. The TorchTitan chart defaults it to `""`
+because shared GPU clusters may not allow `hostPath` mounts.
 
 ## GPU
 
@@ -231,11 +232,17 @@ and never sets `workload.gpu`, so default Cloud Build runs are CPU only.
   with Helm onto a GPU node pool. It then requests `ranksPerNode` GPUs per pod and
   adds a `nvidia.com/gpu` `NoSchedule` toleration.
 - **TorchTitan (`torchtitan`)**: is a GPU-native workload for **Llama 3.1 70B**
-  that requests `ranksPerNode` GPUs per pod (default 8 GPUs/node across 2 nodes = 16 GPUs)
-  and configures GPUDirect-RDMA (`nccl-plugin-gib`) when deployed on A3 Ultra / H200 clusters.
-  The image (`nvcr.io/nvidia/pytorch:26.08-py3` by default) only provides CUDA and the
-  system libraries; `torch`/`torchao` are replaced with nightlies from
-  `workload.torchNightlyIndex` because the image's build lacks APIs TorchTitan `main` imports.
+  that requests `ranksPerNode` GPUs per pod (default 8 on `a3-ultragpu-8g`) with
+  unprivileged pod networking (preserving Workload Identity) and a DRA RDMA claim
+  (`gpu.rdmaClaimTemplate=default-rdma`). For older clusters without DRA, clear
+  `gpu.rdmaClaimTemplate=""` and set `network.gibVersion` with
+  `network.hostNetwork=true` to use the legacy `nccl-plugin-gib` installer.
+  With `kueueQueue`, multi-node runs must use full nodes
+  (`workload.ranksPerNode` equal to `gpu.gpusPerNode`, default 8), because Kueue
+  topology-aware scheduling packs partial-node pods onto one host.
+  The default image (`nvcr.io/nvidia/pytorch:26.08-py3`, digest-pinned) provides
+  CUDA and system libraries. `torch` and `torchao` are replaced with nightlies
+  from `workload.torchNightlyIndex`.
 
 ## Layout
 
@@ -263,10 +270,11 @@ workloads/
 │   ├── helm_chart/
 │   │   ├── Chart.yaml
 │   │   ├── values_base.yaml
+│   │   ├── torchtitan_common.py  # shared validation and metric emitters
 │   │   ├── torchtitan_train.py   # recipe + instrumented Trainer subclasses
 │   │   ├── launcher.sh
 │   │   ├── requirements.txt
-│   │   └── templates/      # JobSet, headless Service, ConfigMaps
+│   │   └── templates/      # JobSet, optional headless Service, ConfigMaps
 │   └── tests/
 └── adk-agent/
     ├── helm_chart/

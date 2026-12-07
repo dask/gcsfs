@@ -1,5 +1,32 @@
-#!/bin/bash
-set -euxo pipefail
+#!/usr/bin/env bash
+set -euo pipefail
+
+# PID 1 ignores an untrapped SIGTERM, and torchrun installs its own handler only
+# after rendezvous. Keep bash as PID 1, forward TERM/INT to the child (torchrun
+# then stops its ranks), and return the child's exit status.
+run_forwarding_signals() {
+  "$@" &
+  local _tt_child_pid=$!
+  trap 'kill -TERM "$_tt_child_pid" 2>/dev/null || true' TERM INT
+  local rc
+  while :; do
+    rc=0
+    wait "$_tt_child_pid" || rc=$?
+    # wait also returns when a trapped signal arrives; keep waiting for exit.
+    kill -0 "$_tt_child_pid" 2>/dev/null || break
+  done
+  trap - TERM INT
+  return "$rc"
+}
+
+if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then
+  return 0
+fi
+
+# Exit at the next command boundary if the pod is stopped during setup.
+trap 'exit 143' TERM INT
+
+export PYTHONUNBUFFERED=1
 
 echo "Starting TorchTitan GPU workload launcher script..."
 
@@ -12,17 +39,18 @@ if [[ -z "${CKPT_WRITE_PATH:-}" && -z "${CKPT_LOAD_PATH:-}" ]]; then
   echo "ERROR: gcsfs.ckptWritePath (CKPT_WRITE_PATH) is required." >&2
   exit 1
 fi
-# Only gs:// tokenizer sources are staged below; anything else would leave
+# Only gs:// tokenizer sources are staged below. Anything else would leave
 # TorchTitan's hf_assets_path at its upstream default and fail to load.
 if [[ "${MODEL_ID:-}" != gs://* ]]; then
   echo "ERROR: workload.modelId (MODEL_ID) must be a gs:// path (got '${MODEL_ID:-}')." >&2
   exit 1
 fi
 
-# Configure NCCL / GPUDirect-RDMA (gIB) on A3 Ultra / H200 clusters if present
+# Configure legacy GPUDirect-RDMA (gIB) when nccl-plugin-installer mounted /usr/local/gib.
 if [[ -f /usr/local/gib/scripts/set_nccl_env.sh ]]; then
   echo "Sourcing /usr/local/gib/scripts/set_nccl_env.sh..."
   set +u
+  # shellcheck disable=SC1091
   source /usr/local/gib/scripts/set_nccl_env.sh
   set -u
   export NCCL_SOCKET_IFNAME="${NCCL_SOCKET_IFNAME_OVERRIDE:-eth0,eth1}"
@@ -98,8 +126,10 @@ pip install -r /etc/workload-config/requirements.txt
 # Installed separately, pip only warns about datasets' fsspec cap (streaming still works).
 if [[ -n "${REQUIREMENTS:-}" ]]; then
   echo "Installing custom requirements: ${REQUIREMENTS}"
-  pip install --no-cache-dir ${REQUIREMENTS}
-  pip install --no-cache-dir --no-deps --force-reinstall ${REQUIREMENTS}
+  # Helm values may hold one spec per line, so treat newlines as separators.
+  read -r -a REQ_SPECS <<< "${REQUIREMENTS//$'\n'/ }"
+  pip install --no-cache-dir -- "${REQ_SPECS[@]}"
+  pip install --no-cache-dir --no-deps --force-reinstall -- "${REQ_SPECS[@]}"
 else
   pip install --upgrade gcsfs
 fi
@@ -165,7 +195,7 @@ echo "  RDZV_ENDPOINT=${MASTER_ADDR:-127.0.0.1}:${MASTER_PORT:-29500}"
 echo "  TORCHTITAN_FLAVOR=${TORCHTITAN_FLAVOR:-70B}"
 echo "  RECIPE=${TORCHTITAN_MODULE}.${TORCHTITAN_CONFIG}"
 
-torchrun \
+run_forwarding_signals python3 -m torch.distributed.run \
   --nnodes="${NNODES:-1}" \
   --nproc_per_node="${GPUS_PER_NODE:-8}" \
   --rdzv_id="${JOB_UUID:-torchtitan-job}" \
@@ -175,5 +205,3 @@ torchrun \
   --module "${TORCHTITAN_MODULE}" \
   --config "${TORCHTITAN_CONFIG}" \
   "$@"
-
-echo "TorchTitan GPU workload completed successfully."

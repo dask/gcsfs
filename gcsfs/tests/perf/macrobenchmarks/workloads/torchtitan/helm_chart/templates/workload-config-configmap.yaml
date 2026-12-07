@@ -2,6 +2,7 @@ apiVersion: v1
 kind: ConfigMap
 metadata:
   name: "{{ .Release.Name }}-config"
+  namespace: {{ .Release.Namespace | quote }}
 data:
   torchtitan_common.py: |
 {{ .Files.Get "torchtitan_common.py" | indent 4 }}

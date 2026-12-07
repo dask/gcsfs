@@ -11,8 +11,10 @@ import logging
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -26,22 +28,37 @@ if str(HELM_CHART_DIR) not in sys.path:
 import torchtitan_common as common  # noqa: E402
 
 
-def _render(*sets: str) -> list[dict]:
+def _helm_bin() -> str:
     helm_bin = shutil.which("helm") or os.environ.get("HELM_BIN", "")
     if not helm_bin or not os.path.isfile(helm_bin):
         pytest.skip("helm binary not available")
+    return helm_bin
+
+
+def _render_raw(
+    *sets: str, release: str = "tt-llama70b"
+) -> subprocess.CompletedProcess:
     cmd = [
-        helm_bin,
+        _helm_bin(),
         "template",
-        "tt-llama70b",
+        release,
         str(HELM_CHART_DIR),
         "-f",
         str(HELM_CHART_DIR / "values_base.yaml"),
     ]
     for value in sets:
-        cmd += ["--set", value]
-    rendered = subprocess.run(cmd, check=True, capture_output=True, text=True).stdout
-    return [doc for doc in yaml.safe_load_all(rendered) if doc]
+        # "string:key=value" passes the value with --set-string.
+        if value.startswith("string:"):
+            cmd += ["--set-string", value.removeprefix("string:")]
+        else:
+            cmd += ["--set", value]
+    return subprocess.run(cmd, capture_output=True, text=True)
+
+
+def _render(*sets: str, release: str = "tt-llama70b") -> list[dict]:
+    result = _render_raw(*sets, release=release)
+    assert result.returncode == 0, result.stderr
+    return [doc for doc in yaml.safe_load_all(result.stdout) if doc]
 
 
 def _config_map(resources: list[dict], suffix: str) -> dict:
@@ -52,23 +69,31 @@ def _config_map(resources: list[dict], suffix: str) -> dict:
     )
 
 
-def _container_env(resources: list[dict]) -> dict[str, str]:
+def _pod_spec(resources: list[dict]) -> dict:
     jobset = next(r for r in resources if r.get("kind") == "JobSet")
-    pod = jobset["spec"]["replicatedJobs"][0]["template"]["spec"]["template"]["spec"]
-    container = next(c for c in pod["containers"] if "command" in c)
-    return {e["name"]: e.get("value") for e in container["env"]}
+    return jobset["spec"]["replicatedJobs"][0]["template"]["spec"]["template"]["spec"]
+
+
+def _container(resources: list[dict]) -> dict:
+    pod = _pod_spec(resources)
+    return next(c for c in pod["containers"] if "command" in c)
+
+
+def _container_env(resources: list[dict]) -> dict[str, str]:
+    return {e["name"]: e.get("value") for e in _container(resources)["env"]}
 
 
 class TestHelmChartRendering:
-    def test_renders_and_mounts_recipe(self):
+    def test_renders_gpu_dra_default(self):
         resources = _render(
             "workload.nodes=2",
             "workload.ranksPerNode=8",
             "gcsfs.datasetPath=gs://b/dataset16",
             "gcsfs.ckptWritePath=gs://b/checkpoints",
+            "kueueQueue=gpu-queue",
         )
         kinds = {r["kind"] for r in resources}
-        assert {"JobSet", "ConfigMap", "Service"} <= kinds
+        assert {"JobSet", "ConfigMap"} == kinds
 
         config = _config_map(resources, "-config")
         for filename in ("torchtitan_common.py", "torchtitan_train.py"):
@@ -80,19 +105,38 @@ class TestHelmChartRendering:
         launcher = _config_map(resources, "-launcher")["data"]["launcher.sh"]
         assert "-m torchtitan.train" in launcher
 
-        jobset = next(r for r in resources if r["kind"] == "JobSet")
+        jobset = next(r for r in resources if r.get("kind") == "JobSet")
+        assert jobset["metadata"]["labels"]["kueue.x-k8s.io/queue-name"] == "gpu-queue"
         replicated = jobset["spec"]["replicatedJobs"][0]["template"]["spec"]
         assert replicated["parallelism"] == 2
-        pod = replicated["template"]["spec"]
-        container = next(c for c in pod["containers"] if "command" in c)
+        assert (
+            replicated["template"]["metadata"]["annotations"][
+                "kueue.x-k8s.io/podset-preferred-topology"
+            ]
+            == "kubernetes.io/hostname"
+        )
+        pod = _pod_spec(resources)
+        assert pod["affinity"]["podAntiAffinity"]
+        assert not pod.get("hostNetwork")
+        assert not pod.get("initContainers")
+        assert pod["resourceClaims"] == [
+            {"name": "rdma", "resourceClaimTemplateName": "default-rdma"}
+        ]
+        container = _container(resources)
+        assert "securityContext" not in container
         assert container["resources"]["limits"]["nvidia.com/gpu"] == 8
-        assert any(c["name"] == "nccl-plugin-installer" for c in pod["initContainers"])
+        assert container["resources"]["claims"] == [{"name": "rdma"}]
+        assert container["image"].startswith("nvcr.io/nvidia/pytorch:26.08-py3@sha256:")
 
         env = _container_env(resources)
-        assert env["ATTN_BACKEND"] == "flex"
+        assert env["GPUS_PER_NODE"] == "8"
+        # Empty values leave the defaults to the recipe.
+        assert "ATTN_BACKEND" not in env
+        assert "TRAINING_STRATEGY" not in env
         assert env["TORCH_NIGHTLY_INDEX"] == (
             "https://download.pytorch.org/whl/nightly/cu132"
         )
+        assert env["GLOO_SOCKET_IFNAME"] == "eth0"
         assert env["DATASET_PATH"] == "gs://b/dataset16"
         assert env["CKPT_WRITE_PATH"] == "gs://b/checkpoints"
         for removed in (
@@ -102,9 +146,123 @@ class TestHelmChartRendering:
         ):
             assert removed not in env
 
+    def test_renders_gpu_legacy_gib_fallback(self):
+        gib_image = (
+            "us-docker.pkg.dev/gce-ai-infra/gpudirect-gib/nccl-plugin-gib:v1.1.2"
+        )
+        resources = _render(
+            "gpu.rdmaClaimTemplate=",
+            f"network.gibVersion={gib_image}",
+            "network.hostNetwork=true",
+            "network.createHeadlessService=true",
+        )
+        assert "Service" in {r["kind"] for r in resources}
+        pod = _pod_spec(resources)
+        assert pod["hostNetwork"] is True
+        assert "resourceClaims" not in pod
+        assert any(c["name"] == "nccl-plugin-installer" for c in pod["initContainers"])
+        container = _container(resources)
+        assert container["securityContext"]["privileged"] is True
+        assert "claims" not in container["resources"]
+        assert _container_env(resources)["NCCL_PLUGIN_PATH"] == "/usr/local/gib/lib64"
+
+    def test_overrides_reach_container(self):
+        resources = _render(
+            "workload.image=example.com/custom:tag",
+            "workload.attnBackend=varlen",
+            "workload.trainingStrategy=fsdp_sharded",
+        )
+        assert _container(resources)["image"] == "example.com/custom:tag"
+        env = _container_env(resources)
+        assert env["ATTN_BACKEND"] == "varlen"
+        assert env["TRAINING_STRATEGY"] == "fsdp_sharded"
+
+    @pytest.mark.parametrize(
+        "sets",
+        [
+            # A blank DRA template falls back to legacy gIB, even when null.
+            (
+                "gpu.rdmaClaimTemplate=null",
+                "network.gibVersion=gcr.io/x/gib:v1",
+                "network.hostNetwork=true",
+            ),
+            # A null gIB image means no installer, only the DRA claim.
+            ("network.gibVersion=null",),
+        ],
+    )
+    def test_null_values_match_validation(self, sets):
+        resources = _render(*sets)
+        pod = _pod_spec(resources)
+        uses_gib = "initContainers" in pod
+        assert uses_gib is ("resourceClaims" not in pod)
+        assert ("securityContext" in _container(resources)) is uses_gib
+
+    def test_zone_with_null_node_selector(self):
+        pod = _pod_spec(_render("zone=europe-west1-b", "nodeSelector=null"))
+        assert pod["nodeSelector"] == {"topology.kubernetes.io/zone": "europe-west1-b"}
+
+    def test_zone_merges_with_node_selector(self):
+        pod = _pod_spec(_render("zone=europe-west1-b", "nodeSelector.pool=a3-ultra"))
+        assert pod["nodeSelector"] == {
+            "pool": "a3-ultra",
+            "topology.kubernetes.io/zone": "europe-west1-b",
+        }
+
+    @pytest.mark.parametrize(
+        ("value", "expected"),
+        [
+            ("14400", 14400),
+            ("0", None),
+            ("string:activeDeadlineSeconds=0", None),
+            ("string:activeDeadlineSeconds=", None),
+        ],
+    )
+    def test_active_deadline_is_optional(self, value, expected):
+        setting = (
+            value if value.startswith("string:") else f"activeDeadlineSeconds={value}"
+        )
+        jobset = next(r for r in _render(setting) if r.get("kind") == "JobSet")
+        job_spec = jobset["spec"]["replicatedJobs"][0]["template"]["spec"]
+        assert job_spec.get("activeDeadlineSeconds") == expected
+
+    @pytest.mark.parametrize(
+        ("release", "sets", "message"),
+        [
+            (
+                "tt-llama70b",
+                ("network.gibVersion=gcr.io/x/gib:v1",),
+                "cannot both be set",
+            ),
+            (
+                "tt-llama70b",
+                ("network.hostNetwork=true",),
+                "cannot claim the DRA RDMA devices",
+            ),
+            (
+                "tt-llama70b",
+                (
+                    "zone=europe-west1-b",
+                    "nodeSelector.topology\\.kubernetes\\.io/zone=europe-west1-c",
+                ),
+                "conflicts with nodeSelector",
+            ),
+            (
+                "tt-llama70b",
+                (
+                    "kueueQueue=gpu-queue",
+                    "workload.nodes=2",
+                    "workload.ranksPerNode=2",
+                ),
+                "needs full nodes",
+            ),
+        ],
+    )
+    def test_validation_rejects_invalid_values(self, release, sets, message):
+        result = _render_raw(*sets, release=release)
+        assert result.returncode != 0
+        assert message in result.stderr
+
     def test_run_id_is_unique_per_install(self):
-        # Upstream resumes from the latest step-N under <ckptWritePath>/<RUN_ID>,
-        # so RUN_ID must not be the bare release name.
         env = _container_env(_render())
         assert re.fullmatch(r"tt-llama70b-\d{8}-\d{6}", env["RUN_ID"])
 
@@ -122,7 +280,6 @@ class TestHelmChartRendering:
         keep = int(workload["ckptToKeep"])
         assert keep == 0 or keep >= 2
         saves = len(set(range(interval, steps + 1, interval)) | {steps})
-        # Upstream keeps keep-1 old checkpoints before each save.
         assert saves >= keep + 1
 
 
@@ -138,7 +295,6 @@ class TestLauncherFailFast:
         env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin")}
         env.update(self.BASE)
         env.update(overrides)
-        # Every case below must exit at validation, before pip/NCCL setup.
         return subprocess.run(
             ["bash", str(LAUNCHER)],
             env=env,
@@ -163,7 +319,31 @@ class TestLauncherFailFast:
         result = self._run(**overrides)
         assert result.returncode == 1
         assert message in result.stderr
-        assert "pip install" not in result.stderr
+
+    def test_run_forwarding_signals_forwards_term(self, tmp_path):
+        child = tmp_path / "child.sh"
+        child.write_text(
+            "trap 'kill \"$sleeper\"; exit 7' TERM\n"
+            "sleep 30 >/dev/null &\n"
+            "sleeper=$!\n"
+            "wait\n"
+        )
+        proc = subprocess.Popen(
+            [
+                "bash",
+                "-c",
+                f'source "{LAUNCHER}"\n'
+                f'run_forwarding_signals bash "{child}" || echo "rc=$?"',
+            ],
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+        time.sleep(1)
+        start = time.monotonic()
+        proc.send_signal(signal.SIGTERM)
+        out, _ = proc.communicate(timeout=10)
+        assert "rc=7" in out
+        assert time.monotonic() - start < 5
 
 
 class TestCommonHelpers:
