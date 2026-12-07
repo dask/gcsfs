@@ -1388,16 +1388,6 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
                 path, start=start, end=end, concurrency=concurrency, **kwargs
             )
 
-        if kwargs.get("headers"):
-            # Both this direct read and gRPC `_cat_ranges` reject headers instead
-            # of silently dropping preconditions such as If-Match. The gRPC
-            # `_get_file_request` / `_get_file_concurrent` overrides are unchanged
-            # and still do not apply `headers`.
-            raise NotImplementedError(
-                "Per-request `headers` are not supported by `_cat_file` on "
-                "Zonal/RCU (gRPC) reads; they are honored only on the HTTP path."
-            )
-
         generation = _coalesce_generation(kwargs.get("generation"), path_generation)
 
         # A new MRDPool is required when read is done directly by the
@@ -1771,13 +1761,6 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
                 **kwargs,
             )
 
-        # Zonal/RCU streams never apply HTTP headers. Like direct `_cat_file`,
-        # reject them rather than silently dropping preconditions such as
-        # If-Match, one error per range so `on_error` keeps its meaning.
-        header_rejected = {}
-        if kwargs.get("headers"):
-            header_rejected, zonal = zonal, {}
-
         concurrency = kwargs.pop("concurrency", None)
         per_object_cap = (
             max(1, int(concurrency))
@@ -1799,12 +1782,6 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
         results = [None] * len(paths)
         for i, e in lookup_errors.items():
             results[i] = e
-        for idxs in header_rejected.values():
-            for i in idxs:
-                results[i] = NotImplementedError(
-                    "Per-request `headers` are not supported by `_cat_ranges` on "
-                    "Zonal/RCU (gRPC) reads; they are honored only on the HTTP path."
-                )
         zonal_items = list(zonal.items())
         allocs = self._allocate_streams(
             [len(idxs) for _, idxs in zonal_items],

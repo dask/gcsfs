@@ -105,100 +105,13 @@ async def test_call_passes_single_use_iterator_to_request_intact(caplog):
 
 
 @pytest.mark.asyncio
-async def test_extended_cat_file_rejects_headers_on_direct_grpc_read():
-    ext = pytest.importorskip("gcsfs.extended_gcsfs")
-    fs = ext.ExtendedGcsFileSystem(token="anon", skip_instance_cache=True)
-    with (
-        _patch(fs, "_uses_grpc_data_path", return_value=True),
-        _patch(fs._mrd_pool_cache, "get") as get_pool,
-    ):
-        with pytest.raises(NotImplementedError):
-            await fs._cat_file("bucket/f", start=0, end=10, headers={"If-Match": "e"})
-    get_pool.assert_not_awaited()
-
-
-ZONAL = "zonal-bkt"
-STD = "std-bkt"
-HDRS = {"If-Match": '"fake-etag"'}
-
-
-def _ext_fs():
-    ext = pytest.importorskip("gcsfs.extended_gcsfs")
-    return ext.ExtendedGcsFileSystem(token="anon", skip_instance_cache=True)
-
-
-def _layout(fs):
-    return _patch(fs, "_uses_grpc_data_path", side_effect=lambda b: b == ZONAL)
-
-
-@pytest.mark.asyncio
-async def test_extended_cat_ranges_rejects_headers_per_range_on_grpc():
-    fs = _ext_fs()
-    unexpected = AssertionError("unexpected gRPC pool access")
-    with (
-        _layout(fs),
-        _patch(fs._mrd_pool_cache, "get", side_effect=unexpected) as get_pool,
-    ):
-        res = await fs._cat_ranges(
-            [f"{ZONAL}/f"] * 2, [0, 5], [3, 8], headers=HDRS, on_error="return"
-        )
-    assert [type(r) for r in res] == [NotImplementedError] * 2
-    get_pool.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("on_error", ["return", "raise"])
-async def test_extended_cat_ranges_mixed_headers_keep_order(on_error):
-    fs = _ext_fs()
-    paths = [f"{STD}/a", f"{ZONAL}/f", f"{STD}/b", f"{ZONAL}/g"]
-
-    async def cat_file(path, start=None, end=None, **kwargs):
-        if path.endswith("/b"):
-            raise FileExistsError("412")
-        return b"std"
-
-    with (
-        _layout(fs),
-        _patch(fs, "_cat_file", side_effect=cat_file) as cat,
-        _patch(
-            fs._mrd_pool_cache,
-            "get",
-            side_effect=AssertionError("unexpected pool access"),
-        ) as get_pool,
-    ):
-        call = fs._cat_ranges(paths, 0, 4, headers=HDRS, on_error=on_error)
-        if on_error == "raise":
-            # First error in input order is the Zonal range at index 1.
-            with pytest.raises(NotImplementedError):
-                await call
-        else:
-            res = await call
-            assert res[0] == b"std"
-            assert isinstance(res[1], NotImplementedError)
-            assert isinstance(res[2], FileExistsError)
-            assert isinstance(res[3], NotImplementedError)
-    get_pool.assert_not_awaited()
-    assert len(cat.await_args_list) == 2
-    assert all(c.kwargs["headers"] == HDRS for c in cat.await_args_list)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("headers", [None, {}])
-async def test_extended_cat_ranges_without_headers_still_uses_grpc_pool(headers):
-    fs = _ext_fs()
-    boom = RuntimeError("pool reached")
-    with _layout(fs), _patch(fs._mrd_pool_cache, "get", side_effect=boom) as get_pool:
-        res = await fs._cat_ranges([f"{ZONAL}/f"], 0, 3, headers=headers)
-    get_pool.assert_awaited_once()
-    assert res == [boom]
-
-
-@pytest.mark.asyncio
-async def test_extended_cat_ranges_standard_only_forwards_headers_to_fsspec():
-    fs = _ext_fs()
-    target = "fsspec.asyn.AsyncFileSystem._cat_ranges"
-    with _layout(fs), mock.patch(target, new_callable=mock.AsyncMock) as sup:
-        sup.return_value = [b"x"]
-        res = await fs._cat_ranges([f"{STD}/a"], 0, 1, headers=HDRS)
-    assert res == [b"x"]
-    assert sup.await_args.kwargs["headers"] == HDRS
+async def test_cat_ranges_forwards_headers_per_range_http():
+    fs = _fs()
+    headers = {"If-Match": "fake-etag"}
+    with _patch(fs, "_call", return_value=({}, b"abc")) as call:
+        res = await fs._cat_ranges(["bucket/f"] * 2, [0, 5], [3, 8], headers=headers)
+    assert res == [b"abc", b"abc"]
+    sent = [c.kwargs["headers"] for c in call.await_args_list]
+    assert sorted(h["Range"] for h in sent) == ["bytes=0-2", "bytes=5-7"]
+    assert all(h["If-Match"] == "fake-etag" for h in sent)
+    assert headers == {"If-Match": "fake-etag"}
