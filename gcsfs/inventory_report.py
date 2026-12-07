@@ -428,6 +428,12 @@ class InventoryReport:
 
     @staticmethod
     def _create_csv_reader(content, delimiter):
+        if (
+            not isinstance(delimiter, str)
+            or len(delimiter) != 1
+            or delimiter in ('"', "\r", "\n")
+        ):
+            raise ValueError(f"Unsupported CSV delimiter: {delimiter!r}.")
         return csv.reader(
             io.StringIO(content, newline=""),
             delimiter=delimiter,
