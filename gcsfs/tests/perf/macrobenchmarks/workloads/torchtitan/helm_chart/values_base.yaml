@@ -112,7 +112,8 @@ workload:
   # Parallelism and checkpointing strategy. Empty uses the recipe default:
   # "model_parallel_sharded" on GPU and "fsdp_sharded" (SimpleFSDP) on TPU.
   #   - "fsdp_sharded": 1D FSDP2 (GPU) or SimpleFSDP (TPU) + sharded DCP
-  #   - "model_parallel_sharded": Up to 5D parallelism (PP + HSDP + CP + TP) + sharded DCP
+  #   - "model_parallel_sharded": Up to 5D parallelism (PP + HSDP + CP + TP) + sharded DCP.
+  #     The TPU recipe rejects contextParallelSize > 1.
   #     WORLD_SIZE = pipelineParallelSize * dpReplicateSize * dataParallelSize * contextParallelSize * tensorParallelSize
   trainingStrategy: ""
   tensorParallelSize: 4

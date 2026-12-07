@@ -390,6 +390,19 @@ class TestHelmChartRendering:
                 (*TPU_REQUIRED_SETS, "network.gibVersion=gcr.io/x/gib:v1"),
                 "only supported when accelerator=gpu",
             ),
+            (
+                "tt-tpu",
+                (*TPU_REQUIRED_SETS, "network.hostNetwork=true"),
+                "only supported with legacy gIB on accelerator=gpu",
+            ),
+            (
+                "tt-tpu",
+                (
+                    *TPU_REQUIRED_SETS,
+                    "nodeSelector.cloud\\.google\\.com/gke-tpu-topology=2x2x8",
+                ),
+                "conflicts with the chart's",
+            ),
         ],
     )
     def test_validation_rejects_invalid_values(self, release, sets, message):

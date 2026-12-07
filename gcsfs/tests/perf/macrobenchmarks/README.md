@@ -22,7 +22,7 @@ Choose a workload with the Cloud Build substitution `_WORKLOAD`.
 | :-- | :-- | :-- |
 | `hf-datasets-pytorch-lightning` (Cloud Build `_WORKLOAD` default) | Hugging Face Datasets streaming → PyTorch Lightning, launched with `torchrun` | CPU only. See below. |
 | `ray-data-ray-train-pytorch` (Cloud Build `_WORKLOAD`) | Ray Data → Ray Train `TorchTrainer` | CPU by default. GPU with `workload.gpu=true`. |
-| `torchtitan` (Helm deployment on GPU or TPU cluster) | TorchTitan `Trainer` (up to 5D parallelism: `PP` + `HSDP` + `CP` + `TP`) with a Grain dataloader streaming Parquet over `gcsfs` and TorchTitan's DCP checkpointer writing to `gs://` | Multi-node GPU (`pytorch/torchtitan@main`) and TPU (`google-pytorch/torchtitan@main` over TorchTPU) training and checkpointing benchmark for **Llama 3.1 70B**. |
+| `torchtitan` (Helm deployment on GPU or TPU cluster) | TorchTitan `Trainer` (up to 5D parallelism on GPU: `PP` + `HSDP` + `CP` + `TP`. TPU has no `CP`) with a Grain dataloader streaming Parquet over `gcsfs` and TorchTitan's DCP checkpointer writing to `gs://` | Multi-node GPU (`pytorch/torchtitan@main`) and TPU (`google-pytorch/torchtitan@main` over TorchTPU) training and checkpointing benchmark for **Llama 3.1 70B**. |
 | `adk-agent` (Cloud Build `_WORKLOAD`, with `_SCENARIO`) | ADK `FsspecArtifactService` over `gcsfs`, driven by `adk_bench.py` | CPU only, one pod. See below. |
 
 **Lightning workload**
@@ -143,9 +143,9 @@ The defaults are `nodes: 2` and `ranksPerNode: 4`, which gives 8 ranks.
 | :-- | :-- | :-- | :-- | :-- |
 | `ddp` | DDP | DDP | Unsupported (70B requires sharding) | One file, written by rank 0 |
 | `fsdp_full` | FSDP (`FSDPStrategy`) | FSDP2 | Unsupported (70B uses sharded DCP) | One file, written by rank 0 |
-| `fsdp_sharded` | FSDP (`FSDPStrategy`) | FSDP2 | 1D FSDP2 | One shard per rank |
+| `fsdp_sharded` | FSDP (`FSDPStrategy`) | FSDP2 | 1D FSDP2 (GPU) or SimpleFSDP (TPU) | One shard per rank |
 | `model_parallel_full` | `ModelParallelStrategy` | FSDP2 + tensor parallel | Unsupported (70B uses sharded DCP) | One file, written by rank 0 |
-| `model_parallel_sharded` | `ModelParallelStrategy` | FSDP2 + tensor parallel | Up to 5D Parallelism (`PP`, `dp_replicate`, `dp_shard`, `CP`, `TP`) | One shard per rank |
+| `model_parallel_sharded` | `ModelParallelStrategy` | FSDP2 + tensor parallel | Up to 5D Parallelism (`PP`, `dp_replicate`, `dp_shard`, `CP`, `TP`). TPU rejects `CP` | One shard per rank |
 
 ## Checkpoints
 

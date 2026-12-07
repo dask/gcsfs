@@ -39,6 +39,9 @@
   {{- if .Values.network.gibVersion -}}
     {{- fail "network.gibVersion is only supported when accelerator=gpu" -}}
   {{- end -}}
+  {{- if .Values.network.hostNetwork -}}
+    {{- fail "network.hostNetwork=true is only supported with legacy gIB on accelerator=gpu. Host networking bypasses the GKE metadata server that Workload Identity needs" -}}
+  {{- end -}}
   {{- $prio := .Values.tpu.priority | default "" | toString -}}
   {{- if and $prio (not (has $prio (list "medium" "low" "very-low"))) -}}
     {{- fail (printf "tpu.priority must be empty or one of medium, low, very-low (got %q)" $prio) -}}
@@ -49,6 +52,15 @@
   {{- end -}}
   {{- if not (index .Values.tpu.topology (toString (int .Values.workload.nodes))) -}}
     {{- fail (printf "no tpu.topology entry configured for workload.nodes=%v" .Values.workload.nodes) -}}
+  {{- end -}}
+  {{- $tpuSelector := dict "cloud.google.com/gke-tpu-accelerator" (toString .Values.tpu.accelerator) "cloud.google.com/gke-tpu-topology" (include "torchtitan.tpuTopology" .) -}}
+  {{- if and (gt (int .Values.workload.nodes) 1) .Values.tpu.multiNodePlacementPolicy -}}
+    {{- $_ := set $tpuSelector "cloud.google.com/placement-policy-name" (toString .Values.tpu.multiNodePlacementPolicy) -}}
+  {{- end -}}
+  {{- range $key, $value := $tpuSelector -}}
+    {{- if and (hasKey $nodeSelector $key) (ne (toString (index $nodeSelector $key)) $value) -}}
+      {{- fail (printf "nodeSelector %s=%q conflicts with the chart's %q. Set it through the tpu.* values instead" $key (toString (index $nodeSelector $key)) $value) -}}
+    {{- end -}}
   {{- end -}}
 {{- end -}}
 {{- end -}}
