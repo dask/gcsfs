@@ -79,6 +79,53 @@ from torch.distributed.tensor.parallel import (
 )
 from torchdata.stateful_dataloader import StatefulDataLoader
 
+
+# TODO: Remove this workaround once a `datasets` release includes
+# https://github.com/huggingface/datasets/pull/9085.
+def _patch_datasets_worker_restore():
+    """Avoid premature worker state_dict load in datasets >= 5.1.
+
+    In datasets 5.1/5.2, ``IterableDataset._iter_pytorch()`` calls
+    ``_prepare_ex_iterable_for_iteration()`` before sharding by DataLoader
+    worker, then shards by worker and calls ``ex_iterable.load_state_dict()``
+    again. With ``max_buffer_input_shards > 1``, ``InterleavedShardsExamplesIterable``
+    sizes its state list to ``min(num_shards, max_buffer_input_shards)``: the
+    pre-worker-sharded iterable has a longer list than the saved worker state,
+    raising ``IndexError: list index out of range`` in ``_inner_load_state_dict``.
+    Skipping the redundant pre-sharding load inside DataLoader workers lets
+    ``_iter_pytorch()`` load the saved worker state after worker sharding.
+    Called at module import time so ``forkserver`` workers apply it before
+    iterating the dataset.
+    """
+    orig_prepare = getattr(
+        datasets.IterableDataset, "_prepare_ex_iterable_for_iteration", None
+    )
+    if orig_prepare is None or getattr(
+        orig_prepare, "_gcsfs_worker_restore_patched", False
+    ):
+        return
+
+    def _prepare_skip_worker_state_load(self, *args, **kwargs):
+        starting_state_dict = getattr(self, "_starting_state_dict", None)
+        if (
+            torch.utils.data.get_worker_info() is not None
+            and starting_state_dict is not None
+        ):
+            self._starting_state_dict = None
+            try:
+                return orig_prepare(self, *args, **kwargs)
+            finally:
+                self._starting_state_dict = starting_state_dict
+        return orig_prepare(self, *args, **kwargs)
+
+    _prepare_skip_worker_state_load._gcsfs_worker_restore_patched = True
+    datasets.IterableDataset._prepare_ex_iterable_for_iteration = (
+        _prepare_skip_worker_state_load
+    )
+
+
+_patch_datasets_worker_restore()
+
 # ---- Logging --------------------------------------------------------------
 log_level = os.getenv("LOG_LEVEL", "INFO").upper()
 storage_log_level = os.getenv("GCSFS_LOG_LEVEL", "INFO").upper()
@@ -294,8 +341,9 @@ def build_train_dataset(
 
     - Projection is pushed to GCS via columns=["text"].
     - Shuffling permutes shard list before split_dataset_by_node.
-    - max_buffer_input_shards improves shuffle quality but divides num_shards.
-      Unless the result is a multiple of world_size, split_dataset_by_node
+    - max_buffer_input_shards improves shuffle quality; since datasets 5.1 it
+      interleaves shards within each node/worker and keeps num_shards.
+      Unless num_shards is a multiple of world_size, split_dataset_by_node
       falls back to per-sample round-robin and every rank reads the whole
       dataset (world_size x read amplification); warned about below.
     """
@@ -320,8 +368,8 @@ def build_train_dataset(
             logging.warning(
                 "dataset_num_shards=%d is not a multiple of world_size=%d; "
                 "every rank will read the entire dataset (%dx read "
-                "amplification). Adjust max_buffer_input_shards or the "
-                "dataset's shard count.",
+                "amplification). Make the dataset's Parquet file count a "
+                "multiple of world_size.",
                 ds.num_shards,
                 world_size,
                 world_size,
@@ -919,7 +967,7 @@ if __name__ == "__main__":
     # GPU memory; harmless on CPU, where the model never forwards.
     model = transformers.AutoModelForCausalLM.from_pretrained(
         model_id,
-        torch_dtype=torch.bfloat16,
+        dtype=torch.bfloat16,
         local_files_only=use_local_files_only,
         use_cache=False,
     )

@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+from typing import Optional
 
 from gcsfs.tests.perf.microbenchmarks.parameters import IOBenchmarkParameters
 
@@ -14,4 +15,5 @@ class PutBenchmarkParameters(IOBenchmarkParameters):
     provided by ``IOBenchmarkParameters``.
     """
 
-    pass
+    # None follows the gcsfs default. False and True set the option.
+    parallel_upload: Optional[bool] = None

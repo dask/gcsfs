@@ -14,6 +14,19 @@ from gcsfs.tests.perf.microbenchmarks.conftest import MB
 
 MIN_TIME_THRESHOLD = 1e-6  # 1 microsecond
 
+# Each --bucket-types value and the argparse dest of the bucket flag it needs.
+BUCKET_TYPE_TO_BUCKET_ARG = {
+    "regional": "regional_bucket",
+    "zonal": "zonal_bucket",
+    "hns": "hns_bucket",
+    "standard_rcu_z": "standard_rcu_bucket",
+    "standard_rcu_warm": "standard_rcu_bucket",
+    "standard_rcu_cold": "standard_rcu_bucket",
+    "hns_rcu_z": "hns_rcu_bucket",
+    "hns_rcu_warm": "hns_rcu_bucket",
+    "hns_rcu_cold": "hns_rcu_bucket",
+}
+
 
 def _setup_environment(args):
     """
@@ -26,12 +39,39 @@ def _setup_environment(args):
         args (argparse.Namespace): The parsed command-line arguments.
 
     """
+    standard_rcu_bucket = getattr(args, "standard_rcu_bucket", None)
+    hns_rcu_bucket = getattr(args, "hns_rcu_bucket", None)
+    bucket_types = getattr(args, "bucket_types", None)
+
     # Validate that at least one bucket is provided
-    if not any([args.regional_bucket, args.zonal_bucket, args.hns_bucket]):
+    if not any(
+        [
+            args.regional_bucket,
+            args.zonal_bucket,
+            args.hns_bucket,
+            standard_rcu_bucket,
+            hns_rcu_bucket,
+        ]
+    ):
         logging.error(
-            "At least one of --regional-bucket, --zonal-bucket, or --hns-bucket must be provided."
+            "At least one of --regional-bucket, --zonal-bucket, --hns-bucket, "
+            "--standard-rcu-bucket, or --hns-rcu-bucket must be provided."
         )
         sys.exit(1)
+
+    if bucket_types:
+        bucket_args = {BUCKET_TYPE_TO_BUCKET_ARG[b_type] for b_type in bucket_types}
+        missing_flags = [
+            "--" + dest.replace("_", "-")
+            for dest in sorted(bucket_args)
+            if not getattr(args, dest, None)
+        ]
+        if missing_flags:
+            logging.error(
+                f"--bucket-types {' '.join(bucket_types)} requires "
+                f"{', '.join(missing_flags)} to be provided."
+            )
+            sys.exit(1)
 
     # Set environment variables for buckets
     os.environ["GCSFS_TEST_BUCKET"] = (
@@ -41,11 +81,25 @@ def _setup_environment(args):
         args.zonal_bucket if args.zonal_bucket else ""
     )
     os.environ["GCSFS_HNS_TEST_BUCKET"] = args.hns_bucket if args.hns_bucket else ""
+    os.environ["GCSFS_STANDARD_RCU_TEST_BUCKET"] = (
+        standard_rcu_bucket if standard_rcu_bucket else ""
+    )
+    os.environ["GCSFS_HNS_RCU_TEST_BUCKET"] = hns_rcu_bucket if hns_rcu_bucket else ""
     os.environ["GCSFS_EXPERIMENTAL_ZB_HNS_SUPPORT"] = "true"
     os.environ["STORAGE_EMULATOR_HOST"] = "https://storage.googleapis.com"
 
     if args.config:
         os.environ["GCSFS_BENCHMARK_FILTER"] = ",".join(args.config)
+
+    if bucket_types:
+        os.environ["GCSFS_BENCHMARK_BUCKET_TYPES"] = ",".join(bucket_types)
+    else:
+        os.environ.pop("GCSFS_BENCHMARK_BUCKET_TYPES", None)
+
+    if getattr(args, "parallel_upload", False):
+        os.environ["GCSFS_BENCHMARK_PARALLEL_UPLOAD"] = "true"
+    else:
+        os.environ.pop("GCSFS_BENCHMARK_PARALLEL_UPLOAD", None)
 
 
 def _run_benchmarks(results_dir, args):
@@ -291,6 +345,7 @@ def _create_table_row(row):
         _format_mb(throughput_val),
         f"{float(row.get('cpu_max_global', 0)):.2f}",
         _format_mb(row.get("mem_max", 0)),
+        row.get("parallel_upload", "N/A"),
     ]
 
 
@@ -337,6 +392,7 @@ def _print_csv_to_shell(report_path):
             "Mean Throughput (MiB/s)",
             "Max CPU (%)",
             "Max Memory (MiB)",
+            "Parallel Upload",
         ]
         table = PrettyTable()
         table.set_style(TableStyle.MARKDOWN)
@@ -378,6 +434,28 @@ def main():
     parser.add_argument(
         "--hns-bucket",
         help="Name of the HNS GCS bucket to use for benchmarks.",
+    )
+    parser.add_argument(
+        "--standard-rcu-bucket",
+        help="Name of the flat (non-HNS) RCU-enabled GCS bucket to use for benchmarks.",
+    )
+    parser.add_argument(
+        "--hns-rcu-bucket",
+        help="Name of the HNS RCU-enabled GCS bucket to use for benchmarks.",
+    )
+    parser.add_argument(
+        "--bucket-types",
+        nargs="+",
+        choices=list(BUCKET_TYPE_TO_BUCKET_ARG),
+        help=(
+            "Optional list of bucket_type values to run "
+            "(e.g., --bucket-types standard_rcu_z standard_rcu_warm)."
+        ),
+    )
+    parser.add_argument(
+        "--parallel-upload",
+        action="store_true",
+        help="Run each pipe and put case with parallel uploads off and then on.",
     )
     parser.add_argument(
         "--log",

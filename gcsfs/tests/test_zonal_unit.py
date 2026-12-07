@@ -9,6 +9,7 @@ from unittest import mock
 
 import aiohttp
 import pytest
+from fsspec.callbacks import Callback
 from google.cloud.storage.asyncio.async_multi_range_downloader import (
     AsyncMultiRangeDownloader,
 )
@@ -21,6 +22,7 @@ from gcsfs.extended_gcsfs import (
     BucketLayout,
     ExtendedGcsFileSystem,
     _close_pool,
+    _get_mrd_size,
     initiate_upload,
     simple_upload,
     upload_chunk,
@@ -71,6 +73,7 @@ def test_open_uses_default_blocksize_and_consistency_from_fs(
             assert isinstance(f, GCSFile)
             assert isinstance(f, ZonalFile) is bucket_type_val.uses_grpc_data_path
             assert f.blocksize == extended_gcsfs.default_block_size
+            assert f.cache_type == "adaptive"
             assert type(f.checker) is ConsistencyChecker
 
 
@@ -84,19 +87,28 @@ def test_open_uses_correct_blocksize_and_consistency_for_all_bucket_types(
 
     custom_filesystem_block_size = 100 * 1024 * 1024
     extended_gcsfs = extended_gcs_factory(
-        block_size=custom_filesystem_block_size, consistency="md5"
+        block_size=custom_filesystem_block_size,
+        consistency="md5",
+        cache_type="readahead",
     )
 
     with gcs_bucket_mocks(csv_data, bucket_type_val=bucket_type_val):
         with extended_gcsfs.open(csv_file_path, "rb") as f:
             assert f.blocksize == custom_filesystem_block_size
+            assert f.cache_type == "readahead"
+            assert f.cache_source == "explicit"
             assert isinstance(f.checker, MD5Checker)
 
         file_block_size = 1024 * 1024
         with extended_gcsfs.open(
-            csv_file_path, "rb", block_size=file_block_size, consistency="size"
+            csv_file_path,
+            "rb",
+            block_size=file_block_size,
+            consistency="size",
+            cache_type="none",
         ) as f:
             assert f.blocksize == file_block_size
+            assert f.cache_type == "none"
             assert isinstance(f.checker, SizeChecker)
 
 
@@ -274,8 +286,8 @@ async def test_cat_file_warning_on_missing_persisted_size(
     """
     Tests that a warning is logged in cat_file when MRD has no 'persisted_size' attribute.
     """
-    with gcs_bucket_mocks(json_data, bucket_type_val=bucket_layout):
-        # 'persisted_size' is set to None in the mock downloader
+    with gcs_bucket_mocks(json_data, bucket_type_val=bucket_layout) as mocks:
+        mocks["pool"].persisted_size = None
         with (
             caplog.at_level(logging.WARNING, logger="gcsfs"),
             mock.patch.object(
@@ -286,6 +298,33 @@ async def test_cat_file_warning_on_missing_persisted_size(
             result = await extended_gcsfs._cat_file(file_path, start=0, end=10)
             assert "Falling back to _info() to get the file size" in caplog.text
             assert result == json_data[:10]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mrd_size, pool_size, expected",
+    [
+        (200, 133, 200),
+        (0, 133, 0),
+        (None, 133, 133),
+        (None, 0, 0),
+        (None, None, None),
+    ],
+)
+async def test_get_mrd_size_prefers_mrd_and_falls_back_to_pool(
+    mrd_size, pool_size, expected
+):
+    """_get_mrd_size prefers the checked-out MRD's size and falls back to MRDPool."""
+    from gcsfs.zb_hns_utils import MRDPool
+
+    mock_mrd = mock.AsyncMock(spec=AsyncMultiRangeDownloader)
+    mock_mrd.persisted_size = mrd_size
+
+    mock_pool = mock.AsyncMock(spec=MRDPool)
+    mock_pool.persisted_size = pool_size
+    mock_pool.get_mrd.return_value.__aenter__.return_value = mock_mrd
+
+    assert await _get_mrd_size(mock_pool) == expected
 
 
 @pytest.mark.asyncio
@@ -1000,7 +1039,7 @@ async def test_cat_ranges_zonal_closes_all_buffers_when_close_raises(
     assert all(b.close.call_count == 1 for b in created)
 
 
-def test_resolve_cache_config():
+def test_resolve_cache_config(monkeypatch):
     """Tests _resolve_cache_config logic under various kwargs configurations."""
     from gcsfs.extended_gcsfs import ExtendedGcsFileSystem
 
@@ -1028,6 +1067,19 @@ def test_resolve_cache_config():
     assert c_type == "adaptive"
     assert c_source == "default"
 
+    # 5. Disabled via kwarg
+    c_type, c_source = ExtendedGcsFileSystem._resolve_cache_config(
+        {"use_experimental_adaptive_prefetching": False}
+    )
+    assert c_type == "readahead"
+    assert c_source == "default"
+
+    # 6. Disabled via env var
+    monkeypatch.setenv("USE_EXPERIMENTAL_ADAPTIVE_PREFETCHING", "false")
+    c_type, c_source = ExtendedGcsFileSystem._resolve_cache_config({})
+    assert c_type == "readahead"
+    assert c_source == "default"
+
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
@@ -1035,7 +1087,6 @@ def test_resolve_cache_config():
     [
         {"metadatain": {"key": "value"}},
         {"fixed_key_metadata": {"key": "value"}},
-        {"kms_key_name": "key_name"},
         {"consistency": "md5"},
         {"content_type": "text/plain"},
     ],
@@ -1059,6 +1110,7 @@ async def test_simple_upload_zonal_unsupported_params(
         "will be ignored" in r.message and r.levelname == "WARNING"
         for r in caplog.records
     )
+    assert not any("kms_key_name" in r.message for r in caplog.records)
 
 
 @pytest.mark.asyncio
@@ -1067,7 +1119,6 @@ async def test_simple_upload_zonal_unsupported_params(
     [
         {"metadata": {"key": "value"}},
         {"fixed_key_metadata": {"key": "value"}},
-        {"kms_key_name": "key_name"},
         {"content_type": "text/plain"},
     ],
 )
@@ -1087,6 +1138,214 @@ async def test_initiate_upload_zonal_unsupported_params(
         "will be ignored" in r.message and r.levelname == "WARNING"
         for r in caplog.records
     )
+    assert not any("kms_key_name" in r.message for r in caplog.records)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "upload_fn",
+    [simple_upload, gcsfs.core.simple_upload],
+    ids=["extended_simple_upload", "core_simple_upload"],
+)
+async def test_simple_upload_zonal_kms_key_name_raises_without_preconditions(
+    async_gcs, zonal_write_mocks, file_path, upload_fn
+):
+    """simple_upload on Zonal buckets rejects kms_key_name before AAOW when Preconditions is None."""
+    bucket, object_name, _ = async_gcs.split_path(file_path)
+    with mock.patch("gcsfs.zb_hns_utils.Preconditions", None):
+        with pytest.raises(
+            NotImplementedError,
+            match="AsyncAppendableObjectWriter.from_blob accepts Preconditions",
+        ):
+            await upload_fn(
+                async_gcs,
+                bucket=bucket,
+                key=object_name,
+                datain=b"secret",
+                kms_key_name="key_name",
+            )
+
+    zonal_write_mocks["init_aaow"].assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "initiate_fn",
+    [initiate_upload, gcsfs.core.initiate_upload],
+    ids=["extended_initiate_upload", "core_initiate_upload"],
+)
+async def test_initiate_upload_zonal_kms_key_name_raises_without_preconditions(
+    async_gcs, zonal_write_mocks, file_path, initiate_fn
+):
+    """initiate_upload on Zonal buckets rejects kms_key_name before AAOW when Preconditions is None."""
+    bucket, object_name, _ = async_gcs.split_path(file_path)
+    with mock.patch("gcsfs.zb_hns_utils.Preconditions", None):
+        with pytest.raises(
+            NotImplementedError,
+            match="AsyncAppendableObjectWriter.from_blob accepts Preconditions",
+        ):
+            await initiate_fn(
+                fs=async_gcs,
+                bucket=bucket,
+                key=object_name,
+                kms_key_name="key_name",
+            )
+
+    zonal_write_mocks["init_aaow"].assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("method", ["pipe_file", "put_file", "_init_aaow"])
+async def test_pipe_and_put_file_zonal_kms_key_name_raises_without_preconditions(
+    async_gcs, zonal_write_mocks, file_path, method, tmp_path
+):
+    """_pipe_file, _put_file, and _init_aaow on Zonal buckets reject kms_key_name
+    before AAOW when Preconditions is None."""
+    bucket, object_name, _ = async_gcs.split_path(file_path)
+    lpath = tmp_path / "payload.bin"
+    lpath.write_bytes(b"secret")
+    with mock.patch("gcsfs.zb_hns_utils.Preconditions", None):
+        with pytest.raises(
+            NotImplementedError,
+            match="AsyncAppendableObjectWriter.from_blob accepts Preconditions",
+        ):
+            if method == "pipe_file":
+                await async_gcs._pipe_file(
+                    file_path, b"secret", kms_key_name="key_name"
+                )
+            elif method == "put_file":
+                await async_gcs._put_file(
+                    str(lpath), file_path, kms_key_name="key_name"
+                )
+            else:
+                await async_gcs._init_aaow(bucket, object_name, kms_key_name="key_name")
+
+    zonal_write_mocks["init_aaow"].assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "entry_point",
+    [
+        "simple_upload",
+        "core_simple_upload",
+        "initiate_upload",
+        "core_initiate_upload",
+        "pipe_file",
+        "put_file",
+    ],
+)
+async def test_zonal_uploads_forward_kms_key_name_when_preconditions_available(
+    async_gcs, zonal_write_mocks, file_path, caplog, entry_point, tmp_path
+):
+    """When Preconditions is available on Zonal buckets, simple_upload, initiate_upload,
+    _pipe_file, and _put_file forward kms_key_name to init_aaow without warning."""
+    bucket, object_name, _ = async_gcs.split_path(file_path)
+    lpath = tmp_path / "payload.bin"
+    lpath.write_bytes(b"secret")
+
+    with (
+        mock.patch("gcsfs.zb_hns_utils.Preconditions", object()),
+        caplog.at_level(logging.WARNING, logger="gcsfs"),
+    ):
+        if entry_point == "simple_upload":
+            await simple_upload(
+                async_gcs,
+                bucket=bucket,
+                key=object_name,
+                datain=b"secret",
+                kms_key_name="key_name",
+            )
+        elif entry_point == "core_simple_upload":
+            await gcsfs.core.simple_upload(
+                async_gcs,
+                bucket=bucket,
+                key=object_name,
+                datain=b"secret",
+                kms_key_name="key_name",
+            )
+        elif entry_point == "initiate_upload":
+            await initiate_upload(
+                fs=async_gcs,
+                bucket=bucket,
+                key=object_name,
+                kms_key_name="key_name",
+            )
+        elif entry_point == "core_initiate_upload":
+            await gcsfs.core.initiate_upload(
+                fs=async_gcs,
+                bucket=bucket,
+                key=object_name,
+                kms_key_name="key_name",
+            )
+        elif entry_point == "pipe_file":
+            await async_gcs._pipe_file(file_path, b"secret", kms_key_name="key_name")
+        else:
+            await async_gcs._put_file(str(lpath), file_path, kms_key_name="key_name")
+
+    zonal_write_mocks["init_aaow"].assert_awaited_once()
+    assert (
+        zonal_write_mocks["init_aaow"].await_args.kwargs["kms_key_name"] == "key_name"
+    )
+    assert not any("will be ignored" in r.message for r in caplog.records)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "entry_point",
+    [
+        "open_wb",
+        "open_ab",
+        "open_xb",
+        "simple_upload",
+        "initiate_upload",
+        "pipe_file",
+        "put_file",
+        "_init_aaow",
+    ],
+)
+async def test_zonal_writes_reject_kms_key_name_with_crypto_key_version(
+    extended_gcsfs, async_gcs, zonal_write_mocks, file_path, entry_point, tmp_path
+):
+    """Zonal write entry points reject kms_key_name containing /cryptoKeyVersions/ up front."""
+    bucket, object_name, _ = async_gcs.split_path(file_path)
+    lpath = tmp_path / "payload.bin"
+    lpath.write_bytes(b"secret")
+    versioned_key = "projects/p/locations/l/keyRings/r/cryptoKeys/k/cryptoKeyVersions/1"
+
+    with (
+        mock.patch("gcsfs.zb_hns_utils.Preconditions", object()),
+        pytest.raises(
+            ValueError,
+            match="kms_key_name must not include /cryptoKeyVersions/",
+        ),
+    ):
+        if entry_point.startswith("open_"):
+            mode = entry_point.removeprefix("open_")
+            extended_gcsfs.open(file_path, mode, kms_key_name=versioned_key)
+        elif entry_point == "simple_upload":
+            await simple_upload(
+                async_gcs,
+                bucket=bucket,
+                key=object_name,
+                datain=b"secret",
+                kms_key_name=versioned_key,
+            )
+        elif entry_point == "initiate_upload":
+            await initiate_upload(
+                fs=async_gcs,
+                bucket=bucket,
+                key=object_name,
+                kms_key_name=versioned_key,
+            )
+        elif entry_point == "pipe_file":
+            await async_gcs._pipe_file(file_path, b"secret", kms_key_name=versioned_key)
+        elif entry_point == "put_file":
+            await async_gcs._put_file(str(lpath), file_path, kms_key_name=versioned_key)
+        else:
+            await async_gcs._init_aaow(bucket, object_name, kms_key_name=versioned_key)
+
+    zonal_write_mocks["init_aaow"].assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -1329,7 +1588,8 @@ async def test_get_file_warning_on_missing_persisted_size(
     """
     Tests that a warning is logged in _get_file when MRD has no 'persisted_size' attribute.
     """
-    with gcs_bucket_mocks(json_data, bucket_type_val=bucket_layout):
+    with gcs_bucket_mocks(json_data, bucket_type_val=bucket_layout) as mocks:
+        mocks["pool"].persisted_size = None
         lpath = tmp_path / "output.txt"
         with (
             caplog.at_level(logging.WARNING, logger="gcsfs"),
@@ -1416,6 +1676,555 @@ async def test_get_file_exception_cleanup(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("bucket_layout", GRPC_READ_LAYOUTS)
+@pytest.mark.parametrize(
+    "size, kwargs, expected_ranges",
+    [
+        pytest.param(
+            133,
+            {"chunksize": 50},
+            [(0, 50), (50, 50), (100, 33)],
+            id="partial_last_chunk",
+        ),
+        pytest.param(100, {"chunksize": 50}, [(0, 50), (50, 50)], id="exact_multiple"),
+        pytest.param(133, {}, [(0, 133)], id="default_chunksize"),
+        pytest.param(0, {}, [], id="empty_object"),
+    ],
+)
+async def test_get_file_last_chunk_requests_only_remaining_bytes(
+    async_gcs,
+    gcs_bucket_mocks,
+    caplog,
+    tmp_path,
+    file_path,
+    bucket_layout,
+    size,
+    kwargs,
+    expected_ranges,
+):
+    """
+    Tests that _get_file asks only for the remaining bytes in the last chunk, so
+    a size that is not a multiple of the chunk size does not log a short read.
+    """
+    data = bytes(range(size))
+
+    with gcs_bucket_mocks(data, bucket_type_val=bucket_layout) as mocks:
+        lpath = tmp_path / "output.txt"
+        with (
+            caplog.at_level(logging.WARNING, logger="gcsfs"),
+            mock.patch.object(
+                async_gcs,
+                "_info",
+                new_callable=mock.AsyncMock,
+                return_value={"size": len(data)},
+            ) as mock_info,
+        ):
+            await async_gcs._get_file(file_path, str(lpath), **kwargs)
+
+        requested = [
+            call.args[0][0][:2]
+            for call in mocks["downloader"].download_ranges.await_args_list
+        ]
+        assert requested == expected_ranges
+        mock_info.assert_not_awaited()
+        assert not caplog.records
+        assert lpath.read_bytes() == data
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bucket_layout", GRPC_READ_LAYOUTS)
+async def test_get_file_stops_at_persisted_size_of_growing_object(
+    async_gcs, gcs_bucket_mocks, caplog, tmp_path, file_path, bucket_layout
+):
+    """
+    Tests that _get_file downloads exactly persisted_size bytes, without an
+    error, when an unfinalized object has grown past the size the MRD reported.
+    """
+    server_data = bytes(range(200))
+    persisted_size = 133
+
+    with gcs_bucket_mocks(server_data, bucket_type_val=bucket_layout) as mocks:
+        mocks["downloader"].persisted_size = persisted_size
+        lpath = tmp_path / "output.txt"
+        with caplog.at_level(logging.WARNING, logger="gcsfs"):
+            await async_gcs._get_file(file_path, str(lpath), chunksize=50)
+
+        requested = [
+            call.args[0][0][:2]
+            for call in mocks["downloader"].download_ranges.await_args_list
+        ]
+        assert requested == [(0, 50), (50, 50), (100, 33)]
+        assert "Short read" not in caplog.text
+        assert lpath.read_bytes() == server_data[:persisted_size]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bucket_layout", GRPC_READ_LAYOUTS)
+@pytest.mark.parametrize(
+    "server_size, stale_size, seed_dircache, kwargs",
+    [
+        pytest.param(0, 0, False, {}, id="empty_unfinalized"),
+        pytest.param(200, 0, False, {}, id="stale_zero"),
+        pytest.param(200, 133, True, {"chunksize": 50}, id="stale_dircache"),
+        pytest.param(200_000, 4096 * 32, False, {}, id="stale_chunksize_multiple"),
+        pytest.param(
+            6 * 1024 * 1024 + 1234,
+            6 * 1024 * 1024,
+            False,
+            {},
+            id="stale_above_concurrent_threshold",
+        ),
+    ],
+)
+async def test_get_file_streams_unfinalized_object_without_persisted_size(
+    async_gcs,
+    gcs_bucket_mocks,
+    caplog,
+    tmp_path,
+    file_path,
+    bucket_layout,
+    server_size,
+    stale_size,
+    seed_dircache,
+    kwargs,
+):
+    """
+    Tests that _get_file streams the full unfinalized object via (0, 0, writer)
+    without calling _info() or truncating at stale metadata sizes when neither
+    the MRD nor MRDPool has persisted_size.
+    """
+    pattern = bytes(range(256))
+    server_data = (pattern * ((server_size + 255) // 256))[:server_size]
+
+    async def stream_ranges(read_requests, metadata=None):
+        for offset, length, buffer in read_requests:
+            end = None if length == 0 else offset + length
+            buffer.write(server_data[offset:end])
+
+    with gcs_bucket_mocks(server_data, bucket_type_val=bucket_layout) as mocks:
+        mocks["pool"].finalized = False
+        mocks["pool"].persisted_size = None
+        mocks["pool"].details = {"size": stale_size, "timeFinalized": None}
+        mocks["downloader"].persisted_size = None
+        mocks["downloader"].download_ranges.side_effect = stream_ranges
+
+        if seed_dircache:
+            parent = async_gcs._parent(file_path)
+            async_gcs.dircache[parent] = [
+                {
+                    "name": file_path,
+                    "size": stale_size,
+                    "type": "file",
+                    "timeFinalized": None,
+                }
+            ]
+            info_patch = mock.patch.object(async_gcs, "_info", wraps=async_gcs._info)
+        else:
+            info_patch = mock.patch.object(
+                async_gcs,
+                "_info",
+                new_callable=mock.AsyncMock,
+                return_value={"size": stale_size, "timeFinalized": None},
+            )
+
+        updates = []
+        cb = Callback(
+            hooks={"progress": lambda size, value, **_: updates.append((size, value))}
+        )
+        lpath = tmp_path / "output.txt"
+        with (
+            caplog.at_level(logging.WARNING, logger="gcsfs"),
+            info_patch as spy_info,
+            mock.patch("gcsfs.retry.asyncio.sleep", new_callable=mock.AsyncMock),
+        ):
+            await async_gcs._get_file(file_path, str(lpath), callback=cb, **kwargs)
+
+        requested = [
+            call.args[0][0][:2]
+            for call in mocks["downloader"].download_ranges.await_args_list
+        ]
+        assert requested == [(0, 0)]
+        spy_info.assert_not_awaited()
+        assert not caplog.records
+        assert lpath.read_bytes() == server_data
+        assert cb.size is None
+        assert cb.value == server_size
+        expected_updates = (
+            [(None, 0), (None, server_size)] if server_size else [(None, 0)]
+        )
+        assert updates == expected_updates
+        assert mocks["pool"].close.await_count == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bucket_layout", GRPC_READ_LAYOUTS)
+async def test_get_file_short_read_from_downloader(
+    async_gcs, gcs_bucket_mocks, caplog, tmp_path, file_path, bucket_layout
+):
+    """
+    Tests that _get_file still logs a short read, raises ClientError and removes
+    the local file when the downloader delivers fewer bytes than requested.
+    """
+    data = bytes(range(133))
+    delivered = data[:120]
+
+    async def under_deliver(read_requests, metadata=None):
+        for offset, length, buffer in read_requests:
+            buffer.write(delivered[offset : offset + length])
+
+    with gcs_bucket_mocks(data, bucket_type_val=bucket_layout) as mocks:
+        mocks["downloader"].persisted_size = len(data)
+        mocks["downloader"].download_ranges.side_effect = under_deliver
+        lpath = tmp_path / "output.txt"
+        with (
+            caplog.at_level(logging.WARNING, logger="gcsfs"),
+            # _get_file_concurrent retries the ClientError; skip the real backoff.
+            mock.patch("gcsfs.retry.asyncio.sleep", new_callable=mock.AsyncMock),
+            pytest.raises(
+                aiohttp.ClientError,
+                match="Expected 133 bytes, but only received 120 bytes",
+            ),
+        ):
+            await async_gcs._get_file(file_path, str(lpath), chunksize=50)
+
+        assert "Short read detected" in caplog.text
+        assert not lpath.exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bucket_layout", GRPC_READ_LAYOUTS)
+@pytest.mark.parametrize("chunksize", [None, 0, -1])
+async def test_get_file_request_rejects_invalid_chunksize(
+    async_gcs, gcs_bucket_mocks, tmp_path, file_path, bucket_layout, chunksize
+):
+    """
+    Tests that _get_file_request rejects a chunksize that can never work before
+    it opens an MRD pool or the local file.
+    """
+    with gcs_bucket_mocks(json_data, bucket_type_val=bucket_layout) as mocks:
+        mocks["downloader"].persisted_size = len(json_data)
+        lpath = tmp_path / "output.txt"
+        with pytest.raises(ValueError, match="chunksize must be a positive integer"):
+            await async_gcs._get_file_request(
+                file_path, str(lpath), chunksize=chunksize
+            )
+
+        mocks["pool_cache_get"].assert_not_called()
+        assert not lpath.exists()
+
+
+def _md5_b64(payload: bytes) -> str:
+    import base64
+    import hashlib
+
+    return base64.b64encode(hashlib.md5(payload).digest()).decode()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bucket_layout", GRPC_READ_LAYOUTS)
+@pytest.mark.parametrize("consistency", ["md5", "crc32c", "size"])
+@pytest.mark.parametrize("use_fs_default", [False, True])
+async def test_get_file_request_validates_consistency(
+    async_gcs,
+    gcs_bucket_mocks,
+    monkeypatch,
+    tmp_path,
+    file_path,
+    bucket_layout,
+    consistency,
+    use_fs_default,
+):
+    """
+    Tests that the single-stream gRPC download runs the requested consistency
+    check, whether it comes from the call or from the filesystem default.
+    """
+    _enable_crc32c_checker(monkeypatch)
+    kwargs = {}
+    if use_fs_default:
+        monkeypatch.setattr(async_gcs, "consistency", consistency)
+    else:
+        kwargs["consistency"] = consistency
+
+    with gcs_bucket_mocks(json_data, bucket_type_val=bucket_layout) as mocks:
+        mocks["downloader"].persisted_size = len(json_data)
+        mocks["pool"].details = {
+            "size": len(json_data),
+            "md5Hash": _md5_b64(json_data),
+            "crc32c": _crc32c_b64(json_data),
+        }
+        lpath = tmp_path / "output.txt"
+        with mock.patch(
+            "gcsfs.extended_gcsfs.get_consistency_checker",
+            wraps=gcsfs.extended_gcsfs.get_consistency_checker,
+        ) as spy_checker:
+            await async_gcs._get_file_request(
+                file_path, str(lpath), chunksize=50, **kwargs
+            )
+
+        spy_checker.assert_called_once_with(consistency)
+        assert lpath.read_bytes() == json_data
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bucket_layout", GRPC_READ_LAYOUTS)
+@pytest.mark.parametrize(
+    "consistency, bad_details",
+    [
+        pytest.param("md5", {"md5Hash": _md5_b64(b"wrong")}, id="md5"),
+        pytest.param("crc32c", {"crc32c": "AAAAAA=="}, id="crc32c"),
+    ],
+)
+async def test_get_file_request_checksum_mismatch_removes_file(
+    async_gcs,
+    gcs_bucket_mocks,
+    monkeypatch,
+    tmp_path,
+    file_path,
+    bucket_layout,
+    consistency,
+    bad_details,
+):
+    """
+    Tests that a checksum mismatch on the single-stream gRPC download raises
+    ChecksumError and does not keep the local file.
+    """
+    from gcsfs.retry import ChecksumError
+
+    _enable_crc32c_checker(monkeypatch)
+
+    with gcs_bucket_mocks(json_data, bucket_type_val=bucket_layout) as mocks:
+        mocks["downloader"].persisted_size = len(json_data)
+        mocks["pool"].details = {"size": len(json_data), **bad_details}
+        lpath = tmp_path / "output.txt"
+        with pytest.raises(ChecksumError):
+            await async_gcs._get_file_request(
+                file_path, str(lpath), consistency=consistency
+            )
+
+        assert not lpath.exists()
+        mocks["pool"].close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bucket_layout", GRPC_READ_LAYOUTS)
+@pytest.mark.parametrize("consistency", ["md5", "crc32c"])
+@pytest.mark.parametrize("stale", [False, True])
+async def test_get_file_request_missing_hash_raises_not_implemented(
+    async_gcs,
+    gcs_bucket_mocks,
+    monkeypatch,
+    tmp_path,
+    file_path,
+    bucket_layout,
+    consistency,
+    stale,
+):
+    """
+    Tests that a requested hash the object metadata does not have (as md5 on
+    Zonal objects) raises NotImplementedError, whether or not the metadata size
+    is stale, instead of skipping the check, and that no local file is kept.
+    """
+    _enable_crc32c_checker(monkeypatch)
+
+    with gcs_bucket_mocks(json_data, bucket_type_val=bucket_layout) as mocks:
+        mocks["downloader"].persisted_size = len(json_data)
+        mocks["pool"].details = {"size": 10 if stale else len(json_data)}
+        lpath = tmp_path / "output.txt"
+        with pytest.raises(NotImplementedError, match=f"No {consistency} checksum"):
+            await async_gcs._get_file_request(
+                file_path, str(lpath), consistency=consistency
+            )
+
+        assert not lpath.exists()
+        mocks["downloader"].download_ranges.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bucket_layout", GRPC_READ_LAYOUTS)
+async def test_get_file_checksum_mismatch_removes_file(
+    async_gcs, gcs_bucket_mocks, monkeypatch, tmp_path, file_path, bucket_layout
+):
+    """
+    Tests that `consistency` passed to _get_file reaches the single-stream gRPC
+    download: a crc32c mismatch raises ChecksumError and removes the local file.
+    """
+    from gcsfs.retry import ChecksumError
+
+    _enable_crc32c_checker(monkeypatch)
+
+    with gcs_bucket_mocks(json_data, bucket_type_val=bucket_layout) as mocks:
+        mocks["downloader"].persisted_size = len(json_data)
+        mocks["pool"].details = {"size": len(json_data), "crc32c": "AAAAAA=="}
+        lpath = tmp_path / "output.txt"
+        with (
+            # _get_file_concurrent retries the ChecksumError; skip the real backoff.
+            mock.patch("gcsfs.retry.asyncio.sleep", new_callable=mock.AsyncMock),
+            pytest.raises(ChecksumError),
+        ):
+            await async_gcs._get_file(file_path, str(lpath), consistency="crc32c")
+
+        assert not lpath.exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bucket_layout", GRPC_READ_LAYOUTS)
+@pytest.mark.parametrize("consistency", ["md5", "crc32c"])
+async def test_get_file_request_stale_metadata_falls_back_to_size_check(
+    async_gcs,
+    gcs_bucket_mocks,
+    monkeypatch,
+    caplog,
+    tmp_path,
+    file_path,
+    bucket_layout,
+    consistency,
+):
+    """
+    Tests that hashes of stale metadata, which describe a shorter prefix than
+    the MRD's persisted_size, are not compared against the downloaded bytes.
+    """
+    _enable_crc32c_checker(monkeypatch)
+    stale = json_data[:10]
+
+    with gcs_bucket_mocks(json_data, bucket_type_val=bucket_layout) as mocks:
+        mocks["downloader"].persisted_size = len(json_data)
+        mocks["pool"].details = {
+            "size": len(stale),
+            "md5Hash": _md5_b64(stale),
+            "crc32c": _crc32c_b64(stale),
+        }
+        lpath = tmp_path / "output.txt"
+        with (
+            caplog.at_level(logging.WARNING, logger="gcsfs"),
+            mock.patch(
+                "gcsfs.extended_gcsfs.get_consistency_checker",
+                wraps=gcsfs.extended_gcsfs.get_consistency_checker,
+            ) as spy_checker,
+        ):
+            await async_gcs._get_file_request(
+                file_path, str(lpath), consistency=consistency
+            )
+
+        spy_checker.assert_called_once_with("size")
+        assert f"checking 'size' instead of {consistency!r}" in caplog.text
+        assert lpath.read_bytes() == json_data
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bucket_layout", GRPC_READ_LAYOUTS)
+@pytest.mark.parametrize("consistency", ["md5", "crc32c"])
+@pytest.mark.parametrize(
+    "stale_details",
+    [
+        pytest.param({"size": 10}, id="absent_hash"),
+        pytest.param({"size": 10, "md5Hash": None, "crc32c": None}, id="null_hash"),
+    ],
+)
+async def test_get_file_missing_hash_stale_metadata_raises_not_implemented(
+    async_gcs,
+    gcs_bucket_mocks,
+    monkeypatch,
+    tmp_path,
+    file_path,
+    bucket_layout,
+    consistency,
+    stale_details,
+):
+    """
+    Tests that public _get_file (default concurrency=4, <= 5 MiB) does not
+    bypass the missing-hash NotImplementedError guard when dircache/metadata
+    size lags behind persisted_size.
+    """
+    _enable_crc32c_checker(monkeypatch)
+
+    with gcs_bucket_mocks(json_data, bucket_type_val=bucket_layout) as mocks:
+        mocks["downloader"].persisted_size = len(json_data)
+        mocks["pool"].details = dict(stale_details)
+        lpath = tmp_path / "output.txt"
+        with pytest.raises(NotImplementedError, match=f"No {consistency} checksum"):
+            await async_gcs._get_file(file_path, str(lpath), consistency=consistency)
+
+        assert not lpath.exists()
+        mocks["downloader"].download_ranges.assert_not_awaited()
+        mocks["pool"].close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bucket_layout", GRPC_READ_LAYOUTS)
+@pytest.mark.parametrize("consistency", ["md5", "crc32c"])
+async def test_get_file_unfinalized_unknown_size_missing_hash_raises(
+    async_gcs,
+    gcs_bucket_mocks,
+    monkeypatch,
+    tmp_path,
+    file_path,
+    bucket_layout,
+    consistency,
+):
+    """
+    Tests that unfinalized reads with unknown stream size still raise
+    NotImplementedError when the requested hash is absent from metadata.
+    """
+    _enable_crc32c_checker(monkeypatch)
+
+    with gcs_bucket_mocks(json_data, bucket_type_val=bucket_layout) as mocks:
+        mocks["pool"].finalized = False
+        mocks["pool"].persisted_size = None
+        mocks["pool"].details = {"size": 0, "timeFinalized": None}
+        mocks["downloader"].persisted_size = None
+        lpath = tmp_path / "output.txt"
+        with pytest.raises(NotImplementedError, match=f"No {consistency} checksum"):
+            await async_gcs._get_file(file_path, str(lpath), consistency=consistency)
+
+        assert not lpath.exists()
+        mocks["downloader"].download_ranges.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bucket_layout", GRPC_READ_LAYOUTS)
+@pytest.mark.parametrize("consistency", ["size", "crc32c"])
+async def test_get_file_unfinalized_unknown_size_warns_when_skipping_consistency(
+    async_gcs,
+    gcs_bucket_mocks,
+    monkeypatch,
+    caplog,
+    tmp_path,
+    file_path,
+    bucket_layout,
+    consistency,
+):
+    """
+    Tests that unfinalized reads with unknown stream size log a warning when a
+    non-'none' consistency check cannot be run, and still download the object.
+    """
+    _enable_crc32c_checker(monkeypatch)
+
+    async def stream_ranges(read_requests, metadata=None):
+        for offset, length, buffer in read_requests:
+            end = None if length == 0 else offset + length
+            buffer.write(json_data[offset:end])
+
+    with gcs_bucket_mocks(json_data, bucket_type_val=bucket_layout) as mocks:
+        mocks["pool"].finalized = False
+        mocks["pool"].persisted_size = None
+        mocks["pool"].details = {
+            "size": 10,
+            "timeFinalized": None,
+            "crc32c": _crc32c_b64(json_data[:10]),
+        }
+        mocks["downloader"].persisted_size = None
+        mocks["downloader"].download_ranges.side_effect = stream_ranges
+        lpath = tmp_path / "output.txt"
+        with caplog.at_level(logging.WARNING, logger="gcsfs"):
+            await async_gcs._get_file(file_path, str(lpath), consistency=consistency)
+
+        assert (
+            f"Skipping {consistency!r} consistency check for unfinalized" in caplog.text
+        )
+        assert lpath.read_bytes() == json_data
+
+
+@pytest.mark.asyncio
 async def test_merge_zonal_not_supported(async_gcs, zonal_write_mocks):
     """Test _merge for Zonal buckets raises NotImplementedError."""
     path = f"{TEST_ZONAL_BUCKET}/merged_file"
@@ -1459,9 +2268,14 @@ async def test_async_grpc_client_init_quota_project(
     Verifies that ExtendedGcsFileSystem initializes AsyncGrpcClient
     with the correct quota_project_id in ClientOptions derived from requester_pays.
     """
-    project = "dummy-billing-project"
+    from google.auth.credentials import Credentials
 
-    fs = ExtendedGcsFileSystem(project=project, requester_pays=requester_pays)
+    project = "dummy-billing-project"
+    creds = mock.Mock(spec=Credentials)
+
+    fs = ExtendedGcsFileSystem(
+        project=project, token=creds, requester_pays=requester_pays
+    )
 
     with mock.patch("gcsfs.extended_gcsfs.AsyncGrpcClient") as mock_grpc_client:
         # Trigger client initialization
@@ -1472,6 +2286,206 @@ async def test_async_grpc_client_init_quota_project(
         client_options = kwargs.get("client_options")
         assert client_options is not None
         assert client_options.quota_project_id == expected_quota_project
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "token, endpoint_url, env_updates, expected_endpoint",
+    [
+        ("anon", None, {}, "storage.googleapis.com"),
+        ("anon", None, {"GOOGLE_CLOUD_UNIVERSE_DOMAIN": ""}, "storage.googleapis.com"),
+        (
+            "anon",
+            None,
+            {"GOOGLE_CLOUD_UNIVERSE_DOMAIN": "example.com"},
+            "storage.example.com",
+        ),
+        (
+            "anon",
+            "https://custom-gcs.example.com:8443/v1",
+            {},
+            "custom-gcs.example.com:8443",
+        ),
+        (
+            "anon",
+            "HTTPS://custom-gcs.example.com:8443",
+            {},
+            "custom-gcs.example.com:8443",
+        ),
+        ("anon", "localhost:9000", {}, "localhost:9000"),
+        (None, None, {}, "storage.googleapis.com"),
+        (
+            "anon",
+            None,
+            {"STORAGE_EMULATOR_HOST": "https://localhost:4443"},
+            "localhost:4443",
+        ),
+        (
+            "anon",
+            None,
+            {"STORAGE_EMULATOR_HOST": "HTTPS://localhost:4443"},
+            "localhost:4443",
+        ),
+    ],
+)
+async def test_anon_grpc_client_uses_secure_channel_on_non_http(
+    monkeypatch, token, endpoint_url, env_updates, expected_endpoint
+):
+    """Anonymous gRPC clients must use TLS for https:// and scheme-less endpoints."""
+    import grpc
+    from google.cloud import _storage_v2 as storage_v2
+    from google.cloud.storage.asyncio.async_grpc_client import AsyncGrpcClient
+
+    monkeypatch.delenv("STORAGE_EMULATOR_HOST", raising=False)
+    monkeypatch.delenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", raising=False)
+    for key, val in env_updates.items():
+        monkeypatch.setenv(key, val)
+    if token is None:
+        monkeypatch.setattr(
+            "gcsfs.credentials.GoogleCredentials._connect_google_default",
+            mock.Mock(side_effect=ValueError("no default")),
+        )
+        monkeypatch.setattr(
+            "gcsfs.credentials.GoogleCredentials._connect_cache",
+            mock.Mock(side_effect=ValueError("no cache")),
+        )
+        monkeypatch.setattr(
+            "gcsfs.credentials.GoogleCredentials._connect_cloud",
+            mock.Mock(side_effect=ValueError("no cloud")),
+        )
+
+    fs_kwargs = {"token": token, "skip_instance_cache": True}
+    if endpoint_url is not None:
+        fs_kwargs["endpoint_url"] = endpoint_url
+
+    mock_channel = mock.MagicMock(spec=grpc.aio.Channel)
+    mock_channel.close = mock.AsyncMock()
+    mock_channel._unary_unary_interceptors = []
+    transport_cls = storage_v2.StorageAsyncClient.get_transport_class("grpc_asyncio")
+
+    with (
+        mock.patch.object(
+            transport_cls,
+            "create_channel",
+            wraps=transport_cls.create_channel,
+        ) as create_channel_fn,
+        mock.patch(
+            "grpc.aio.secure_channel",
+            return_value=mock_channel,
+        ) as secure_channel_fn,
+        mock.patch(
+            "grpc.aio.insecure_channel",
+            side_effect=AssertionError("insecure_channel must not be called"),
+        ),
+        mock.patch.object(
+            AsyncGrpcClient,
+            "_create_anonymous_client",
+            side_effect=AssertionError("AsyncGrpcClient insecure path must not run"),
+        ),
+    ):
+        fs = ExtendedGcsFileSystem(**fs_kwargs)
+        client = await fs._get_grpc_client()
+
+        assert isinstance(client, AsyncGrpcClient)
+        create_channel_fn.assert_called_once()
+        create_kwargs = create_channel_fn.call_args.kwargs
+        assert create_kwargs["host"] == expected_endpoint
+        assert create_kwargs["quota_project_id"] is None
+        assert create_kwargs["attempt_direct_path"] is False
+        assert isinstance(
+            create_kwargs["credentials"],
+            gcsfs.extended_gcsfs.AnonymousCredentials,
+        )
+
+        secure_channel_fn.assert_called_once()
+        args, kwargs = secure_channel_fn.call_args
+        assert args[0] == expected_endpoint
+        assert isinstance(args[1], grpc.ChannelCredentials)
+        options = dict(kwargs["options"])
+        assert "python-gcsfs/" in options["grpc.primary_user_agent"]
+        assert client.grpc_client.transport.grpc_channel is mock_channel
+
+        expected_universe = (
+            env_updates.get("GOOGLE_CLOUD_UNIVERSE_DOMAIN") or "googleapis.com"
+        )
+        assert client.grpc_client.universe_domain == expected_universe
+        if hasattr(AsyncGrpcClient, "universe_domain"):
+            assert client.universe_domain == expected_universe
+
+        await fs._close_resources()
+        mock_channel.close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "endpoint_url, env_updates, expected_endpoint",
+    [
+        (None, {"STORAGE_EMULATOR_HOST": "http://localhost:4443"}, "localhost:4443"),
+        (None, {"STORAGE_EMULATOR_HOST": "localhost:4443"}, "localhost:4443"),
+        ("http://localhost:9000", {}, "localhost:9000"),
+        ("HTTP://localhost:9000", {}, "localhost:9000"),
+    ],
+)
+async def test_anon_grpc_client_uses_emulator_path_on_http(
+    monkeypatch, endpoint_url, env_updates, expected_endpoint
+):
+    """Explicit http:// emulator endpoints continue to use AsyncGrpcClient."""
+    monkeypatch.delenv("STORAGE_EMULATOR_HOST", raising=False)
+    for key, val in env_updates.items():
+        monkeypatch.setenv(key, val)
+
+    fs_kwargs = {"token": "anon", "skip_instance_cache": True}
+    if endpoint_url is not None:
+        fs_kwargs["endpoint_url"] = endpoint_url
+
+    with (
+        mock.patch(
+            "grpc.aio.secure_channel",
+            side_effect=AssertionError("secure_channel must not be called for http://"),
+        ),
+        mock.patch("gcsfs.extended_gcsfs.AsyncGrpcClient") as mock_grpc_client,
+    ):
+        fs = ExtendedGcsFileSystem(**fs_kwargs)
+        await fs._get_grpc_client()
+
+        mock_grpc_client.assert_called_once()
+        kwargs = mock_grpc_client.call_args.kwargs
+        assert isinstance(
+            kwargs["credentials"],
+            gcsfs.extended_gcsfs.AnonymousCredentials,
+        )
+        assert kwargs["client_options"].api_endpoint == expected_endpoint
+
+
+@pytest.mark.asyncio
+async def test_anon_grpc_client_empty_endpoint_raises(monkeypatch):
+    fs = ExtendedGcsFileSystem(token="anon", skip_instance_cache=True)
+    monkeypatch.setattr(
+        ExtendedGcsFileSystem,
+        "_grpc_location",
+        property(lambda self: ""),
+    )
+    with pytest.raises(ValueError, match="api_endpoint"):
+        await fs._get_grpc_client()
+
+
+def test_anon_grpc_client_reuses_caller_client_info():
+    from google.api_core.client_info import ClientInfo
+    from google.api_core.client_options import ClientOptions
+    from google.cloud.storage.asyncio.async_grpc_client import AsyncGrpcClient
+
+    custom_info = ClientInfo(user_agent="custom-agent/1.0")
+    with mock.patch.object(
+        AsyncGrpcClient, "_create_async_grpc_client", return_value=mock.Mock()
+    ) as create_client_fn:
+        gcsfs.extended_gcsfs._SecureAnonymousAsyncGrpcClient(
+            credentials=gcsfs.extended_gcsfs.AnonymousCredentials(),
+            client_info=custom_info,
+            client_options=ClientOptions(api_endpoint="storage.googleapis.com"),
+        )
+    create_client_fn.assert_called_once()
+    assert create_client_fn.call_args.kwargs["client_info"] is custom_info
+    assert create_client_fn.call_args.kwargs["attempt_direct_path"] is False
 
 
 @pytest.mark.asyncio
@@ -1835,6 +2849,7 @@ async def test_get_file_concurrent_downloads_persisted_size(
     mock_info = mock.AsyncMock(return_value=details)
 
     async def fake_cat_file(rpath, start=None, end=None, **kwargs):
+        assert "consistency" not in kwargs
         return data[start:end]
 
     # Act
@@ -1851,6 +2866,7 @@ async def test_get_file_concurrent_downloads_persisted_size(
             concurrency=2,
             chunk_size=3 * 1024 * 1024,
             max_prefetch_size=6 * 1024 * 1024,
+            consistency=consistency,
         )
 
     # Assert
@@ -1909,6 +2925,50 @@ async def test_get_file_concurrent_crc32c_mismatch_raises(
             max_prefetch_size=6 * 1024 * 1024,
         )
 
+    assert pool.closed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bucket_layout", GRPC_READ_LAYOUTS)
+@pytest.mark.parametrize("stale", [False, True])
+async def test_get_file_concurrent_missing_md5_raises_not_implemented(
+    tmp_path, bucket_layout, stale
+):
+    """Test _get_file_concurrent raises NotImplementedError when md5Hash is missing."""
+    from types import SimpleNamespace
+
+    from gcsfs.extended_gcsfs import ExtendedGcsFileSystem
+
+    size = 6 * 1024 * 1024
+    lpath = tmp_path / "out.bin"
+    details = {"size": 1024 * 1024 if stale else size, "generation": "123"}
+    pool = _make_fake_mrd_pool(persisted_size=size, details=details)
+    fs = ExtendedGcsFileSystem(
+        token="anon",
+        loop=asyncio.get_running_loop(),
+        skip_instance_cache=True,
+    )
+    fs._mrd_pool_cache = SimpleNamespace(get=mock.AsyncMock(return_value=pool))
+    mock_cat_file = mock.AsyncMock()
+
+    with (
+        mock.patch.object(
+            fs, "_lookup_bucket_layout", new=mock.AsyncMock(return_value=bucket_layout)
+        ),
+        mock.patch.object(fs, "_cat_file", new=mock_cat_file),
+        pytest.raises(NotImplementedError, match="No md5 checksum"),
+    ):
+        await fs._get_file_concurrent(
+            "zonal-bucket/obj.bin",
+            str(lpath),
+            concurrency=2,
+            chunk_size=3 * 1024 * 1024,
+            max_prefetch_size=6 * 1024 * 1024,
+            consistency="md5",
+        )
+
+    assert not lpath.exists()
+    mock_cat_file.assert_not_awaited()
     assert pool.closed
 
 
@@ -2036,9 +3096,12 @@ async def test_anywhere_cache_bucket_writes_stay_on_http(extended_gcsfs, async_g
 @pytest.mark.parametrize(
     "bucket_layout", [layouts.STANDARD_RCU, layouts.HIERARCHICAL_RCU]
 )
-async def test_core_upload_helpers_route_rcu_to_extended(async_gcs, bucket_layout):
-    """core.simple_upload and core.initiate_upload hand RCU buckets to gRPC."""
+async def test_core_upload_helpers_route_rcu_to_extended_with_rcu_rapid_write(
+    async_gcs, bucket_layout
+):
+    """With rcu_rapid_write, core.simple_upload and core.initiate_upload hand RCU buckets to gRPC."""
     with (
+        mock.patch.object(async_gcs, "rcu_rapid_write", True),
         mock.patch.object(
             async_gcs,
             "_lookup_bucket_layout",
@@ -2057,3 +3120,693 @@ async def test_core_upload_helpers_route_rcu_to_extended(async_gcs, bucket_layou
 
     mock_ext_simple_upload.assert_awaited_once()
     mock_ext_initiate_upload.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "suffix", ["#123", "?generation=123", "#variant?generation=123"]
+)
+async def test_pipe_zonal_rejects_specific_generation(
+    async_gcs, zonal_write_mocks, suffix
+):
+    async_gcs.version_aware = True
+    async_gcs._grpc_client = mock.AsyncMock()
+    with mock.patch.object(async_gcs, "_get_grpc_client", new_callable=mock.AsyncMock):
+        with pytest.raises(
+            ValueError, match="Cannot write to specific object generation"
+        ):
+            await async_gcs._pipe_file(
+                f"{TEST_ZONAL_BUCKET}/file{suffix}", b"replacement"
+            )
+    zonal_write_mocks["init_aaow"].assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "suffix,generation", [("", "123"), ("#123", None), ("?generation=123", None)]
+)
+def test_zonal_append_preserves_generation(
+    extended_gcsfs, zonal_write_mocks, suffix, generation
+):
+    extended_gcsfs.version_aware = True
+    with extended_gcsfs.open(
+        f"{file_path}{suffix}", "ab", generation=generation
+    ) as handle:
+        handle.write(b"new data")
+    assert zonal_write_mocks["init_aaow"].await_args.args[3] == "123"
+
+
+@pytest.mark.parametrize("mode", ["wb", "xb"])
+def test_zonal_overwrite_rejects_generation(extended_gcsfs, zonal_write_mocks, mode):
+    with pytest.raises(ValueError, match="Cannot write to specific object generation"):
+        extended_gcsfs.open(file_path, mode, generation="123")
+    zonal_write_mocks["init_aaow"].assert_not_awaited()
+
+
+def _make_versioned_mrd_env(versions_by_gen):
+    """Build fake HTTP object metadata and MRD factory keyed by generation string."""
+
+    async def fake_call(method, path, *args, **kwargs):
+        assert method == "GET"
+        gen = kwargs.get("generation")
+        chosen_gen = str(gen) if gen is not None else "222"
+        if chosen_gen not in versions_by_gen:
+            raise FileNotFoundError(path)
+        payload = versions_by_gen[chosen_gen]
+        key_name = args[1] if len(args) > 1 else "obj"
+        bucket_name = args[0] if args else TEST_ZONAL_BUCKET
+        return {
+            "kind": "storage#object",
+            "bucket": bucket_name,
+            "name": key_name,
+            "size": str(len(payload)),
+            "generation": chosen_gen,
+            "timeFinalized": "2026-11-17T00:00:00Z",
+        }
+
+    async def fake_create_mrd(
+        client, bucket_name, object_name, generation=None, **kwargs
+    ):
+        chosen_gen = str(generation) if generation is not None else "222"
+        if chosen_gen not in versions_by_gen:
+            from google.api_core.exceptions import NotFound
+
+            raise NotFound(f"{bucket_name}/{object_name}#{chosen_gen}")
+        payload = versions_by_gen[chosen_gen]
+
+        async def download_ranges(read_requests, metadata=None):
+            for offset, length, buf in read_requests:
+                buf.write(payload[offset : offset + length])
+
+        mrd = mock.Mock(spec=AsyncMultiRangeDownloader)
+        mrd.persisted_size = len(payload)
+        mrd.bucket_name = bucket_name
+        mrd.object_name = object_name
+        mrd.download_ranges = mock.AsyncMock(side_effect=download_ranges)
+        mrd.close = mock.AsyncMock()
+        return mrd
+
+    return fake_call, fake_create_mrd
+
+
+def test_find_zonal_version_reads_literal_generation_query(flat_bucket, gcs_factory):
+    key = "dir/api?generation=5"
+    payload = b"zonal contents"
+    writer = gcs_factory(version_aware=False)
+    with writer.open(f"{flat_bucket}/{key}", "wb") as f:
+        f.write(payload)
+
+    fs = gcs_factory(version_aware=True)
+    _, create_mrd = _make_versioned_mrd_env({f.generation: payload})
+    with (
+        mock.patch.object(
+            fs, "_lookup_bucket_layout", return_value=layouts.ZONAL_HIERARCHICAL
+        ),
+        mock.patch.object(fs, "_get_all_folders", return_value=[]),
+        mock.patch.object(fs, "_grpc_client", mock.MagicMock()),
+        mock.patch.object(
+            AsyncMultiRangeDownloader, "create_mrd", side_effect=create_mrd
+        ) as mrd,
+    ):
+        [path] = fs.find(flat_bucket, versions=True)
+        assert path == f"{flat_bucket}/{key}#{f.generation}"
+        fs.invalidate_cache()
+        assert fs.cat_file(path) == payload
+        assert mrd.await_args.args[1:4] == (flat_bucket, key, f.generation)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bucket_layout", GRPC_READ_LAYOUTS)
+async def test_cat_file_and_cat_honor_generation_end_to_end(bucket_layout):
+    """_cat_file and _cat read the pinned generation via MRDPoolCache and _info."""
+    versions = {"111": b"v1-payload", "222": b"v2-longer-live-payload"}
+    fake_call, fake_create_mrd = _make_versioned_mrd_env(versions)
+    fs = ExtendedGcsFileSystem(
+        token="anon",
+        loop=asyncio.get_running_loop(),
+        skip_instance_cache=True,
+    )
+    assert fs.version_aware is False
+    fs._grpc_client = mock.MagicMock()
+    va_fs = ExtendedGcsFileSystem(
+        token="anon",
+        version_aware=True,
+        loop=asyncio.get_running_loop(),
+        skip_instance_cache=True,
+    )
+    va_fs._grpc_client = mock.MagicMock()
+    path = f"{TEST_ZONAL_BUCKET}/obj"
+    # Seed dircache with live generation 222 to verify generation=111 does not read 222.
+    fs.dircache[TEST_ZONAL_BUCKET] = [
+        {
+            "bucket": TEST_ZONAL_BUCKET,
+            "name": path,
+            "size": len(versions["222"]),
+            "generation": "222",
+            "type": "file",
+            "timeFinalized": "2026-11-17T00:00:00Z",
+        }
+    ]
+
+    try:
+        with (
+            mock.patch.object(
+                fs,
+                "_lookup_bucket_layout",
+                new=mock.AsyncMock(return_value=bucket_layout),
+            ),
+            mock.patch.object(
+                fs, "_call", new=mock.AsyncMock(side_effect=fake_call)
+            ) as mock_call,
+            mock.patch.object(
+                va_fs,
+                "_lookup_bucket_layout",
+                new=mock.AsyncMock(return_value=bucket_layout),
+            ),
+            mock.patch.object(
+                va_fs, "_call", new=mock.AsyncMock(side_effect=fake_call)
+            ),
+            mock.patch(
+                "gcsfs.zb_hns_utils.AsyncMultiRangeDownloader.create_mrd",
+                new=mock.AsyncMock(side_effect=fake_create_mrd),
+            ) as mock_create_mrd,
+        ):
+            assert await fs._cat_file(path, generation="111") == b"v1-payload"
+            assert mock_call.await_args.kwargs["generation"] == "111"
+            assert mock_create_mrd.await_args.args[3] == "111"
+
+            # Passing int 111 reuses the idle MRD from the "111" pool cache entry.
+            assert (
+                await fs._cat_file(path, start=3, end=10, generation=111) == b"payload"
+            )
+            assert mock_create_mrd.await_count == 1
+
+            assert await fs._cat(path, generation="111") == b"v1-payload"
+
+            # #gen fragment and conflict cases require version_aware=True.
+            assert await va_fs._cat_file(f"{path}#111") == b"v1-payload"
+            assert await va_fs._cat_file(f"{path}#111", generation=111) == b"v1-payload"
+
+            with pytest.raises(ValueError, match="Cannot coalesce generations"):
+                await va_fs._cat_file(f"{path}#111", generation="222")
+    finally:
+        await fs._mrd_pool_cache.close()
+        await va_fs._mrd_pool_cache.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "version_aware, suffix, generation, expected_key, expected_generation",
+    [
+        # Version-aware: the key itself ends in "#<digits>".
+        (True, "#1#111", None, "http://example.com/page#1", 111),
+        (True, "#1?generation=111", None, "http://example.com/page#1", 111),
+        (True, "#1#111", 111, "http://example.com/page#1", 111),
+        (True, "#1#0", 0, "http://example.com/page#1", 0),
+        (True, "#frag", None, "http://example.com/page#frag", None),
+        # Not version-aware: the whole key is literal.
+        (False, "#1", None, "http://example.com/page#1", None),
+        (False, "#1", "111", "http://example.com/page#1", 111),
+        (False, "#1#111", None, "http://example.com/page#1#111", None),
+    ],
+)
+async def test_cat_file_mrd_pool_info_keeps_hash_digits_in_object_key(
+    version_aware, suffix, generation, expected_key, expected_generation
+):
+    """MRDPoolCache.get looks up the split key, not a re-parsed ``#digits`` suffix."""
+    live_generation = 222
+    versions = {"0": b"v0", "111": b"v1-payload", "222": b"v2-longer-live-payload"}
+    fake_call, fake_create_mrd = _make_versioned_mrd_env(versions)
+    fs = ExtendedGcsFileSystem(
+        token="anon",
+        version_aware=version_aware,
+        loop=asyncio.get_running_loop(),
+        skip_instance_cache=True,
+    )
+    fs._grpc_client = mock.MagicMock()
+    path = f"{TEST_ZONAL_BUCKET}/http://example.com/page{suffix}"
+    kwargs = {} if generation is None else {"generation": generation}
+    read_generation = (
+        live_generation if expected_generation is None else expected_generation
+    )
+
+    try:
+        with (
+            mock.patch.object(
+                fs,
+                "_lookup_bucket_layout",
+                new=mock.AsyncMock(return_value=layouts.ZONAL_HIERARCHICAL),
+            ),
+            mock.patch.object(
+                fs, "_call", new=mock.AsyncMock(side_effect=fake_call)
+            ) as mock_call,
+            # Only consulted without a generation; the object lookup wins.
+            mock.patch.object(
+                fs,
+                "_get_directory_info",
+                new=mock.AsyncMock(side_effect=FileNotFoundError),
+            ),
+            mock.patch(
+                "gcsfs.zb_hns_utils.AsyncMultiRangeDownloader.create_mrd",
+                new=mock.AsyncMock(side_effect=fake_create_mrd),
+            ) as mock_create_mrd,
+        ):
+            assert await fs._cat_file(path, **kwargs) == versions[str(read_generation)]
+
+        # _info re-parsed the reconstructed path into the same key and generation.
+        object_gets = [
+            call for call in mock_call.await_args_list if call.args[1] == "b/{}/o/{}"
+        ]
+        assert object_gets
+        for call in object_gets:
+            assert call.args[2:] == (TEST_ZONAL_BUCKET, expected_key)
+            requested = call.kwargs.get("generation")
+            assert (None if requested is None else int(requested)) == (
+                expected_generation
+            )
+        assert mock_create_mrd.await_args.args[1:3] == (TEST_ZONAL_BUCKET, expected_key)
+        assert int(mock_create_mrd.await_args.args[3]) == read_generation
+    finally:
+        await fs._mrd_pool_cache.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bucket_layout", GRPC_READ_LAYOUTS)
+async def test_cat_file_missing_persisted_size_forwards_generation(bucket_layout):
+    """Fallback _info() in _cat_file receives the coalesced or pool generation."""
+    from gcsfs.zb_hns_utils import MRDPool
+
+    fs = ExtendedGcsFileSystem(
+        token="anon", loop=asyncio.get_running_loop(), skip_instance_cache=True
+    )
+    path = f"{TEST_ZONAL_BUCKET}/obj"
+
+    mock_downloader = mock.Mock(spec=AsyncMultiRangeDownloader)
+    mock_downloader.persisted_size = None
+    mock_downloader.object_name = "obj"
+
+    async def download_ranges(reqs, metadata=None):
+        for offset, length, buf in reqs:
+            buf.write(b"0123456789"[offset : offset + length])
+
+    mock_downloader.download_ranges = mock.AsyncMock(side_effect=download_ranges)
+
+    pool = MRDPool(fs, TEST_ZONAL_BUCKET, "obj", "456", finalized=False, pool_size=1)
+    pool._initialized = True
+    pool._active_count = 1
+    pool._all_mrds.append(mock_downloader)
+    pool._free_mrds.put_nowait(mock_downloader)
+
+    with (
+        mock.patch.object(
+            fs, "_lookup_bucket_layout", new=mock.AsyncMock(return_value=bucket_layout)
+        ),
+        mock.patch.object(
+            fs._mrd_pool_cache, "get", new=mock.AsyncMock(return_value=pool)
+        ),
+        mock.patch.object(pool, "close", new=mock.AsyncMock()),
+        mock.patch.object(
+            fs, "_info", new=mock.AsyncMock(return_value={"size": 10})
+        ) as mock_info,
+    ):
+        out = await fs._cat_file(path, start=-4, end=None, generation="111")
+        assert out == b"6789"
+        mock_info.assert_awaited_once_with(path, generation="111")
+
+        mock_info.reset_mock()
+        # When mrd is passed directly (e.g. ZonalFile), fall back to pool.generation.
+        out2 = await fs._cat_file(path, start=0, end=4, mrd=pool)
+        assert out2 == b"0123"
+        mock_info.assert_awaited_once_with(path, generation="456")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bucket_layout", GRPC_READ_LAYOUTS)
+async def test_finalized_pool_reuses_pool_persisted_size_when_stream_omits_it(
+    tmp_path, caplog, bucket_layout
+):
+    """Redirected streams with mrd.persisted_size=None reuse pool.persisted_size when finalized."""
+    versions = {"111": b"v1-payload"}
+    fake_call, base_create_mrd = _make_versioned_mrd_env(versions)
+
+    async def redirected_create_mrd(*args, **kwargs):
+        mrd = await base_create_mrd(*args, **kwargs)
+        mrd.persisted_size = None
+        return mrd
+
+    fs = ExtendedGcsFileSystem(
+        token="anon", loop=asyncio.get_running_loop(), skip_instance_cache=True
+    )
+    fs._grpc_client = mock.MagicMock()
+    path = f"{TEST_ZONAL_BUCKET}/obj"
+    lpath = tmp_path / "redirected.bin"
+
+    try:
+        with (
+            caplog.at_level(logging.WARNING, logger="gcsfs"),
+            mock.patch.object(
+                fs,
+                "_lookup_bucket_layout",
+                new=mock.AsyncMock(return_value=bucket_layout),
+            ),
+            mock.patch.object(
+                fs, "_call", new=mock.AsyncMock(side_effect=fake_call)
+            ) as mock_call,
+            mock.patch(
+                "gcsfs.zb_hns_utils.AsyncMultiRangeDownloader.create_mrd",
+                new=mock.AsyncMock(side_effect=redirected_create_mrd),
+            ),
+        ):
+            assert await fs._cat_file(path, generation="111") == b"v1-payload"
+            # Only 1 _info GET during MRDPoolCache.get; no fallback _info or warning.
+            assert mock_call.await_count == 1
+            assert "has no 'persisted_size'" not in caplog.text
+
+            mock_call.reset_mock()
+            await fs._get_file_request(path, str(lpath), generation="111")
+            assert lpath.read_bytes() == b"v1-payload"
+            assert mock_call.await_count == 1
+            assert "has no 'persisted_size'" not in caplog.text
+    finally:
+        await fs._mrd_pool_cache.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bucket_layout", GRPC_READ_LAYOUTS)
+async def test_cat_ranges_honors_generation_and_isolates_conflicts(bucket_layout):
+    """_cat_ranges threads generation= to MRDPoolCache, _info fallback, and regional fallback."""
+    from gcsfs.zb_hns_utils import MRDPool
+
+    versions = {"111": b"v1-payload", "222": b"v2-longer-live-payload"}
+    fake_call, fake_create_mrd = _make_versioned_mrd_env(versions)
+    fs = ExtendedGcsFileSystem(
+        token="anon",
+        loop=asyncio.get_running_loop(),
+        skip_instance_cache=True,
+    )
+    assert fs.version_aware is False
+    fs._grpc_client = mock.MagicMock()
+    va_fs = ExtendedGcsFileSystem(
+        token="anon",
+        version_aware=True,
+        loop=asyncio.get_running_loop(),
+        skip_instance_cache=True,
+    )
+    va_fs._grpc_client = mock.MagicMock()
+    zonal_path = f"{TEST_ZONAL_BUCKET}/obj"
+    regional_path = f"{TEST_BUCKET}/reg"
+
+    async def lookup_layout(bucket):
+        return bucket_layout if bucket == TEST_ZONAL_BUCKET else layouts.STANDARD
+
+    try:
+        with (
+            mock.patch.object(fs, "_lookup_bucket_layout", side_effect=lookup_layout),
+            mock.patch.object(fs, "_call", new=mock.AsyncMock(side_effect=fake_call)),
+            mock.patch.object(
+                va_fs, "_lookup_bucket_layout", side_effect=lookup_layout
+            ),
+            mock.patch.object(
+                va_fs, "_call", new=mock.AsyncMock(side_effect=fake_call)
+            ),
+            mock.patch(
+                "gcsfs.zb_hns_utils.AsyncMultiRangeDownloader.create_mrd",
+                new=mock.AsyncMock(side_effect=fake_create_mrd),
+            ) as mock_create_mrd,
+        ):
+            res = await fs._cat_ranges(
+                [zonal_path, zonal_path], [0, 3], [2, 10], generation="111"
+            )
+            assert res == [b"v1", b"payload"]
+            assert mock_create_mrd.await_args.args[3] == "111"
+
+            # Conflicting path#gen + generation= is isolated per object when on_error="return".
+            mixed_conflict = await va_fs._cat_ranges(
+                [f"{zonal_path}#222", zonal_path],
+                [0, 0],
+                [2, 2],
+                generation="111",
+                on_error="return",
+            )
+            assert isinstance(mixed_conflict[0], ValueError)
+            assert mixed_conflict[1] == b"v1"
+
+            with pytest.raises(ValueError, match="Cannot coalesce generations"):
+                await va_fs._cat_ranges(
+                    [f"{zonal_path}#222", zonal_path],
+                    [0, 0],
+                    [2, 2],
+                    generation="111",
+                    on_error="raise",
+                )
+
+            # Mixed zonal + regional forwards generation= to the regional _cat_file call.
+            with mock.patch.object(
+                fs, "_cat_file", new=mock.AsyncMock(return_value=b"reg-v1")
+            ) as mock_cat_file:
+                mixed = await fs._cat_ranges(
+                    [zonal_path, regional_path], [0, 0], [2, 6], generation="111"
+                )
+            assert mixed == [b"v1", b"reg-v1"]
+            mock_cat_file.assert_awaited_once_with(
+                regional_path, start=0, end=6, generation="111"
+            )
+    finally:
+        await fs._mrd_pool_cache.close()
+        await va_fs._mrd_pool_cache.close()
+
+    # Verify _cat_ranges fallback _info() uses explicit generation= or pool.generation
+    # when persisted_size is None on an unfinalized MRDPool.
+    unfinalized_pool = MRDPool(
+        fs, TEST_ZONAL_BUCKET, "obj", "456", finalized=False, pool_size=1
+    )
+    unfinalized_pool._initialized = True
+    with (
+        mock.patch.object(
+            fs, "_lookup_bucket_layout", new=mock.AsyncMock(return_value=bucket_layout)
+        ),
+        mock.patch.object(
+            fs._mrd_pool_cache, "get", new=mock.AsyncMock(return_value=unfinalized_pool)
+        ),
+        mock.patch.object(unfinalized_pool, "close", new=mock.AsyncMock()),
+        mock.patch.object(
+            fs, "_download_range_group", new=mock.AsyncMock(return_value=[b"01234"])
+        ),
+        mock.patch.object(
+            fs, "_info", new=mock.AsyncMock(return_value={"size": 10})
+        ) as mock_info,
+    ):
+        res_fb = await fs._cat_ranges([zonal_path], [0], [5], generation="111")
+        assert res_fb == [b"01234"]
+        mock_info.assert_awaited_once_with(zonal_path, generation="111")
+
+        mock_info.reset_mock()
+        res_pool_gen = await fs._cat_ranges([zonal_path], [0], [5])
+        assert res_pool_gen == [b"01234"]
+        mock_info.assert_awaited_once_with(zonal_path, generation="456")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bucket_layout", GRPC_READ_LAYOUTS)
+async def test_fetch_range_split_honors_generation(bucket_layout):
+    """_fetch_range_split coalesces generation= before _info() and MRDPoolCache.get()."""
+    from gcsfs.zb_hns_utils import MRDPool
+
+    fs = ExtendedGcsFileSystem(
+        token="anon",
+        loop=asyncio.get_running_loop(),
+        skip_instance_cache=True,
+    )
+    assert fs.version_aware is False
+    va_fs = ExtendedGcsFileSystem(
+        token="anon",
+        version_aware=True,
+        loop=asyncio.get_running_loop(),
+        skip_instance_cache=True,
+    )
+
+    path = f"{TEST_ZONAL_BUCKET}/obj"
+    mock_pool = mock.AsyncMock(spec=MRDPool)
+    mock_pool.close = mock.AsyncMock()
+
+    with (
+        mock.patch.object(
+            va_fs,
+            "_lookup_bucket_layout",
+            new=mock.AsyncMock(return_value=bucket_layout),
+        ),
+        mock.patch.object(
+            va_fs._mrd_pool_cache, "get", new=mock.AsyncMock(return_value=mock_pool)
+        ) as va_mock_get,
+        mock.patch.object(
+            va_fs, "_info", new=mock.AsyncMock(return_value={"size": 20})
+        ) as va_mock_info,
+    ):
+        with pytest.raises(ValueError, match="Cannot coalesce generations"):
+            await va_fs._fetch_range_split(
+                f"{path}#222",
+                start=0,
+                chunk_lengths=[2, 4],
+                concurrency=2,
+                generation="111",
+            )
+        va_mock_info.assert_not_awaited()
+        va_mock_get.assert_not_awaited()
+
+    with (
+        mock.patch.object(
+            fs, "_lookup_bucket_layout", new=mock.AsyncMock(return_value=bucket_layout)
+        ),
+        mock.patch.object(
+            fs._mrd_pool_cache, "get", new=mock.AsyncMock(return_value=mock_pool)
+        ) as mock_get,
+        mock.patch.object(
+            fs, "_info", new=mock.AsyncMock(return_value={"size": 20})
+        ) as mock_info,
+        mock.patch.object(
+            fs, "_cat_file", new=mock.AsyncMock(side_effect=[b"aa", b"bbbb"])
+        ) as mock_cat,
+    ):
+        res = await fs._fetch_range_split(
+            path, start=0, chunk_lengths=[2, 4], concurrency=2, generation="111"
+        )
+        assert res == [b"aa", b"bbbb"]
+        mock_info.assert_awaited_once_with(path, generation="111")
+        assert mock_get.await_args.args[:3] == (TEST_ZONAL_BUCKET, "obj", "111")
+        assert all(c.kwargs["generation"] == "111" for c in mock_cat.await_args_list)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bucket_layout", GRPC_READ_LAYOUTS)
+async def test_get_file_zonal_coalesces_generation_and_rejects_conflict(
+    tmp_path, bucket_layout
+):
+    """_get_file_request and _get_file_concurrent download pinned generation and reject conflicts."""
+    from gcsfs.zb_hns_utils import MRDPool
+
+    versions = {"111": b"v1-payload", "222": b"v2-longer-live-payload"}
+    fake_call, fake_create_mrd = _make_versioned_mrd_env(versions)
+
+    fs = ExtendedGcsFileSystem(
+        token="anon",
+        loop=asyncio.get_running_loop(),
+        skip_instance_cache=True,
+    )
+    assert fs.version_aware is False
+    fs._grpc_client = mock.MagicMock()
+
+    va_fs = ExtendedGcsFileSystem(
+        token="anon",
+        version_aware=True,
+        loop=asyncio.get_running_loop(),
+        skip_instance_cache=True,
+    )
+    path = f"{TEST_ZONAL_BUCKET}/obj"
+    rpath_conflict = f"{path}#222"
+    lpath_req = tmp_path / "req.bin"
+    lpath_conc = tmp_path / "conc.bin"
+
+    # 1. Positive path on default (version_aware=False) filesystem: both _get_file_request
+    #    and _get_file_concurrent download generation="111" even when 222 is live.
+    fs.MIN_CHUNK_SIZE_FOR_CONCURRENCY = 4
+    try:
+        with (
+            mock.patch.object(
+                fs,
+                "_lookup_bucket_layout",
+                new=mock.AsyncMock(return_value=bucket_layout),
+            ),
+            mock.patch.object(
+                fs,
+                "_get_threshold_for_disk_reads",
+                new=mock.AsyncMock(return_value=0),
+            ),
+            mock.patch.object(fs, "_call", new=mock.AsyncMock(side_effect=fake_call)),
+            mock.patch.object(fs, "_cat_file", wraps=fs._cat_file) as spy_cat_file,
+            mock.patch(
+                "gcsfs.zb_hns_utils.AsyncMultiRangeDownloader.create_mrd",
+                new=mock.AsyncMock(side_effect=fake_create_mrd),
+            ) as mock_create_mrd,
+        ):
+            await fs._get_file_request(path, str(lpath_req), generation="111")
+            assert lpath_req.read_bytes() == b"v1-payload"
+            assert mock_create_mrd.await_args.args[3] == "111"
+
+            await fs._get_file_concurrent(
+                path,
+                str(lpath_conc),
+                concurrency=2,
+                chunk_size=4,
+                max_prefetch_size=16,
+                generation="111",
+            )
+            assert lpath_conc.read_bytes() == b"v1-payload"
+            assert spy_cat_file.await_count >= 2
+            assert all(
+                c.kwargs.get("generation") == "111" and c.kwargs.get("mrd") is not None
+                for c in spy_cat_file.await_args_list
+            )
+    finally:
+        await fs._mrd_pool_cache.close()
+
+    # 2. Fallback _info in _get_file_request (when persisted_size is None on a non-unfinalized pool)
+    #    pins mrd_pool.generation when generation= is omitted.
+    mock_downloader = mock.Mock(spec=AsyncMultiRangeDownloader)
+    mock_downloader.persisted_size = None
+    mock_downloader.bucket_name = TEST_ZONAL_BUCKET
+    mock_downloader.object_name = "obj"
+
+    async def download_ranges(reqs, **kwargs):
+        for offset, length, buf in reqs:
+            buf.write(b"v1-payload"[offset : offset + length])
+
+    mock_downloader.download_ranges = mock.AsyncMock(side_effect=download_ranges)
+    fallback_pool = MRDPool(
+        fs, TEST_ZONAL_BUCKET, "obj", "456", finalized=True, pool_size=1
+    )
+    fallback_pool._initialized = True
+    fallback_pool._active_count = 1
+    fallback_pool._all_mrds.append(mock_downloader)
+    fallback_pool._free_mrds.put_nowait(mock_downloader)
+
+    lpath_fb = tmp_path / "fb.bin"
+    with (
+        mock.patch.object(
+            fs, "_lookup_bucket_layout", new=mock.AsyncMock(return_value=bucket_layout)
+        ),
+        mock.patch.object(
+            fs._mrd_pool_cache, "get", new=mock.AsyncMock(return_value=fallback_pool)
+        ),
+        mock.patch.object(fallback_pool, "close", new=mock.AsyncMock()),
+        mock.patch.object(
+            fs, "_info", new=mock.AsyncMock(return_value={"size": 10})
+        ) as mock_info,
+    ):
+        await fs._get_file_request(path, str(lpath_fb))
+        assert lpath_fb.read_bytes() == b"v1-payload"
+        mock_info.assert_awaited_once_with(path, generation="456")
+
+    # 3. Conflict path on version_aware=True filesystem fails before _mrd_pool_cache.get.
+    with (
+        mock.patch.object(
+            va_fs,
+            "_lookup_bucket_layout",
+            new=mock.AsyncMock(return_value=bucket_layout),
+        ),
+        mock.patch.object(
+            va_fs._mrd_pool_cache, "get", new=mock.AsyncMock()
+        ) as mock_get,
+    ):
+        with pytest.raises(ValueError, match="Cannot coalesce generations"):
+            await va_fs._get_file_request(
+                rpath_conflict, str(lpath_req), generation="111"
+            )
+        with pytest.raises(ValueError, match="Cannot coalesce generations"):
+            await va_fs._get_file_concurrent(
+                rpath_conflict,
+                str(lpath_conc),
+                concurrency=2,
+                chunk_size=1024,
+                max_prefetch_size=2048,
+                generation="111",
+            )
+        mock_get.assert_not_awaited()

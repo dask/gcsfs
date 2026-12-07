@@ -4,10 +4,14 @@ The CI suite exists to catch framework-lifecycle bugs (#1009, #1025, #1031, #110
 shrunken configs must keep the lifecycle features those bugs needed.
 """
 
+import glob
 import importlib
 import itertools
+import json
 import os
 import re
+import shlex
+import signal
 import subprocess
 import sys
 import textwrap
@@ -197,6 +201,14 @@ def test_run_ci_tests_against_upstream_fsspec_and_storage_main():
     assert 'env "${GCSFS_BUILD_ENV[@]}"' in text
 
 
+def test_run_ci_skips_the_monitoring_waits():
+    # The default scrape waits (420s + 60s retry) would nearly fill
+    # CASE_TIMEOUT_SECONDS, so CI cases must keep both waits at 0.
+    text = _run_ci_text()
+    assert '"--amplification-wait=0"' in text
+    assert '"--amplification-retry-wait=0"' in text
+
+
 def test_run_ci_gives_each_case_its_own_port_block():
     from gcsfs.tests.perf.subsystembenchmarks.checkpointing import _dist
 
@@ -213,7 +225,14 @@ def test_run_ci_gives_each_case_its_own_port_block():
 
 
 def test_run_ci_is_valid_bash():
-    subprocess.run(["bash", "-n", _RUN_CI], check=True)
+    subprocess.run(["bash", "-n", _RUN_CI], check=True, timeout=30)
+
+
+def test_setup_sh_is_valid_bash():
+    setup_path = os.path.join(
+        _REPO_ROOT, "cloudbuild", "subsystembenchmarks", "scripts", "setup.sh"
+    )
+    subprocess.run(["bash", "-n", setup_path], check=True, timeout=30)
 
 
 _CLOUDBUILD = os.path.join(
@@ -258,12 +277,17 @@ def test_cloudbuild_passes_the_ci_model_id_to_run_ci():
     assert 'CI_MODEL_ID="${CI_MODEL_ID:-gs://huggingface-model-weights/gpt2}"' in text
 
 
-def test_run_ci_stages_the_model_under_its_own_basename():
-    # checkpointing/*/common.py loads a gs:// model id from /tmp/<basename>.
+def test_run_ci_stages_the_model_under_its_own_basename(monkeypatch):
+    # CPU checkpoint cases load a gs:// model id from /tmp/<basename>.
+    from gcsfs.tests.perf.subsystembenchmarks._common import accelerator
+    from gcsfs.tests.perf.subsystembenchmarks.checkpointing import model_staging
+
     text = _run_ci_text()
     assert 'MODEL_DIR=$(basename "${CI_MODEL_ID%/}")' in text
     assert 'mv "$HOME/$MODEL_DIR" "/tmp/$MODEL_DIR"' in text
     assert '"$HOME/gpt2"' not in text
+    monkeypatch.setenv(accelerator.DEVICE_ENV, "cpu")
+    assert model_staging.model_dir("gs://bucket/models/gpt2/") == "/tmp/gpt2"
 
 
 def test_upload_results_works_without_nightly_venv():
@@ -279,8 +303,7 @@ def test_upload_results_works_without_nightly_venv():
 
 # run.py -> pytest (subprocess) -> spawn Manager + 2 ranks, all stuck, like a hung case.
 # Each process appends its pid to argv[1] so the test can check none survives.
-_HUNG_CASE = textwrap.dedent(
-    """
+_HUNG_CASE = textwrap.dedent("""
     import multiprocessing as mp
     import os
     import subprocess
@@ -315,8 +338,7 @@ _HUNG_CASE = textwrap.dedent(
         else:
             cmd = [sys.executable, __file__, pid_file, "pytest"]
             sys.exit(subprocess.run(cmd).returncode)
-    """
-)
+    """)
 
 
 def _run_case_with_timeout(tmp_path, timeout_s, *cmd):
@@ -329,15 +351,19 @@ def _run_case_with_timeout(tmp_path, timeout_s, *cmd):
         'rc=0; run_case_with_timeout "$@" || rc=$?; echo "rc=$rc"\n'
     )
     marker = tmp_path / "timed_out"
+    log = tmp_path / "run.log"
     env = dict(os.environ, PYTHONFAULTHANDLER="1")
-    proc = subprocess.run(
-        ["bash", "-c", script, "bash", str(timeout_s), str(marker), *cmd],
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=120,
-    )
-    out = proc.stdout + proc.stderr
+    # Redirect to a regular file (like run-ci.sh's `>"$out/run.log" 2>&1`) so any leaked
+    # orphan process cannot hold a capture pipe open until the subprocess timeout.
+    with open(log, "w") as out_f:
+        subprocess.run(
+            ["bash", "-c", script, "bash", str(timeout_s), str(marker), *cmd],
+            env=env,
+            stdout=out_f,
+            stderr=subprocess.STDOUT,
+            timeout=120,
+        )
+    out = log.read_text()
     rc = int(re.findall(r"^rc=(\d+)$", out, re.M)[-1])
     return rc, out, marker
 
@@ -372,6 +398,196 @@ def test_run_case_with_timeout_dumps_each_process_alone_then_kills_all(tmp_path)
     pids = [int(p) for p in pid_file.read_text().split()]
     assert len(pids) == 5
     assert _wait_until_gone(pids) == []
+
+
+# Mirrors launcher._owned_process_group spawning torchrun (start_new_session=True) with
+# rank workers in the detached session, plus a nested detached child, a same-session
+# sibling, and a reparented member of root's process group.
+_HUNG_NEW_SESSION_CASE = textwrap.dedent("""
+    import os
+    import subprocess
+    import sys
+    import time
+
+
+    def record(pid_file, role):
+        with open(pid_file, "a") as f:
+            f.write(f"{role} {os.getpid()} {os.getpgrp()}\\n")
+            f.flush()
+
+
+    if __name__ == "__main__":
+        pid_file = sys.argv[1]
+        role = sys.argv[2] if len(sys.argv) > 2 else "root"
+        if role == "reparent_parent":
+            subprocess.Popen([sys.executable, __file__, pid_file, "reparented"])
+            sys.exit(0)
+        record(pid_file, role)
+        if role == "root":
+            subprocess.run(
+                [sys.executable, __file__, pid_file, "reparent_parent"], check=True
+            )
+            detached = subprocess.Popen(
+                [sys.executable, __file__, pid_file, "detached"],
+                start_new_session=True,
+            )
+            sibling = subprocess.Popen(
+                [sys.executable, __file__, pid_file, "sibling"],
+            )
+            detached.wait()
+            sibling.wait()
+        elif role == "detached":
+            grandchild = subprocess.Popen(
+                [sys.executable, __file__, pid_file, "grandchild"],
+            )
+            nested = subprocess.Popen(
+                [sys.executable, __file__, pid_file, "nested_detached"],
+                start_new_session=True,
+            )
+            grandchild.wait()
+            nested.wait()
+        else:
+            time.sleep(600)
+    """)
+
+
+def test_run_case_with_timeout_dumps_and_kills_new_session_children(tmp_path):
+    case = tmp_path / "hung_new_session.py"
+    case.write_text(_HUNG_NEW_SESSION_CASE)
+    pid_file = tmp_path / "pids"
+
+    try:
+        rc, out, marker = _run_case_with_timeout(
+            tmp_path, 3, sys.executable, str(case), str(pid_file)
+        )
+        pids_by_role = {}
+        pgids_by_role = {}
+        for line in pid_file.read_text().splitlines():
+            role, pid_s, pgid_s = line.split()
+            pids_by_role[role] = int(pid_s)
+            pgids_by_role[role] = int(pgid_s)
+
+        assert set(pids_by_role) == {
+            "root",
+            "sibling",
+            "reparented",
+            "detached",
+            "grandchild",
+            "nested_detached",
+        }
+        assert pgids_by_role["sibling"] == pgids_by_role["root"]
+        assert pgids_by_role["reparented"] == pgids_by_role["root"]
+        assert pgids_by_role["detached"] != pgids_by_role["root"]
+        assert pgids_by_role["grandchild"] == pgids_by_role["detached"]
+        assert pgids_by_role["nested_detached"] not in {
+            pgids_by_role["root"],
+            pgids_by_role["detached"],
+        }
+
+        assert rc == 124
+        assert marker.exists()
+
+        dumped_pids = [int(p) for p in re.findall(r"^===== pid (\d+): ", out, re.M)]
+        dumps = re.findall(r"^Fatal Python error: Aborted$", out, re.M)
+        all_pids = list(pids_by_role.values())
+        assert set(all_pids) <= set(dumped_pids), (
+            f"Missing stack dumps for detached-session processes: "
+            f"expected {pids_by_role}, dumped {dumped_pids}"
+        )
+        assert len(dumps) == len(dumped_pids)
+        assert dumped_pids.index(pids_by_role["grandchild"]) < dumped_pids.index(
+            pids_by_role["detached"]
+        )
+        assert dumped_pids.index(pids_by_role["nested_detached"]) < dumped_pids.index(
+            pids_by_role["detached"]
+        )
+        assert dumped_pids.index(pids_by_role["detached"]) < dumped_pids.index(
+            pids_by_role["root"]
+        )
+        mashed = re.compile(
+            r"Fatal Python error.*Fatal Python error|Thread 0x.*Thread 0x"
+        )
+        assert not [line for line in out.splitlines() if mashed.search(line)]
+        assert _wait_until_gone(all_pids) == []
+    finally:
+        # Clean up any leaked detached-session processes if an assertion failed.
+        if pid_file.exists():
+            recorded = [
+                (int(parts[1]), int(parts[2]))
+                for line in pid_file.read_text().splitlines()
+                if len(parts := line.split()) >= 3
+            ]
+            alive = set(_wait_until_gone([p for p, _ in recorded], timeout_s=0))
+            if alive:
+                my_pgid = os.getpgrp()
+                for pid, pgid in recorded:
+                    if pid not in alive:
+                        continue
+                    if pgid > 1 and pgid != my_pgid:
+                        try:
+                            os.killpg(pgid, signal.SIGKILL)
+                        except ProcessLookupError:
+                            pass
+                    try:
+                        os.kill(pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                _wait_until_gone(list(alive), timeout_s=5)
+
+
+# Like a Ray worker whose parent died: it moved into its own process group and was
+# reparented out of the case's tree, but it is still in the case's session.
+_HUNG_ORPHAN_CASE = textwrap.dedent("""
+    import os
+    import subprocess
+    import sys
+    import time
+
+
+    if __name__ == "__main__":
+        pid_file = sys.argv[1]
+        role = sys.argv[2] if len(sys.argv) > 2 else "root"
+        if role == "orphan_parent":
+            subprocess.Popen([sys.executable, __file__, pid_file, "orphan"], process_group=0)
+            sys.exit(0)
+        with open(pid_file, "a") as f:
+            f.write(f"{role} {os.getpid()} {os.getpgrp()} {os.getsid(0)}\\n")
+        if role == "root":
+            subprocess.run([sys.executable, __file__, pid_file, "orphan_parent"], check=True)
+        time.sleep(600)
+    """)
+
+
+def test_run_case_with_timeout_dumps_and_kills_orphans_in_the_case_session(tmp_path):
+    case = tmp_path / "hung_orphan.py"
+    case.write_text(_HUNG_ORPHAN_CASE)
+    pid_file = tmp_path / "pids"
+    recorded = {}
+    try:
+        rc, out, marker = _run_case_with_timeout(
+            tmp_path, 3, sys.executable, str(case), str(pid_file)
+        )
+        for line in pid_file.read_text().splitlines():
+            role, pid_s, pgid_s, sid_s = line.split()
+            recorded[role] = (int(pid_s), int(pgid_s), int(sid_s))
+        assert set(recorded) == {"root", "orphan"}
+        root_pid, root_pgid, root_sid = recorded["root"]
+        orphan_pid, orphan_pgid, orphan_sid = recorded["orphan"]
+        assert orphan_pgid not in (root_pgid, 1) and orphan_sid == root_sid
+
+        assert rc == 124
+        assert marker.exists()
+        dumped = [int(p) for p in re.findall(r"^===== pid (\d+): ", out, re.M)]
+        assert {root_pid, orphan_pid} <= set(dumped), out
+        dumps = re.findall(r"^Fatal Python error: Aborted$", out, re.M)
+        assert len(dumps) == len(dumped)
+        assert _wait_until_gone([root_pid, orphan_pid]) == []
+    finally:
+        for pid, _, _ in recorded.values():
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
 
 
 def _wait_until_gone(pids, timeout_s=10):
@@ -444,28 +660,227 @@ def test_cloudbuild_nightly_mode_names_and_checks_the_bucket_type(tmp_path):
     assert "unknown _BUCKET_TYPE" in err
 
 
+def test_cloudbuild_declares_parallel_upload_substitution():
+    cb = yaml.safe_load(_cloudbuild_yaml())
+    assert cb["substitutions"]["_PARALLEL_UPLOAD"] == ""
+    (step,) = [s for s in cb["steps"] if s["id"] == "init-variables"]
+    assert "_PARALLEL_UPLOAD=${_PARALLEL_UPLOAD}" in step["env"]
+
+
+@pytest.mark.parametrize(
+    "value, exported", [("", "''"), ("true", "true"), ("false", "false")]
+)
+def test_cloudbuild_nightly_exports_parallel_upload(tmp_path, value, exported):
+    exports, err = _init_variables(
+        tmp_path, _GROUP="checkpointing/pytorch_lightning", _PARALLEL_UPLOAD=value
+    )
+    assert exports is not None, err
+    assert exports["PARALLEL_UPLOAD"] == exported
+
+
+@pytest.mark.parametrize(
+    "subs",
+    [
+        {"_GROUP": "dataloading/huggingface_datasets"},
+        {"_GROUP": "checkpointing/pytorch_lightning", "_BUCKET_TYPE": "hns_rcu_warm"},
+        {
+            "_GROUP": "checkpointing/pytorch_lightning",
+            "_BUCKET_TYPE": "standard_rcu_cold",
+        },
+    ],
+)
+def test_cloudbuild_nightly_rejects_parallel_upload_runs_without_saves(tmp_path, subs):
+    """Fails before the VM is created, like run.py would on the VM."""
+    exports, err = _init_variables(tmp_path, _PARALLEL_UPLOAD="true", **subs)
+    assert exports is None
+    assert "_PARALLEL_UPLOAD=true" in err
+
+
+def test_cloudbuild_nightly_rejects_unknown_parallel_upload(tmp_path):
+    exports, err = _init_variables(tmp_path, _PARALLEL_UPLOAD="bogus")
+    assert exports is None
+    assert "_PARALLEL_UPLOAD" in err
+
+
+def test_cloudbuild_ci_mode_ignores_parallel_upload(tmp_path):
+    exports, err = _init_variables(tmp_path, _MODE="ci", _PARALLEL_UPLOAD="bogus")
+    assert exports is not None, err
+    assert exports["PARALLEL_UPLOAD"] == "''"
+
+
+@pytest.mark.parametrize("value", ["", "true"])
+def test_run_benchmarks_passes_parallel_upload_only_when_set(tmp_path, value):
+    home = tmp_path / "home"
+    activate = home / "gcsfs" / "env" / "bin" / "activate"
+    activate.parent.mkdir(parents=True)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    argv_log = tmp_path / "python_argv"
+    (bin_dir / "python").write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" > {argv_log}\n')
+    (bin_dir / "python").chmod(0o755)
+    activate.write_text(f'export PATH="{bin_dir}:$PATH"\n')
+    build_vars = {
+        "GROUP": "checkpointing/pytorch_lightning",
+        "SWEEP_AXES": "",
+        "FILTER": "",
+        "BUCKET_PREFIX": "p",
+        "BUCKET_TYPE": "regional",
+        "PROJECT_ID": "proj",
+        "REGION": "us-central1",
+        "ZONE": "us-central1-a",
+        "MODEL_ID": "",
+        "PARALLEL_UPLOAD": value,
+    }
+    (home / "ssb_cloudbuild.env").write_text(
+        "".join(f"export {k}={shlex.quote(v)}\n" for k, v in build_vars.items())
+    )
+    script = os.path.join(
+        _REPO_ROOT, "cloudbuild", "subsystembenchmarks", "scripts", "run-benchmarks.sh"
+    )
+
+    subprocess.run(
+        ["bash", script],
+        env={"HOME": str(home), "PATH": os.environ["PATH"]},
+        check=True,
+        capture_output=True,
+    )
+
+    flags = [a for a in argv_log.read_text().splitlines() if "--parallel-upload" in a]
+    assert flags == ([f"--parallel-upload={value}"] if value else [])
+
+
 def test_cloudbuild_reaps_leaked_ci_and_nightly_case_buckets_only():
     script = _cloudbuild_step_script("cleanup-leaked-resources")
     pattern = re.search(r"=~ (\^\$\{_INFRA_PREFIX\}\S+) \]\]", script).group(1)
     reaped = re.compile(pattern.replace("${_INFRA_PREFIX}", "gcsfs-ci-ssb")).match
     assert reaped("gcsfs-ci-ssb-ci-62b31d50-load-gpt2-ddp-ws2-zon-5782f6cc")
     assert reaped("gcsfs-ci-ssb-zonal-62b31d50-read-hf-txpq-a2bbe381")
+    assert reaped("gcsfs-ci-ssb-standard_rcu_z-62b31d50-read-hf-txpq-a2bbe381")
+    assert reaped("gcsfs-ci-ssb-hns_rcu_warm-62b31d50-load-gpt2-dcp-5782f6cc")
     assert not reaped("gcsfs-ci-ssb-run-results")
     assert not reaped("gcsfs-ci-ssb-models")
 
 
+def _run_step_with_fake_gcloud(tmp_path, step_id, build_vars, gcloud_body=""):
+    """Runs a cloud-sdk step against a fake gcloud (and a no-op sleep).
+
+    The step must succeed. Returns the gcloud calls in order.
+    """
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "build_vars.env").write_text(
+        "".join(f"export {k}={v}\n" for k, v in build_vars.items())
+    )
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    calls = tmp_path / "gcloud_calls"
+    calls.touch()
+    (bin_dir / "gcloud").write_text(
+        f'#!/bin/bash\nGCLOUD_CALLS={calls}\necho "$*" >> "$GCLOUD_CALLS"\n'
+        f"{gcloud_body}\n"
+    )
+    (bin_dir / "gcloud").chmod(0o755)
+    (bin_dir / "sleep").write_text("#!/bin/sh\n")
+    (bin_dir / "sleep").chmod(0o755)
+    script = (
+        _cloudbuild_step_script(step_id)
+        .replace("$$", "$")
+        .replace("/workspace/", f"{workspace}/")
+    )
+    env = {
+        "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        # Cloud Build substitutions, which bash sees as plain variables here.
+        "PROJECT_ID": "proj",
+        "_INFRA_PREFIX": "gcsfs-ci-ssb",
+    }
+    proc = subprocess.run(
+        ["bash", "-c", script], env=env, capture_output=True, text=True
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert not (workspace / "FAILED").exists(), proc.stdout + proc.stderr
+    return calls.read_text().splitlines()
+
+
+_LEAKED_RCU_BUCKET = "gcsfs-ci-ssb-hns_rcu_cold-62b31d50-read-hf-x-a2bbe381"
+# A bucket listing line (as `gcloud storage ls` and `buckets list` print it) and a
+# running cache on it.
+_FAKE_RCU_GCLOUD = f"""
+case "$*" in
+  "storage ls"*) echo "gs://{_LEAKED_RCU_BUCKET}/";;
+  "storage buckets list"*) echo "gs://{_LEAKED_RCU_BUCKET}/ 2026-01-01T00:00:00+00:00";;
+  "alpha storage buckets rapid-caches list"*)
+    printf '{_LEAKED_RCU_BUCKET}/us-central1-b\\trunning\\n';;
+esac
+"""
+
+
+@pytest.mark.parametrize("step_id", ["delete-buckets", "cleanup-leaked-resources"])
+def test_cloudbuild_disables_rcu_caches_before_removing_their_bucket(tmp_path, step_id):
+    calls = _run_step_with_fake_gcloud(
+        tmp_path,
+        step_id,
+        {
+            "BUCKET_PREFIX": "gcsfs-ci-ssb-hns_rcu_cold-62b31d50",
+            "RESULTS_BUCKET": "gcsfs-ci-ssb-run-results",
+        },
+        _FAKE_RCU_GCLOUD,
+    )
+    disables = [
+        i
+        for i, c in enumerate(calls)
+        if c.startswith(
+            f"alpha storage buckets rapid-caches disable {_LEAKED_RCU_BUCKET}/us-central1-b"
+        )
+    ]
+    removals = [
+        i
+        for i, c in enumerate(calls)
+        if c.startswith(f"storage rm --recursive gs://{_LEAKED_RCU_BUCKET}")
+        or c.startswith(f"storage buckets delete gs://{_LEAKED_RCU_BUCKET}")
+    ]
+    assert len(disables) == 1, calls
+    assert removals and disables[0] < min(removals), calls
+
+
+def test_cloudbuild_run_source_defaults_to_manual_and_rejects_unknown_values(tmp_path):
+    cb = yaml.safe_load(_cloudbuild_yaml())
+    assert cb["substitutions"]["_RUN_SOURCE"] == "manual"
+    (init_step,) = [s for s in cb["steps"] if s["id"] == "init-variables"]
+    assert "_RUN_SOURCE=${_RUN_SOURCE}" in init_step["env"]
+
+    exports, err = _init_variables(tmp_path)
+    assert exports is not None, err
+    assert exports["RUN_SOURCE"] == "manual"
+
+    exports, err = _init_variables(tmp_path, _RUN_SOURCE="scheduled")
+    assert exports is not None, err
+    assert exports["RUN_SOURCE"] == "scheduled"
+
+    exports, err = _init_variables(tmp_path, _RUN_SOURCE="bogus")
+    assert exports is None
+    assert "unknown _RUN_SOURCE" in err
+
+
 @pytest.mark.parametrize(
-    "mode, root", [("ci", "subsystembenchmarks-ci"), ("nightly", "subsystembenchmarks")]
+    "mode, run_source, root",
+    [
+        ("ci", "manual", "subsystembenchmarks-ci"),
+        ("ci", "scheduled", "subsystembenchmarks-ci"),
+        ("nightly", "manual", "subsystembenchmarks-manual"),
+        ("nightly", None, "subsystembenchmarks-manual"),
+        ("nightly", "scheduled", "subsystembenchmarks"),
+    ],
 )
-def test_upload_results_keeps_ci_artifacts_out_of_bigquery_ingestion(
-    tmp_path, mode, root
+def test_upload_results_keeps_ci_and_manual_artifacts_out_of_bigquery_ingestion(
+    tmp_path, mode, run_source, root
 ):
     # The ingestion external table reads gs://<prefix>-run-results/subsystembenchmarks/*.csv.
     home = tmp_path / "home"
     (home / "gcsfs/gcsfs/tests/perf/subsystembenchmarks/__run__/ci").mkdir(parents=True)
+    run_source_line = f"export RUN_SOURCE={run_source}\n" if run_source else ""
     (home / "ssb_cloudbuild.env").write_text(
-        f"export MODE={mode}\nexport RESULTS_BUCKET=b-run-results\n"
-        "export BRANCH_NAME=feat-x\nexport RUN_ID=build-1\n"
+        f"export MODE={mode}\n{run_source_line}export RESULTS_BUCKET=b-run-results\n"
+        "export BRANCH_NAME=main\nexport RUN_ID=build-1\n"
     )
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
@@ -475,11 +890,297 @@ def test_upload_results_keeps_ci_artifacts_out_of_bigquery_ingestion(
     script = os.path.join(
         _REPO_ROOT, "cloudbuild", "subsystembenchmarks", "scripts", "upload-results.sh"
     )
-    env = dict(os.environ, HOME=str(home), PATH=f"{bin_dir}:{os.environ['PATH']}")
+    env = {"HOME": str(home), "PATH": f"{bin_dir}:{os.environ['PATH']}"}
 
     subprocess.run(["bash", script], env=env, check=True, capture_output=True)
 
     dest = calls.read_text().split()[-1]
     assert re.fullmatch(
-        rf"gs://b-run-results/{root}/branch=feat-x/\d{{8}}/build-1/", dest
+        rf"gs://b-run-results/{root}/branch=main/\d{{8}}/build-1/", dest
+    )
+    schema_path = os.path.join(
+        _REPO_ROOT,
+        "cloudbuild",
+        "subsystembenchmarks",
+        "subsystembenchmarks_schema.json",
+    )
+    with open(schema_path) as f:
+        schema_uri = json.load(f)["sourceUris"][0].replace("@INFRA_PREFIX@", "b")
+    glob_re = re.compile("^" + re.escape(schema_uri).replace(r"\*", ".*") + "$")
+    sample_csv = f"{dest}20261124-000000/results.csv"
+    assert bool(glob_re.match(sample_csv)) is (
+        mode == "nightly" and run_source == "scheduled"
+    )
+
+
+def test_cloudbuild_default_model_id_is_empty():
+    subs = yaml.safe_load(_cloudbuild_yaml())["substitutions"]
+    assert subs["_MODEL_ID"] == ""
+
+
+def test_setup_stages_model_for_legacy_checkpoint_groups_only(tmp_path):
+    setup_path = os.path.join(
+        _REPO_ROOT, "cloudbuild", "subsystembenchmarks", "scripts", "setup.sh"
+    )
+    subprocess.run(["bash", "-n", setup_path], check=True)
+    with open(setup_path) as f:
+        setup_text = f.read()
+
+    stage_block = setup_text.split(
+        '-r "gcsfs/tests/perf/subsystembenchmarks/$GROUP/requirements.txt" >/dev/null\n',
+        1,
+    )[1].split('\nread -r -a REQUIREMENT_SPECS <<< "$REQUIREMENTS_OVERRIDE"', 1)[0]
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    calls = tmp_path / "gcloud_calls"
+    (bin_dir / "curl").write_text(
+        "#!/bin/sh\ntouch google-cloud-cli-linux-x86_64.tar.gz\n"
+    )
+    (bin_dir / "curl").chmod(0o755)
+    (bin_dir / "tar").write_text(
+        "#!/bin/sh\n"
+        "mkdir -p google-cloud-sdk/bin\n"
+        f'printf "#!/bin/sh\\necho \\"\\$@\\" >> {calls}\\n" > google-cloud-sdk/bin/gcloud\n'
+        "chmod 0755 google-cloud-sdk/bin/gcloud\n"
+    )
+    (bin_dir / "tar").chmod(0o755)
+
+    py_bin = os.path.dirname(sys.executable)
+    env_path = f"{bin_dir}:{py_bin}:{os.environ['PATH']}"
+
+    def run_stage(group: str, model_id: str) -> tuple[list[str], str]:
+        calls.write_text("")
+        fake_tmp = tmp_path / f"tmp-{len(list(tmp_path.iterdir()))}"
+        fake_tmp.mkdir()
+        script = (
+            "set -euo pipefail\n"
+            + stage_block.replace("/tmp", str(fake_tmp))
+            + '\nprintf "FINAL_MODEL_ID=%s\\n" "${MODEL_ID:-}"\n'
+        )
+        proc = subprocess.run(
+            ["bash", "-c", script],
+            cwd=_REPO_ROOT,
+            env={"PATH": env_path, "GROUP": group, "MODEL_ID": model_id},
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        final_mid = re.findall(r"^FINAL_MODEL_ID=(.*)$", proc.stdout, re.M)[-1]
+        return calls.read_text().splitlines(), final_mid
+
+    # 1. Legacy checkpointing group with empty MODEL_ID stages common.model_id without mutating MODEL_ID.
+    pl_calls, pl_mid = run_stage("checkpointing/pytorch_lightning", "")
+    assert len(pl_calls) == 1
+    assert pl_calls[0].startswith(
+        "storage cp -r gs://huggingface-model-weights/Llama-3.1-8B "
+    )
+    assert pl_mid == ""
+
+    # 2. Legacy checkpointing group with explicit MODEL_ID override stages the override.
+    ray_calls, ray_mid = run_stage("checkpointing/ray_pytorch", "gs://custom/model/")
+    assert len(ray_calls) == 1
+    assert ray_calls[0].startswith("storage cp -r gs://custom/model ")
+    assert ray_mid == "gs://custom/model/"
+
+    # 3. DCP checkpointing groups stage via gcsfs in Python and never install standalone gcloud.
+    for dcp_group in ("checkpointing/pytorch", "checkpointing/pytorch_load"):
+        dcp_calls, _ = run_stage(dcp_group, "gs://custom/model")
+        assert dcp_calls == []
+
+
+def test_group_requirements_exclude_torch_pin_and_cpu_requirements_pins_torch():
+    ssb = os.path.join(_REPO_ROOT, "gcsfs", "tests", "perf", "subsystembenchmarks")
+    cpu_req = os.path.join(ssb, "requirements-cpu.txt")
+    assert os.path.isfile(cpu_req)
+    assert "torch==2.15.0" in open(cpu_req).read().splitlines()
+
+    req_files = glob.glob(os.path.join(ssb, "*", "*", "requirements*.txt"))
+    assert req_files
+    for path in req_files:
+        lines = [
+            line.strip().lower()
+            for line in open(path).read().splitlines()
+            if line.strip() and not line.strip().startswith("#")
+        ]
+        assert not any(re.match(r"^torch\b", line) for line in lines), path
+
+
+def test_setup_and_run_ci_keep_main_install_order():
+    # setup.sh (main): editable gcsfs first, then torch pin + group requirements.
+    setup_text = open(
+        os.path.join(
+            _REPO_ROOT, "cloudbuild", "subsystembenchmarks", "scripts", "setup.sh"
+        )
+    ).read()
+    editable = setup_text.index("pip install -e .")
+    assert editable < setup_text.index("requirements-cpu.txt")
+    assert editable < setup_text.index("$GROUP/requirements.txt")
+
+    ci_text = open(
+        os.path.join(
+            _REPO_ROOT, "cloudbuild", "subsystembenchmarks", "scripts", "run-ci.sh"
+        )
+    ).read()
+    # run-ci.sh (main): framework requirements (with the torch pin) first, then
+    # upstream libraries and editable gcsfs last.
+    assert ci_text.index('-r "$SSB/requirements-cpu.txt"') < ci_text.index(
+        "install --quiet -e ."
+    )
+
+
+# --- GitHub Actions CI workflow (.github/workflows/ci.yml) ---------------------------
+
+_GITHUB_CI = os.path.join(_REPO_ROOT, ".github", "workflows", "ci.yml")
+
+
+def _github_ci_job(job_name):
+    with open(_GITHUB_CI) as f:
+        workflow = yaml.safe_load(f)
+    return workflow["jobs"][job_name]
+
+
+def _expected_ci_requirements():
+    ssb_rel = "gcsfs/tests/perf/subsystembenchmarks"
+    expected = {f"{ssb_rel}/requirements-cpu.txt"}
+    common_req = f"{ssb_rel}/checkpointing/pytorch/requirements-common.txt"
+    if os.path.isfile(os.path.join(_REPO_ROOT, common_req)):
+        expected.add(common_req)
+    for group in run.discover_groups():
+        expected.add(f"{ssb_rel}/{group}/requirements.txt")
+    return expected
+
+
+def test_ci_installs_every_group_requirements(tmp_path):
+    job = _github_ci_job("subsystembenchmark-unit-tests")
+    steps = job["steps"]
+    expected = _expected_ci_requirements()
+    group_glob = "gcsfs/tests/perf/subsystembenchmarks/*/*/requirements.txt"
+
+    # 1. cache-dependency-path covers every expected requirements file via the group glob.
+    (setup_py_step,) = [
+        s for s in steps if str(s.get("uses", "")).startswith("actions/setup-python@")
+    ]
+    cache_patterns = [
+        line.strip()
+        for line in setup_py_step["with"]["cache-dependency-path"].splitlines()
+        if line.strip()
+    ]
+    assert group_glob in cache_patterns
+    cached_paths = {
+        os.path.relpath(match, _REPO_ROOT).replace(os.sep, "/")
+        for pattern in cache_patterns
+        for match in glob.glob(os.path.join(_REPO_ROOT, pattern))
+        if os.path.isfile(match)
+    }
+    assert expected <= cached_paths, sorted(expected - cached_paths)
+
+    # 2. Install step uses the group glob, is valid bash, installs every requirements file,
+    # and runs `pip install -e .` after all requirements.
+    (install_step,) = [s for s in steps if "pip install" in str(s.get("run", ""))]
+    install_script = install_step["run"]
+    assert group_glob in install_script
+    subprocess.run(["bash", "-n"], input=install_script, text=True, check=True)
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    calls_file = tmp_path / "pip_calls.jsonl"
+    calls_file.touch()
+
+    fake_python = bin_dir / "python"
+    fake_python.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, sys\n"
+        'with open(os.environ["PIP_CALLS"], "a") as f:\n'
+        '    f.write(json.dumps(sys.argv[1:]) + "\\n")\n'
+    )
+    fake_python.chmod(0o755)
+    fake_pip = bin_dir / "pip"
+    fake_pip.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, sys\n"
+        'with open(os.environ["PIP_CALLS"], "a") as f:\n'
+        '    f.write(json.dumps(["-m", "pip", *sys.argv[1:]]) + "\\n")\n'
+    )
+    fake_pip.chmod(0o755)
+
+    env = {
+        "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        "PIP_CALLS": str(calls_file),
+    }
+    subprocess.run(
+        ["bash", "-eo", "pipefail", "-c", install_script],
+        cwd=_REPO_ROOT,
+        env=env,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+
+    install_items = []
+    for line in calls_file.read_text().splitlines():
+        argv = json.loads(line)
+        if argv[:3] != ["-m", "pip", "install"]:
+            continue
+        i = 3
+        while i < len(argv):
+            tok = argv[i]
+            if tok in ("-r", "--requirement", "-e", "--editable") and i + 1 < len(argv):
+                flag = "-r" if tok in ("-r", "--requirement") else "-e"
+                install_items.append((flag, argv[i + 1]))
+                i += 2
+            else:
+                i += 1
+
+    req_indices = {
+        os.path.normpath(val).replace(os.sep, "/"): idx
+        for idx, (flag, val) in enumerate(install_items)
+        if flag == "-r"
+    }
+    missing = sorted(expected - set(req_indices))
+    assert not missing, f"CI install step missing requirements: {missing}"
+
+    editable_indices = [
+        idx
+        for idx, (flag, val) in enumerate(install_items)
+        if flag == "-e" and val == "."
+    ]
+    assert (
+        editable_indices
+    ), f"CI install step never ran `pip install -e .`: {install_items}"
+    first_editable = min(editable_indices)
+    last_req = max(req_indices[path] for path in expected)
+    assert first_editable > last_req, (
+        "`pip install -e .` must run after all requirements files "
+        f"(editable idx={first_editable}, last req idx={last_req})"
+    )
+
+
+def test_ci_runs_common_and_subsystem_tests():
+    job = _github_ci_job("subsystembenchmark-unit-tests")
+    (pytest_step,) = [s for s in job["steps"] if "pytest" in str(s.get("run", ""))]
+    run_text = re.sub(r"\\\n", " ", pytest_step["run"])
+    pytest_cmds = [
+        shlex.split(line)
+        for line in run_text.splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    ]
+    matching = [
+        cmd
+        for cmd in pytest_cmds
+        if cmd and (cmd[0] == "pytest" or cmd[:3] == ["python", "-m", "pytest"])
+    ]
+    assert matching, f"no pytest invocation found in step: {run_text!r}"
+
+    def _has_target(cmd, target):
+        return any(arg.rstrip("/") == target for arg in cmd)
+
+    assert any(
+        "--run-benchmarks-infra" in cmd
+        and _has_target(cmd, "gcsfs/tests/perf/_common")
+        and _has_target(cmd, "gcsfs/tests/perf/subsystembenchmarks")
+        for cmd in matching
+    ), (
+        "pytest step must run both _common and subsystembenchmarks with "
+        f"--run-benchmarks-infra: {matching}"
     )

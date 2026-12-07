@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+from typing import Optional
 
 from gcsfs.tests.perf.microbenchmarks.parameters import IOBenchmarkParameters
 
@@ -9,4 +10,5 @@ class PipeBenchmarkParameters(IOBenchmarkParameters):
     Defines the parameters for a pipe benchmark test case.
     """
 
-    pass
+    # None follows the gcsfs default. False and True set the option.
+    parallel_upload: Optional[bool] = None

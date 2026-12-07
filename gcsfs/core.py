@@ -8,6 +8,7 @@ import io
 import json
 import logging
 import mimetypes
+import numbers
 import os
 import queue
 import re
@@ -22,7 +23,6 @@ from datetime import datetime, timedelta
 from glob import has_magic
 from urllib.parse import parse_qs
 from urllib.parse import quote as quote_urllib
-from urllib.parse import urlsplit
 
 import aiohttp
 import fsspec
@@ -45,14 +45,14 @@ from .retry import (
     validate_response,
 )
 from .telemetry import manager as telemetry_manager
-from .telemetry.context import Dimension
+from .telemetry.context import HTTP_HEADER_KEY, Dimension
 from .telemetry.wrapper import (
     _run_sync,
     bind_gcs_sync_methods,
     mirror_gcs_methods,
     wrap_file_methods,
 )
-from .utils import is_empty_range
+from .utils import as_byte_buffer, is_empty_range
 from .zb_hns_utils import DEFAULT_CONCURRENCY, MAX_PREFETCH_SIZE, _on_loop_thread
 
 logger = logging.getLogger("gcsfs")
@@ -83,6 +83,41 @@ DEFAULT_PROJECT = os.getenv("GCSFS_DEFAULT_PROJECT", "")
 GCS_MIN_BLOCK_SIZE = 2**18
 GCS_MAX_BLOCK_SIZE = 2**28
 DEFAULT_BLOCK_SIZE = 5 * 2**20
+
+# Default maximum number of batch delete requests that a recursive ``rm`` keeps
+# in flight on standard (non-HNS) buckets. Deletes count as writes, and a
+# standard bucket initially supports about 1000 writes/s
+# (https://cloud.google.com/storage/docs/request-rate). The default of 4 keeps
+# deletes well below that limit to leave headroom for other writes (e.g.
+# application writes) to the same bucket, so that neither the deletes nor
+# those writes get throttled. Callers can pass a higher ``concurrency`` for
+# buckets that have scaled to higher rates.
+DEFAULT_RM_CONCURRENCY = 4
+
+# Default timeout of every HTTP request, used unless ``requests_timeout`` or a
+# ``timeout`` in ``session_kwargs`` is given. ``sock_read`` bounds the silence
+# between bytes of a response, not how long a transfer takes, so a response
+# that never arrives fails (and is retried) while a large upload or download
+# does not. No ``total``: it would cap long transfers, and is not retried.
+# 60 s matches google-cloud-storage's read timeout, 30 s aiohttp's connect one.
+DEFAULT_REQUESTS_TIMEOUT = aiohttp.ClientTimeout(
+    total=None, sock_connect=30, sock_read=60
+)
+
+
+def _validate_rm_concurrency(concurrency):
+    """Check the ``concurrency`` argument of ``rm``: None or a positive int."""
+    if concurrency is None:
+        return
+    if (
+        isinstance(concurrency, bool)
+        or not isinstance(concurrency, int)
+        or concurrency < 1
+    ):
+        raise ValueError(
+            f"concurrency must be a positive integer or None, got {concurrency!r}"
+        )
+
 
 SUPPORTED_FIXED_KEY_METADATA = {
     "content_encoding": "contentEncoding",
@@ -146,7 +181,8 @@ class UnclosableBytesIO(io.BytesIO):
 
 
 def _gcp_universe_domain():
-    return os.getenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "googleapis.com")
+    # An empty value means unset, as in google-cloud-storage.
+    return os.getenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN") or "googleapis.com"
 
 
 _MTLS_HOST = "storage.mtls.googleapis.com"
@@ -233,7 +269,8 @@ def _location(use_mtls_endpoint=False):
     _emulator_location = os.getenv("STORAGE_EMULATOR_HOST", "")
     if _emulator_location not in {"default", "", None}:
         if not any(
-            _emulator_location.startswith(scheme) for scheme in ("http://", "https://")
+            _emulator_location.lower().startswith(scheme)
+            for scheme in ("http://", "https://")
         ):
             _emulator_location = f"http://{_emulator_location}"
         return _emulator_location
@@ -256,18 +293,28 @@ def _chunks(lst, n):
 
 def _coalesce_generation(*args):
     """Helper to coalesce a list of object generations down to one."""
-    generations = set(args)
-    if None in generations:
-        generations.remove(None)
-    if len(generations) > 1:
+    defined = []
+    parsed_values = set()
+    for g in args:
+        if g is None:
+            continue
+        if isinstance(g, bool) or not isinstance(g, (numbers.Integral, str)):
+            raise ValueError(f"generation must be a non-negative integer, got {g!r}")
+        if isinstance(g, str) and not (g.isascii() and g.isdigit()):
+            raise ValueError(f"generation must be a non-negative integer, got {g!r}")
+        val = int(g)
+        if val < 0:
+            raise ValueError(f"generation must be a non-negative integer, got {g!r}")
+        defined.append(g)
+        parsed_values.add(val)
+    if not defined:
+        return None
+    if len(parsed_values) > 1:
         raise ValueError(
             "Cannot coalesce generations where more than one are defined,"
-            f" {generations}"
+            f" {set(defined)}"
         )
-    elif len(generations) == 0:
-        return None
-    else:
-        return generations.pop()
+    return defined[0]
 
 
 def _is_directory_marker(entry):
@@ -286,19 +333,14 @@ def _get_cache_type_header_value(cache_type, cache_source=None):
     return f"cache_type/{cache_type}{suffix}"
 
 
+_HTTP_HEADER_KEY_LOWER = HTTP_HEADER_KEY.lower()
+
+
 def _build_user_agent(cache_type=None, cache_source=None):
     """Build the standard User-Agent header string for HTTP requests."""
-    tokens = [f"python-gcsfs/{version}"]
-
+    base = f"python-gcsfs/{version}"
     cache_val = _get_cache_type_header_value(cache_type, cache_source)
-    if cache_val:
-        tokens.append(cache_val)
-
-    telemetry_tokens = telemetry_manager.default_usage_tracker.get_tokens()
-    if telemetry_tokens:
-        tokens.extend(telemetry_tokens)
-
-    return " ".join(tokens)
+    return f"{base} {cache_val}" if cache_val else base
 
 
 class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
@@ -413,6 +455,20 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
     session_kwargs: dict
         passed on to ``aiohttp.ClientSession``; can contain, for example,
         proxy settings.
+    requests_timeout: float or aiohttp.ClientTimeout, optional
+        Timeout of each HTTP request. A number is aiohttp's total timeout
+        for the request, in seconds; an ``aiohttp.ClientTimeout`` is used
+        as-is (any field left ``None`` has no limit, so
+        ``aiohttp.ClientTimeout()`` disables all timeouts). If not given,
+        the ``timeout`` in ``session_kwargs`` is used, else a 30 s
+        ``sock_connect`` and 60 s ``sock_read`` timeout with no total limit
+        (``DEFAULT_REQUESTS_TIMEOUT``): a response that stops arriving
+        fails, while a long transfer that keeps receiving data does not.
+        Connect and read timeouts (``aiohttp.ServerTimeoutError``) are
+        retried like other transient errors; a total timeout, including a
+        numeric ``requests_timeout``, raises ``TimeoutError`` and is not
+        retried. Synchronous calls wrap an unrecovered timeout in
+        ``fsspec.FSTimeoutError`` (a ``TimeoutError`` subclass).
     endpoint_url: str
         If given, use this URL (format protocol://host:port , *without* any
         path part) for communication. If not given, defaults to the value
@@ -430,6 +486,10 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
     version_aware: bool
         Whether to support object versioning. If enabled this will require the
         user to have the necessary permissions for dealing with versioned objects.
+    cache_type: str, optional
+        Default read caching policy used by ``open()`` when ``cache_type`` is
+        not passed per call (e.g., ``"adaptive"``, ``"readahead"``, ``"none"``).
+        Can be overridden in ``open()``.
     """
 
     scopes = {"read_only", "read_write", "full_control"}
@@ -458,6 +518,7 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
         endpoint_url=None,
         default_location=None,
         version_aware=False,
+        cache_type=None,
         **kwargs,
     ):
         if cache_timeout is not None:
@@ -474,14 +535,19 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
             warnings.warn("GCS project not set - cannot list or create buckets")
         if block_size is not None:
             self.default_block_size = block_size
+        self.default_cache_type = cache_type
         self.requester_pays = requester_pays
         self.consistency = consistency
         self.cache_timeout = cache_timeout or kwargs.pop("listings_expiry_time", None)
-        self.requests_timeout = requests_timeout
         self.timeout = timeout
         self._session = None
         self._endpoint = endpoint_url
         self.session_kwargs = session_kwargs or {}
+        if requests_timeout is None:
+            requests_timeout = self.session_kwargs.get("timeout")
+        if requests_timeout is None:
+            requests_timeout = DEFAULT_REQUESTS_TIMEOUT
+        self.requests_timeout = requests_timeout
         self.default_location = default_location
         self.version_aware = version_aware
         self._use_client_cert = _use_client_cert()
@@ -494,6 +560,8 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
                 DeprecationWarning,
             )
 
+        # Prime background environment probe concurrently before credential discovery.
+        telemetry_manager.default_usage_tracker.warm_up()
         self.credentials = GoogleCredentials(
             project, access, token, on_google=self.on_google
         )
@@ -566,7 +634,7 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
             if (
                 self._use_client_cert
                 and "connector" not in kwargs
-                and self._location.startswith("https://")
+                and self._location.lower().startswith("https://")
             ):
                 # Loading the cert yields to the event loop, so concurrent
                 # callers share one load and then the session it creates.
@@ -630,14 +698,27 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
         return params
 
     def _get_headers(self, headers, cache_type=None, cache_source=None):
+        # X-Goog-Storage-Gcsfs-Features is gcsfs-owned (strip/replace any incoming
+        # per-request value), while User-Agent remains caller-overridable.
         out = {}
-        if headers is not None:
-            out.update(headers)
-        if "User-Agent" not in out:
+        has_ua = False
+        if headers:
+            items = headers.items() if hasattr(headers, "items") else headers
+            for k, v in items:
+                k_lower = k.lower()
+                if k_lower == _HTTP_HEADER_KEY_LOWER:
+                    continue
+                if k_lower == "user-agent":
+                    has_ua = True
+                out[k] = v
+        if not has_ua:
             out["User-Agent"] = _build_user_agent(
                 cache_type=cache_type,
                 cache_source=cache_source,
             )
+        encoded = telemetry_manager.default_usage_tracker.encode_features()
+        if encoded:
+            out[HTTP_HEADER_KEY] = encoded
         self.credentials.apply(out)
         return out
 
@@ -741,23 +822,21 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
 
     make_bucket_requester_pays = asyn.sync_wrapper(_make_bucket_requester_pays)
 
-    async def _get_object(self, path):
+    async def _get_object(self, path, generation=None):
         """Return object information at the given path."""
-        bucket, key, generation = self.split_path(path)
+        bucket, key, path_generation = self.split_path(path)
+        generation = _coalesce_generation(generation, path_generation)
 
         # Check if parent dir is in listing cache
-        listing = self._ls_from_cache(path)
-        if listing:
-            name = "/".join((bucket, key))
-            for file_details in listing:
-                if (
-                    file_details["type"] == "file"
-                    and file_details["name"] == name
-                    and (not generation or file_details.get("generation") == generation)
-                ):
-                    return file_details
-            else:
-                raise FileNotFoundError(path)
+        if generation is None:
+            listing = self._ls_from_cache(path)
+            if listing:
+                name = "/".join((bucket, key))
+                for file_details in listing:
+                    if file_details["type"] == "file" and file_details["name"] == name:
+                        return file_details
+                else:
+                    raise FileNotFoundError(path)
 
         if not key:
             # Attempt to "get" the bucket root, return error instead of
@@ -780,12 +859,16 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
                 bucket,
                 json_out=True,
                 prefix=key,
-                maxResults=1 if not generation else None,
-                versions="true" if generation else None,
+                maxResults=1 if generation is None else None,
+                versions="true" if generation is not None else None,
             )
             for item in resp.get("items", []):
                 if item["name"] == key and (
-                    not generation or item.get("generation") == generation
+                    generation is None
+                    or (
+                        item.get("generation") is not None
+                        and str(item.get("generation")) == str(generation)
+                    )
                 ):
                     res = item
                     break
@@ -1109,6 +1192,14 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
                 self.dircache.pop(path, None)
                 path = self._parent(path)
 
+    def invalidate_storage_layout_cache(self, bucket=None):
+        """Forget cached bucket layouts; a no-op here, since this class caches none.
+
+        ``ExtendedGcsFileSystem`` caches each bucket's layout (zonal,
+        hierarchical namespace, Rapid Cache Ultra) and overrides this method.
+        ``_mkdir`` and ``_rmdir`` call it after creating or deleting a bucket.
+        """
+
     async def _mkdir(
         self,
         path,
@@ -1199,6 +1290,7 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
         )
         self.invalidate_cache(bucket)
         self.invalidate_cache("")
+        self.invalidate_storage_layout_cache(bucket)
 
     mkdir = asyn.sync_wrapper(_mkdir)
 
@@ -1217,6 +1309,7 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
         await self._call("DELETE", "b/" + bucket, json_out=False)
         self.invalidate_cache(bucket)
         self.invalidate_cache("")
+        self.invalidate_storage_layout_cache(bucket)
 
     rmdir = asyn.sync_wrapper(_rmdir)
 
@@ -1247,18 +1340,29 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
                 else:
                     raise FileNotFoundError(path)
             return out
-        # Check directory cache for parent dir
-        parent_path = self._parent(path)
-        parent_cache = self._ls_from_cache(parent_path)
         bucket, key, path_generation = self.split_path(path)
         generation = _coalesce_generation(generation, path_generation)
+        # Check directory cache for parent dir
+        parent_path = self._parent(path)
+        try:
+            parent_cache = self._ls_from_cache(parent_path)
+        except FileNotFoundError:
+            if generation is None:
+                raise
+            parent_cache = None
         if parent_cache:
             name = "/".join((bucket, key))
             for o in parent_cache:
                 if o["name"].rstrip("/") == name and (
-                    not generation or o.get("generation") == generation
+                    generation is None
+                    or (
+                        o.get("generation") is not None
+                        and str(o.get("generation")) == str(generation)
+                    )
                 ):
                     return o
+        if generation is not None:
+            return await self._get_object(path, generation=generation)
         if self._ls_from_cache(path):
             # this is a directory
             return {
@@ -1359,26 +1463,50 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
             self._location,
             bucket,
             object,
-            f"&generation={generation}" if generation else "",
+            f"&generation={generation}" if generation is not None else "",
         )
+
+    async def _process_limits(self, url, start, end, generation=None):
+        """Helper for "Range"-based _cat_file"""
+        size = None
+        suff = False
+        info_kwargs = {"generation": generation} if generation is not None else {}
+        if start is not None and start < 0:
+            # if start is negative and end None, end is the "suffix length"
+            if end is None:
+                end = -start
+                start = ""
+                suff = True
+            else:
+                size = (await self._info(url, **info_kwargs))["size"]
+                start = max(0, size + start)
+        elif start is None:
+            start = 0
+        if not suff:
+            if end is not None and end < 0:
+                if size is None:
+                    size = (await self._info(url, **info_kwargs))["size"]
+                end = max(0, size + end)
+            elif end is None:
+                end = ""
+            if isinstance(end, numbers.Integral):
+                end -= 1  # bytes range is inclusive
+        return f"bytes={start}-{end}"
 
     async def _cat_file_sequential(self, path, start=None, end=None, **kwargs):
         """Simple one-shot get of file data"""
         if is_empty_range(start, end):
             return b""
 
-        u2 = self.url(path, generation=kwargs.get("generation"))
+        generation = kwargs.get("generation")
+        u2 = self.url(path, generation=generation)
         if start is not None or end is not None:
-            if (start is not None and start < 0 and end is not None) or (
-                end is not None and end < 0
-            ):
-                # Resolve negative offsets like a slice. A crossed range can't be
-                # sent: GCS ignores an invalid Range and returns the whole object.
-                size = (await self._info(path))["size"]
-                start, end, _ = slice(start, end).indices(size)
-                if start >= end:
+            rng = await self._process_limits(path, start, end, generation=generation)
+            if not rng.startswith("bytes=-"):
+                first_s, last_s = rng.removeprefix("bytes=").split("-", 1)
+                if first_s and last_s and int(first_s) > int(last_s):
                     return b""
-            head = {"Range": await self._process_limits(path, start, end)}
+            head = {"Range": rng}
         else:
             head = {}
 
@@ -1403,10 +1531,18 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
         self, path, start=None, end=None, concurrency=DEFAULT_CONCURRENCY, **kwargs
     ):
         """Concurrent fetch of file data"""
+        if is_empty_range(start, end):
+            return b""
         if start is None:
             start = 0
-        if end is None:
-            end = (await self._info(path))["size"]
+        if start < 0 or end is None or end < 0:
+            info_kwargs = (
+                {"generation": kwargs["generation"]}
+                if kwargs.get("generation") is not None
+                else {}
+            )
+            size = (await self._info(path, **info_kwargs))["size"]
+            start, end, _ = slice(start, end).indices(size)
         if start >= end:
             return b""
 
@@ -1521,7 +1657,23 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
     async def _merge(self, path, paths, acl=None):
         """Concatenate objects within a single bucket"""
         bucket, key, generation = self.split_path(path)
-        source = [{"name": self.split_path(p)[1]} for p in paths]
+        if not key:
+            raise ValueError("Cannot merge into bucket root without an object key")
+        if generation is not None:
+            raise ValueError("Cannot write to specific object generation")
+        source = []
+        for p in paths:
+            src_bucket, src_key, src_generation = self.split_path(p)
+            if not src_key:
+                raise ValueError("Source path must specify an object key")
+            if src_bucket != bucket:
+                raise ValueError(
+                    f"Source bucket '{src_bucket}' does not match destination bucket '{bucket}'"
+                )
+            entry = {"name": src_key}
+            if src_generation is not None:
+                entry["generation"] = int(src_generation)
+            source.append(entry)
         await self._call(
             "POST",
             "b/{}/o/{}/compose",
@@ -1535,6 +1687,7 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
                 "destination": {"name": key, "bucket": bucket},
             },
         )
+        await self._write_file_cache_update(path)
 
     merge = asyn.sync_wrapper(_merge)
 
@@ -1779,8 +1932,11 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
             or _MTLS_HOST in self._location.lower()
         )
 
-    async def _delete_files(self, files, batchsize):
-        """Helper to delete files in batches."""
+    async def _delete_files(self, files, batchsize, concurrency):
+        """Helper to delete files in batches.
+
+        At most ``concurrency`` batch requests are in flight at once.
+        """
         if self.on_google:
             # emulators do not support batch
             chunk_results = await asyn._run_coros_in_chunks(
@@ -1789,6 +1945,7 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
                     for i in range(0, len(files), batchsize)
                 ],
                 return_exceptions=True,
+                batch_size=concurrency,
             )
             out = []
             for r in chunk_results:
@@ -1802,14 +1959,22 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
                 [self._rm_file(f) for f in files], return_exceptions=True, batch_size=5
             )
 
-    async def _rm(self, path, recursive=False, maxdepth=None, batchsize=100):
+    async def _rm(
+        self, path, recursive=False, maxdepth=None, batchsize=100, concurrency=None
+    ):
         # 100 is the maximum number of operations allowed in a single GCS batch
         # request (https://cloud.google.com/storage/docs/batch); using the full
         # limit minimizes the number of round-trips when deleting many objects.
+        #
+        # ``concurrency`` is the maximum number of batch requests in flight;
+        # None uses DEFAULT_RM_CONCURRENCY (see its comment for the rationale).
+        _validate_rm_concurrency(concurrency)
+        if concurrency is None:
+            concurrency = DEFAULT_RM_CONCURRENCY
         paths = await self._expand_path(path, recursive=recursive, maxdepth=maxdepth)
         files = [p for p in paths if self.split_path(p)[1]]
         dirs = [p for p in paths if not self.split_path(p)[1]]
-        exs = await self._delete_files(files, batchsize)
+        exs = await self._delete_files(files, batchsize, concurrency=concurrency)
 
         # buckets
         exs.extend(
@@ -1849,11 +2014,20 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
         chunksize=50 * 2**20,
         mode="overwrite",
         if_generation_match=None,
+        kms_key_name=None,
+        **kwargs,
     ):
         # enforce blocksize should be a multiple of 2**18
+        if content_type is None:
+            content_type = "application/octet-stream"
         consistency = consistency or self.consistency
         bucket, key, generation = self.split_path(path)
+        if generation is not None:
+            raise ValueError("Cannot write to specific object generation")
         if_generation_match = _resolve_generation_match(mode, if_generation_match)
+        # Accept any bytes-like object: len() of a typed buffer counts
+        # elements, and a numpy array added to the request body broadcasts.
+        data = as_byte_buffer(data)
         size = len(data)
         out = None
         if size < chunksize:
@@ -1867,6 +2041,7 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
                 content_type,
                 fixed_key_metadata=fixed_key_metadata,
                 mode=mode,
+                kms_key_name=kms_key_name,
                 if_generation_match=if_generation_match,
             )
         else:
@@ -1878,6 +2053,7 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
                 metadata,
                 fixed_key_metadata=fixed_key_metadata,
                 mode=mode,
+                kms_key_name=kms_key_name,
                 if_generation_match=if_generation_match,
             )
             try:
@@ -1911,6 +2087,7 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
         fixed_key_metadata=None,
         mode="overwrite",
         if_generation_match=None,
+        kms_key_name=None,
         **kwargs,
     ):
         # enforce blocksize should be a multiple of 2**18
@@ -1943,6 +2120,7 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
                     content_type=content_type,
                     fixed_key_metadata=fixed_key_metadata,
                     mode=mode,
+                    kms_key_name=kms_key_name,
                     if_generation_match=if_generation_match,
                 )
                 callback.absolute_update(size)
@@ -1956,6 +2134,7 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
                     metadata=metadata,
                     fixed_key_metadata=fixed_key_metadata,
                     mode=mode,
+                    kms_key_name=kms_key_name,
                     if_generation_match=if_generation_match,
                 )
                 offset = 0
@@ -2397,12 +2576,15 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
         autocommit=True,
         fixed_key_metadata=None,
         generation=None,
+        cache_type=None,
         **kwargs,
     ):
         """
         See ``GCSFile``.
 
         consistency: None or str
+            If None, use default for this instance
+        cache_type: None or str
             If None, use default for this instance
         """
         if block_size is None:
@@ -2413,6 +2595,7 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
             path,
             mode,
             block_size,
+            cache_type=cache_type or self.default_cache_type,
             cache_options=cache_options,
             consistency=const,
             metadata=metadata,
@@ -2432,11 +2615,13 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
         ----------
         path : string
             Input path, like `gcs://mybucket/path/to/file`.
-            Path is of the form: '[gs|gcs://]bucket[/key][?querystring][#fragment]'
+            Everything after the bucket delimiter is an object key, not a URL.
 
-        GCS allows object generation (object version) to be specified in either
-        the URL fragment or the `generation` query parameter. When provided,
-        the fragment will take priority over the `generation` query parameter.
+        With version awareness enabled, ``#123`` or ``?generation=123`` selects
+        a generation. If the last ``#`` is followed by ASCII digits, everything
+        before it is the literal key. Otherwise, a generation query with an
+        ASCII-digit value is accepted. With version awareness disabled, the
+        entire key is literal.
 
         Returns
         -------
@@ -2449,22 +2634,16 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
         key = keypart
         generation = None
         if version_aware:
-            parts = urlsplit(keypart)
-            try:
-                if parts.fragment:
-                    generation = parts.fragment
-                elif parts.query:
-                    parsed = parse_qs(parts.query)
-                    if "generation" in parsed:
-                        generation = parsed["generation"][0]
-                # Sanity check whether this could be a valid generation ID. If
-                # it is not, assume that # or ? characters are supposed to be
-                # part of the object name.
-                if generation is not None:
-                    int(generation)
-                    key = parts.path
-            except ValueError:
-                generation = None
+            fragment_key, separator, fragment = keypart.rpartition("#")
+            if separator and fragment.isascii() and fragment.isdigit():
+                key, generation = fragment_key, fragment
+            else:
+                # Keep supporting query selectors with an empty trailing fragment.
+                query_key, _, query = keypart.removesuffix("#").partition("?")
+                if "#" not in query:
+                    values = parse_qs(query).get("generation", [])
+                    if values and values[0].isascii() and values[0].isdigit():
+                        key, generation = query_key, values[0]
         return (
             bucket,
             key,
@@ -2544,18 +2723,32 @@ mirror_gcs_methods(GCSFileSystem)
 GoogleCredentials.load_tokens()
 
 
-def _get_prefetcher_and_cache_config(cache_type=None):
+def _get_prefetcher_and_cache_config(cache_type=None, kwargs=None):
     """
     Resolves effective cache_type and cache_source ("explicit" vs "default").
 
     Rules:
     - If user explicitly sets cache_type (cache_type is not None),
       cache_type is used, and cache_source is "explicit".
-    - If cache_type is None, default to "adaptive" and cache_source is "default".
+    - If cache_type is None and adaptive prefetching is enabled (default),
+      cache_type is "adaptive" and cache_source is "default".
+    - If cache_type is None and adaptive prefetching is disabled via
+      use_experimental_adaptive_prefetching or USE_EXPERIMENTAL_ADAPTIVE_PREFETCHING,
+      fallback to "readahead" and cache_source is "default".
     """
     if cache_type is not None:
         return cache_type, "explicit"
-    return "adaptive", "default"
+    adaptive_prefetching = (kwargs or {}).get("use_experimental_adaptive_prefetching")
+    if adaptive_prefetching is None:
+        adaptive_prefetching = os.environ.get(
+            "USE_EXPERIMENTAL_ADAPTIVE_PREFETCHING", "true"
+        )
+    use_adaptive = (
+        adaptive_prefetching.strip().lower() in ("true", "1")
+        if isinstance(adaptive_prefetching, str)
+        else bool(adaptive_prefetching)
+    )
+    return ("adaptive" if use_adaptive else "readahead"), "default"
 
 
 _DEFERRED_CLOSE_THREAD_NAME = "gcsfs-deferred-close"
@@ -2697,26 +2890,37 @@ class GCSFile(fsspec.spec.AbstractBufferedFile):
             telemetry_manager.default_usage_tracker.get_dimension(Dimension.FRAMEWORK)
             or ""
         )
+        _allow_zero_generation = kwargs.pop("_allow_zero_generation", False)
         self.generation = _coalesce_generation(generation, path_generation)
+        if (
+            self.generation is not None
+            and not (_allow_zero_generation and int(self.generation) == 0)
+            and (
+                mode in {"wb", "xb"}
+                or (mode == "ab" and not kwargs.get("_supports_append", False))
+            )
+        ):
+            raise ValueError("Cannot write to specific object generation")
         self.if_generation_match = _resolve_open_generation_match(
             mode, if_generation_match
         )
         self.concurrency = kwargs.get("concurrency", DEFAULT_CONCURRENCY)
         self.cache_type, self.cache_source = _get_prefetcher_and_cache_config(
-            cache_type
+            cache_type, kwargs
         )
-        cache_options = dict(cache_options or {})
+        # Kept so that a pickled read handle reopens with the caller's cache options.
+        self._reopen_cache_options = dict(cache_options or {})
         if self.cache_type == "adaptive":
-            if "concurrency" not in cache_options:
-                cache_options["concurrency"] = self.concurrency
-            if "max_prefetch_size" not in cache_options:
-                cache_options["max_prefetch_size"] = kwargs.pop(
-                    "max_prefetch_size", MAX_PREFETCH_SIZE
-                )
-            else:
-                kwargs.pop("max_prefetch_size", None)
-        # Kept so that a pickled read handle reopens with the same cache options.
-        self._reopen_cache_options = dict(cache_options)
+            effective_cache_options = {
+                "concurrency": self.concurrency,
+                "max_prefetch_size": kwargs.get("max_prefetch_size", MAX_PREFETCH_SIZE),
+                **self._reopen_cache_options,
+            }
+        elif self.cache_source == "default":
+            # Adaptive prefetching was turned off. ReadAheadCache takes no options.
+            effective_cache_options = {}
+        else:
+            effective_cache_options = dict(self._reopen_cache_options)
 
         # _supports_append is an internal argument not meant to be used directly.
         # If True, allows opening file in append mode. This is generally not supported
@@ -2733,92 +2937,129 @@ class GCSFile(fsspec.spec.AbstractBufferedFile):
             and not fs_loop.is_closed()
         )
 
-        super().__init__(
-            gcsfs,
-            path,
-            mode,
-            block_size,
-            autocommit=autocommit,
-            cache_type=self.cache_type,
-            cache_options=cache_options,
-            **kwargs,
-        )
-        self.gcsfs = gcsfs
-        self.bucket = bucket
-        self.key = key
-        self.acl = acl
-        self.consistency = consistency
-        self.checker = get_consistency_checker(consistency)
-
-        cache = getattr(self, "cache", None)
-        prefetcher = getattr(cache, "_prefetcher", None)
-        if prefetcher is not None and prefetcher.producer is not None:
-            # Wire GCSFile/ZonalFile's native async range fetcher into the prefetcher producer.
-            # Otherwise, _async_fetch_range is bypassed, split_factor is ignored, and
-            # fsspec's default fetcher performs an unnecessary asyncio.to_thread round-trip.
-            # TODO: Remove this direct override once fsspec natively supports passing an async_fetcher.
-            # Only producer uses the fetcher and producer will always be there for a prefetcher hence
-            # fetcher attributes check is not required.
-            if has_usable_fs_loop and prefetcher.loop is not fs_loop:
-                # AdaptiveReadaheadCache initializes BackgroundPrefetcher with
-                # fsspec.asyn.get_loop(). If that loop differs from gcsfs.loop
-                # (for instance, when gcsfs was given an explicit loop or a new
-                # global loop was created after fsspec.asyn.reset_lock(), as
-                # Hugging Face datasets IterableDataset._iter_pytorch does),
-                # recreate the prefetcher bound to gcsfs.loop so _async_fetch_range
-                # runs on the same event loop as the filesystem's gRPC/HTTP clients.
-                # TODO: Remove once the minimum fsspec release makes
-                # AdaptiveReadaheadCache bind BackgroundPrefetcher to fs.loop
-                # (fsspec/filesystem_spec#2292).
-                prefetcher.close()
-                from fsspec.prefetcher import BackgroundPrefetcher
-
-                prefetcher = BackgroundPrefetcher(
-                    fetcher=self._async_fetch_range,
-                    size=self.size,
-                    concurrency=cache_options.get("concurrency", self.concurrency),
-                    max_prefetch_size=cache_options.get("max_prefetch_size"),
-                    loop=fs_loop,
-                )
-                cache._prefetcher = prefetcher
-            else:
-                prefetcher.producer.fetcher = self._async_fetch_range
-
-            if hasattr(cache, "close"):
-                # TODO: Remove this disarm once fsspec adds native support for deferred or
-                # non-blocking cache teardown during GC (or accepts an async closer).
-                # Disarm standalone cache GC/close so that it does not execute sync_teardown
-                # synchronously on the GC thread (which would undermine GCSFile._defer_close).
-                # The prefetcher will instead be closed cleanly inside GCSFile._close_impl().
-                cache.close = lambda: None
-
-        if "a" in self.mode and not _supports_append:
-            warnings.warn(
-                "Append mode 'a' is not supported in GCS. Using overwrite mode instead."
+        try:
+            super().__init__(
+                gcsfs,
+                path,
+                mode,
+                block_size,
+                autocommit=autocommit,
+                cache_type=self.cache_type,
+                cache_options=effective_cache_options,
+                **kwargs,
             )
-            self.mode = self.mode.replace("a", "w")
+            self.gcsfs = gcsfs
+            self.bucket = bucket
+            self.key = key
+            self.acl = acl
+            self.consistency = consistency
+            self.checker = get_consistency_checker(consistency)
 
-        if "r" in self.mode:
-            det = self.details
-        else:
-            det = {}
-        self.content_type = (
-            content_type
-            or det.get("contentType")
-            or mimetypes.guess_type(self.path)[0]
-            or "application/octet-stream"
-        )
-        self.metadata = metadata or det.get("metadata", {})
-        self.fixed_key_metadata = _convert_fixed_key_metadata(det, from_google=True)
-        self.fixed_key_metadata.update(fixed_key_metadata or {})
-        self.kms_key_name = kms_key_name
-        self.timeout = timeout
-        _start_deferred_close_worker()
-        if mode in {"wb", "xb"}:
-            if self.blocksize < GCS_MIN_BLOCK_SIZE:
-                warnings.warn("Setting block size to minimum value, 2**18")
-                self.blocksize = GCS_MIN_BLOCK_SIZE
-            self.location = None
+            cache = getattr(self, "cache", None)
+            prefetcher = getattr(cache, "_prefetcher", None)
+            if prefetcher is not None and prefetcher.producer is not None:
+                # Wire GCSFile/ZonalFile's native async range fetcher into the prefetcher producer.
+                # Otherwise, _async_fetch_range is bypassed, split_factor is ignored, and
+                # fsspec's default fetcher performs an unnecessary asyncio.to_thread round-trip.
+                # TODO: Remove this direct override once fsspec natively supports passing an async_fetcher.
+                # Only producer uses the fetcher and producer will always be there for a prefetcher hence
+                # fetcher attributes check is not required.
+                if has_usable_fs_loop and prefetcher.loop is not fs_loop:
+                    # AdaptiveReadaheadCache initializes BackgroundPrefetcher with
+                    # fsspec.asyn.get_loop(). If that loop differs from gcsfs.loop
+                    # (for instance, when gcsfs was given an explicit loop or a new
+                    # global loop was created after fsspec.asyn.reset_lock(), as
+                    # Hugging Face datasets IterableDataset._iter_pytorch does),
+                    # recreate the prefetcher bound to gcsfs.loop so _async_fetch_range
+                    # runs on the same event loop as the filesystem's gRPC/HTTP clients.
+                    # TODO: Remove once the minimum fsspec release makes
+                    # AdaptiveReadaheadCache bind BackgroundPrefetcher to fs.loop
+                    # (fsspec/filesystem_spec#2292).
+                    cache._prefetcher = None
+                    prefetcher.close()
+                    from fsspec.prefetcher import BackgroundPrefetcher
+
+                    prefetcher = BackgroundPrefetcher(
+                        fetcher=self._async_fetch_range,
+                        size=self.size,
+                        concurrency=effective_cache_options.get(
+                            "concurrency", self.concurrency
+                        ),
+                        max_prefetch_size=effective_cache_options.get(
+                            "max_prefetch_size"
+                        ),
+                        loop=fs_loop,
+                    )
+                    cache._prefetcher = prefetcher
+                else:
+                    prefetcher.producer.fetcher = self._async_fetch_range
+
+                if hasattr(cache, "close"):
+                    # TODO: Remove this disarm once fsspec adds native support for deferred or
+                    # non-blocking cache teardown during GC (or accepts an async closer).
+                    # Disarm standalone cache GC/close so that it does not execute sync_teardown
+                    # synchronously on the GC thread (which would undermine GCSFile._defer_close).
+                    # The prefetcher will instead be closed cleanly inside GCSFile._close_impl().
+                    cache.close = lambda: None
+
+            if "a" in self.mode and not _supports_append:
+                warnings.warn(
+                    "Append mode 'a' is not supported in GCS. Using overwrite mode instead."
+                )
+                self.mode = self.mode.replace("a", "w")
+
+            if "r" in self.mode:
+                det = self.details
+            else:
+                det = {}
+            self.content_type = (
+                content_type
+                or det.get("contentType")
+                or mimetypes.guess_type(self.path)[0]
+                or "application/octet-stream"
+            )
+            self.metadata = metadata or det.get("metadata", {})
+            self.fixed_key_metadata = _convert_fixed_key_metadata(det, from_google=True)
+            self.fixed_key_metadata.update(fixed_key_metadata or {})
+            self.kms_key_name = kms_key_name
+            self.timeout = timeout
+            _start_deferred_close_worker()
+            if mode in {"wb", "xb"}:
+                if self.blocksize < GCS_MIN_BLOCK_SIZE:
+                    warnings.warn("Setting block size to minimum value, 2**18")
+                    self.blocksize = GCS_MIN_BLOCK_SIZE
+                self.location = None
+        except BaseException:
+            cache = prefetcher = None
+            self._abort_open()
+            raise
+
+    def _abort_open(self):
+        """Mark a failed open as closed and release any cache resources it started."""
+        self.closed = True
+        cache = getattr(self, "cache", None)
+        self.cache = None
+        if cache is None:
+            return
+        prefetcher = getattr(cache, "_prefetcher", None)
+        if prefetcher is not None:
+            cache._prefetcher = None
+            try:
+                prefetcher.close()
+            except Exception as e:
+                logger.warning(
+                    "Failed to close prefetcher during failed initialization cleanup: %s",
+                    e,
+                )
+        close = getattr(cache, "close", None)
+        if callable(close):
+            try:
+                close()
+            except Exception as e:
+                logger.warning(
+                    "Failed to close cache during failed initialization cleanup: %s",
+                    e,
+                )
 
     def _reopen_kwargs(self):
         """Keyword arguments that reopen this file with the options it was opened with."""
@@ -3012,6 +3253,9 @@ class GCSFile(fsspec.spec.AbstractBufferedFile):
         """
         if is_empty_range(start, end, self.size):
             return b""
+        gen_kwargs = (
+            {"generation": self.generation} if self.generation is not None else {}
+        )
         try:
             return self.fs.cat_file(
                 self.path,
@@ -3020,6 +3264,7 @@ class GCSFile(fsspec.spec.AbstractBufferedFile):
                 concurrency=self.concurrency,
                 cache_type=self.cache_type,
                 cache_source=self.cache_source,
+                **gen_kwargs,
             )
         except (RuntimeError, HttpError) as e:
             if "not satisfiable" in str(e) or "InvalidRange" in str(e):
@@ -3028,6 +3273,9 @@ class GCSFile(fsspec.spec.AbstractBufferedFile):
 
     async def _async_fetch_range(self, start_offset, total_size, split_factor=1):
         """Async fetcher mapped to the Prefetcher engine for regional buckets."""
+        gen_kwargs = (
+            {"generation": self.generation} if self.generation is not None else {}
+        )
         return await self.gcsfs._cat_file_concurrent(
             self.path,
             start=start_offset,
@@ -3035,6 +3283,7 @@ class GCSFile(fsspec.spec.AbstractBufferedFile):
             concurrency=split_factor,
             cache_type=self.cache_type,
             cache_source=self.cache_source,
+            **gen_kwargs,
         )
 
     def close(self):
@@ -3093,7 +3342,8 @@ def _convert_fixed_key_metadata(metadata, *, from_google=False):
 async def upload_chunk(fs, location, data, offset, size, content_type):
     """
     Uploads a chunk of data. This function has a conditional path to support
-    experimental features for Zonal and RCU buckets to append data using gRPC.
+    experimental features for Zonal buckets, and RCU buckets with ``rcu_rapid_write``,
+    to append data using gRPC.
     """
     from google.cloud.storage.asyncio.async_appendable_object_writer import (
         AsyncAppendableObjectWriter,
@@ -3203,15 +3453,18 @@ async def initiate_upload(
 ):
     """
     Initiates a resumable upload. This function has a conditional path to support
-    experimental features for Zonal and RCU buckets to append data using gRPC, returning an
-    "AsyncAppendableObjectWriter" instance as location.
+    experimental features for Zonal buckets, and RCU buckets with ``rcu_rapid_write``,
+    to append data using gRPC, returning an "AsyncAppendableObjectWriter" instance as
+    location.
     """
     from .extended_gcsfs import ExtendedGcsFileSystem
     from .extended_gcsfs import initiate_upload as ext_initiate_upload
 
     # Explicit type checking is used to ensure only the ExtendedGcsFileSystem
     # enters this path, ruling out false positives from mocks or coincidentally matching attributes.
-    if isinstance(fs, ExtendedGcsFileSystem) and await fs._uses_grpc_data_path(bucket):
+    if isinstance(fs, ExtendedGcsFileSystem) and await fs._should_use_grpc_write_path(
+        bucket
+    ):
 
         return await ext_initiate_upload(
             fs,
@@ -3288,14 +3541,20 @@ async def simple_upload(
 ):
     """
     Performs a simple, single-request upload. This function has a conditional path to support
-    experimental features for Zonal and RCU buckets to upload data using gRPC.
+    experimental features for Zonal buckets, and RCU buckets with ``rcu_rapid_write``, to
+    upload data using gRPC.
     """
+    if content_type is not None and ("\r" in content_type or "\n" in content_type):
+        raise ValueError("content_type must not contain CR or LF characters")
+
     from .extended_gcsfs import ExtendedGcsFileSystem
     from .extended_gcsfs import simple_upload as ext_simple_upload
 
     # Explicit type checking is used to ensure only the ExtendedGcsFileSystem
     # enters this path, ruling out false positives from mocks or coincidentally matching attributes.
-    if isinstance(fs, ExtendedGcsFileSystem) and await fs._uses_grpc_data_path(bucket):
+    if isinstance(fs, ExtendedGcsFileSystem) and await fs._should_use_grpc_write_path(
+        bucket
+    ):
 
         return await ext_simple_upload(
             fs,
@@ -3322,27 +3581,22 @@ async def simple_upload(
         kw["kmsKeyName"] = kms_key_name
     metadata.update(_convert_fixed_key_metadata(fixed_key_metadata))
     metadata = json.dumps(metadata)
+    datain = as_byte_buffer(datain)
+    boundary = uuid.uuid4().hex
     template = (
-        "--==0=="
+        f"--{boundary}"
         "\nContent-Type: application/json; charset=UTF-8"
-        "\n\n" + metadata + "\n--==0==" + f"\nContent-Type: {content_type}" + "\n\n"
+        f"\n\n{metadata}\n--{boundary}\nContent-Type: {content_type}\n\n"
     )
 
-    data = template.encode() + datain + b"\n--==0==--"
-    # aiohttp handles bytes and memoryview natively and zero-copy;
-    # no need to wrap in UnclosableBytesIO.
-    payload = (
-        data
-        if isinstance(data, (bytes, bytearray, memoryview))
-        else UnclosableBytesIO(data)
-    )
+    data = b"".join((template.encode(), datain, f"\n--{boundary}--".encode("ascii")))
     with _translate_generation_mismatch(f"{bucket}/{key}", if_generation_match):
         j = await fs._call(
             "POST",
             path,
             uploadType="multipart",
-            headers={"Content-Type": 'multipart/related; boundary="==0=="'},
-            data=payload,
+            headers={"Content-Type": f'multipart/related; boundary="{boundary}"'},
+            data=data,
             json_out=True,
             **kw,
         )

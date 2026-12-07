@@ -3,16 +3,18 @@ substitutions:
   _INFRA_PREFIX: ""
   _VM_SERVICE_ACCOUNT: ""
   _GROUP: "dataloading/huggingface_datasets"
-  _BUCKET_TYPE: "regional"  # regional | zonal | hns | rapid_cache_cold | rapid_cache_warm (one type per run, like macrobenchmarks)
+  _BUCKET_TYPE: "regional"  # regional | zonal | hns | rapid_cache_cold | rapid_cache_warm | {standard,hns}_rcu_{z,warm,cold} (one type per run, like macrobenchmarks)
   _MACHINE_TYPE: "c4-standard-192"  # CPU now; point at a GPU type later (auto-detect handles backend)
   _REQUIREMENTS: ""
   _SWEEP_AXES: ""
   _FILTER: ""
   _HF_TOKEN: ""
-  _MODEL_ID: "gs://huggingface-model-weights/Llama-3.1-8B"
+  _MODEL_ID: ""
   _BOOT_DISK_SIZE: "200GB"
   _MODE: "nightly"  # nightly | ci (per-PR lightweight suite: scripts/run-ci.sh runs fixed cases; _GROUP/_BUCKET_TYPE/_FILTER/_SWEEP_AXES/_MODEL_ID/_REQUIREMENTS are ignored)
   _CI_MODEL_ID: ""  # _MODE=ci only: gs:// copy of gpt2 the VM service account can read (default gs://huggingface-model-weights/gpt2)
+  _RUN_SOURCE: "manual"  # manual | scheduled (only scheduled runs upload to the BigQuery-ingested prefix)
+  _PARALLEL_UPLOAD: ""  # "" | true | false (nightly only): turn gcsfs parallel upload on or off for the run; "" follows the gcsfs default
 
 steps:
   # 1. Generate a persistent SSH key for this build run.
@@ -62,6 +64,8 @@ steps:
       - "_BOOT_DISK_SIZE=${_BOOT_DISK_SIZE}"
       - "_MODE=${_MODE}"
       - "_CI_MODEL_ID=${_CI_MODEL_ID}"
+      - "_RUN_SOURCE=${_RUN_SOURCE}"
+      - "_PARALLEL_UPLOAD=${_PARALLEL_UPLOAD}"
       - "PROJECT_ID=${PROJECT_ID}"
     args:
       - "-c"
@@ -83,16 +87,38 @@ steps:
           *) echo "ERROR: unknown _MODE '$${_MODE}' (expected nightly or ci)"; exit 1;;
         esac
 
+        RUN_SOURCE="$${_RUN_SOURCE:-manual}"
+        case "$${RUN_SOURCE}" in
+          manual|scheduled) ;;
+          *) echo "ERROR: unknown _RUN_SOURCE '$${RUN_SOURCE}' (expected manual or scheduled)"; exit 1;;
+        esac
+
         # _MODE=ci picks each case's bucket type itself (scripts/run-ci.sh), so _BUCKET_TYPE
         # is neither checked nor part of its bucket names.
         if [ "$${_MODE}" = "ci" ]; then
           BUCKET_KIND=ci
+          PARALLEL_UPLOAD=""
         else
           case "$${_BUCKET_TYPE}" in
             regional|zonal|hns|rapid_cache_cold|rapid_cache_warm) ;;
+            standard_rcu_z|standard_rcu_warm|standard_rcu_cold|hns_rcu_z|hns_rcu_warm|hns_rcu_cold) ;;
             *) echo "ERROR: unknown _BUCKET_TYPE '$${_BUCKET_TYPE}'"; exit 1;;
           esac
           BUCKET_KIND=$${_BUCKET_TYPE}
+          case "$${_PARALLEL_UPLOAD}" in
+            ""|false) ;;
+            true)
+              # Fail before the VM exists, as run.py would on the VM.
+              if [ "$${_GROUP}" != "checkpointing/pytorch_lightning" ]; then
+                echo "ERROR: _PARALLEL_UPLOAD=true needs _GROUP=checkpointing/pytorch_lightning (got '$${_GROUP}')"; exit 1
+              fi
+              case "$${_BUCKET_TYPE}" in
+                *_rcu_warm|*_rcu_cold) echo "ERROR: _PARALLEL_UPLOAD=true is not supported with _BUCKET_TYPE=$${_BUCKET_TYPE} (no saves)"; exit 1;;
+              esac
+              ;;
+            *) echo "ERROR: unknown _PARALLEL_UPLOAD '$${_PARALLEL_UPLOAD}' (expected true, false or empty)"; exit 1;;
+          esac
+          PARALLEL_UPLOAD=$${_PARALLEL_UPLOAD}
         fi
 
         ZONE="$${_ZONE}"
@@ -125,6 +151,8 @@ steps:
           printf 'export BOOT_DISK_SIZE=%q\n' "$${_BOOT_DISK_SIZE}"
           printf 'export MODE=%q\n' "$${_MODE}"
           printf 'export CI_MODEL_ID=%q\n' "$${_CI_MODEL_ID}"
+          printf 'export RUN_SOURCE=%q\n' "$${RUN_SOURCE}"
+          printf 'export PARALLEL_UPLOAD=%q\n' "$${PARALLEL_UPLOAD}"
         } > /workspace/build_vars.env
     waitFor: ["-"]
 
@@ -162,7 +190,7 @@ steps:
           CLEAN_NAME="$${name#gs://}"
           CLEAN_NAME="$${CLEAN_NAME%/}"
           if [ "$$CLEAN_NAME" = "$${RESULTS_BUCKET}" ] || [ "$$CLEAN_NAME" = "${_INFRA_PREFIX}-run-results" ]; then continue; fi
-          if [[ ! "$$CLEAN_NAME" =~ ^${_INFRA_PREFIX}-(ci|regional|zonal|hns|rapid_cache_cold|rapid_cache_warm)-[0-9a-f]{8}- ]]; then continue; fi
+          if [[ ! "$$CLEAN_NAME" =~ ^${_INFRA_PREFIX}-(ci|regional|zonal|hns|rapid_cache_cold|rapid_cache_warm|standard_rcu_z|standard_rcu_warm|standard_rcu_cold|hns_rcu_z|hns_rcu_warm|hns_rcu_cold)-[0-9a-f]{8}- ]]; then continue; fi
 
           CREATION_SECONDS=$$(date -d "$$creation_time" +%s 2>/dev/null) || continue
           AGE=$$(($$CURRENT_TIME - $$CREATION_SECONDS))
@@ -175,6 +203,12 @@ steps:
                 | awk 'toupper($$2) != "DISABLED" && toupper($$2) != "PAUSED" {print $$1}' || true); do
               echo "Disabling leaked anywhere-cache on gs://$$CLEAN_NAME in zone $$z"
               curl -s -X POST -H "Authorization: Bearer $$TOKEN" -H "Content-Type: application/json" -d "{}" "https://storage.googleapis.com/storage/v1/b/$$CLEAN_NAME/anywhereCaches/$$z/disable" < /dev/null >/dev/null || true
+            done
+            # Rapid Cache Ultra caches (RCU runs): list ids (<bucket>/<zone><TAB>state).
+            for id in $$(gcloud alpha storage buckets rapid-caches list "gs://$$CLEAN_NAME" --project="${PROJECT_ID}" --format="value(id,state)" --quiet < /dev/null \
+                | awk 'toupper($$2) != "DISABLED" {print $$1}' || true); do
+              echo "Disabling leaked Rapid Cache Ultra cache $$id"
+              gcloud alpha storage buckets rapid-caches disable "$$id" --project="${PROJECT_ID}" --quiet < /dev/null || true
             done
             gcloud storage rm --recursive "gs://$$CLEAN_NAME" < /dev/null || true
             gcloud storage buckets delete "gs://$$CLEAN_NAME" --quiet < /dev/null || true
@@ -320,9 +354,9 @@ steps:
         gcloud compute instances delete "$$VM_NAME" --project="${PROJECT_ID}" --zone="$$ZONE" --quiet || true
     waitFor: ["run-subsystembenchmarks"]
 
-  # Safety net: each case deletes its own objects and (for non-Rapid-Cache buckets) its bucket.
-  # For Rapid Cache runs, empty buckets remain in a 1-hour DISABLED grace period and are reaped
-  # by cleanup-leaked-resources on subsequent builds.
+  # Safety net: each case deletes its own objects and (for buckets without a cache) its bucket.
+  # For Rapid Cache and RCU runs, GCS refuses to delete the emptied buckets for a while after
+  # the cache is disabled, so cleanup-leaked-resources reaps them on subsequent builds.
   - name: "gcr.io/google.com/cloudsdktool/cloud-sdk"
     id: "delete-buckets"
     entrypoint: "bash"
@@ -342,6 +376,14 @@ steps:
           for z in $$(printf '%s\n' "$$CACHES" | awk 'NF && toupper($$2) != "DISABLED" && toupper($$2) != "PAUSED" {print $$1}'); do
             echo "Disabling active anywhere-cache on $$b in zone $$z"
             curl -s -X POST -H "Authorization: Bearer $$TOKEN" -H "Content-Type: application/json" -d "{}" "https://storage.googleapis.com/storage/v1/b/$$CLEAN_NAME/anywhereCaches/$$z/disable" < /dev/null >/dev/null || true
+          done
+          # RCU runs: disable any Rapid Cache Ultra cache a case left running (ids are
+          # <bucket>/<zone>). The bucket delete below still fails for a while after the
+          # disable; the reaper retries it.
+          for id in $$(gcloud alpha storage buckets rapid-caches list "gs://$$CLEAN_NAME" --project=${PROJECT_ID} --format="value(id,state)" --quiet < /dev/null \
+              | awk 'toupper($$2) != "DISABLED" {print $$1}' || true); do
+            echo "Disabling Rapid Cache Ultra cache $$id"
+            gcloud alpha storage buckets rapid-caches disable "$$id" --project=${PROJECT_ID} --quiet < /dev/null || true
           done
           gcloud storage rm --recursive "$$b/**" < /dev/null 2>/dev/null || true
           if [ -n "$$CACHES" ]; then

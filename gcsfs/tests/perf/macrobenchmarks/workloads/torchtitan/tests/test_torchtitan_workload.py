@@ -18,6 +18,7 @@ from types import SimpleNamespace
 import pytest
 
 pytest.importorskip("torchtitan")
+pytest.importorskip("torchtitan.training_engine")
 pytest.importorskip("grain")
 
 import torch  # noqa: E402
@@ -146,12 +147,15 @@ class TestRecipe:
         assert cfg.parallelism.tensor_parallel_degree == 4
         assert cfg.parallelism.data_parallel_shard_degree == 4
         assert cfg.training.steps == 50
-        assert cfg.training.max_context_length == 2048
+        assert cfg.model.max_context_length == 2048
         assert cfg.training.num_tokens_per_microbatch_per_dp_rank == 2048
         assert cfg.training.num_tokens_per_train_step == 2048 * 4
         assert cfg.metrics.log_freq == 1
+        assert cfg.metrics.loggers == []
         assert cfg.validator is None
-        assert cfg.profiler.enable_profiling is False
+        assert cfg.profiler.trace is None
+        assert cfg.profiler.memory_snapshot is None
+        assert cfg.profiler.kernel_spans is None
         assert cfg.hf_assets_path == BASE_ENV["LOCAL_TOKENIZER_PATH"]
 
     def test_dataloader_reads_parquet_over_gcs_with_packing(self, recipe_env):
@@ -291,7 +295,7 @@ class TestUpstreamHookShape:
             assert hasattr(ckpt_dcp.CheckpointManager, name), name
 
     def test_metrics_log_signature(self):
-        params = list(inspect.signature(MetricsProcessor.log).parameters)
+        params = list(inspect.signature(MetricsProcessor.log_async).parameters)
         assert params[:5] == [
             "self",
             "step",
@@ -299,6 +303,8 @@ class TestUpstreamHookShape:
             "global_max_loss",
             "grad_norm",
         ]
+        assert "num_flops" in params
+        assert "trace_scalars" in params
 
     def test_purge_thread_log_message(self):
         assert tt._DELETED_MSG in inspect.getsource(ckpt_base.purge_thread)
@@ -314,7 +320,7 @@ class TestUpstreamHookShape:
 def _engine(folder, *, initial_load_path=None):
     ckpt = object.__new__(ckpt_dcp.CheckpointManager)
     ckpt.folder = str(folder)
-    ckpt._storage = ckpt_dcp._FilesystemCheckpointStorage()
+    ckpt._storage = ckpt_base.FilesystemCheckpointStorage()
     ckpt.exclude_from_loading = []
     engine = object.__new__(tt.GcsfsTrainingEngine)
     engine.checkpointer = ckpt

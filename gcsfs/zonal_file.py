@@ -17,7 +17,7 @@ from gcsfs.core import (
 )
 from gcsfs.retry import HttpError
 from gcsfs.telemetry.wrapper import wrap_file_methods
-from gcsfs.utils import is_empty_range
+from gcsfs.utils import as_byte_buffer, is_empty_range
 from gcsfs.zb_hns_utils import DEFAULT_TEARDOWN_TIMEOUT_SECONDS, sync_teardown
 
 from .caching import (  # noqa: F401 Unused import to register GCS-Specific caches, Please do not remove it.
@@ -25,6 +25,15 @@ from .caching import (  # noqa: F401 Unused import to register GCS-Specific cach
 )
 
 logger = logging.getLogger("gcsfs.zonal_file")
+
+
+def _kms_key_matches(existing_kms_key, requested_kms_key):
+    """Return True if ``existing_kms_key`` is ``requested_kms_key`` or a version of it."""
+    if not existing_kms_key:
+        return False
+    return existing_kms_key == requested_kms_key or existing_kms_key.startswith(
+        f"{requested_kms_key}/cryptoKeyVersions/"
+    )
 
 
 class ZonalFile(GCSFile):
@@ -61,20 +70,35 @@ class ZonalFile(GCSFile):
 
         For Zonal buckets, `finalize_on_close` defaults to `False` to optimize
         for write throughput and keep the file appendable. For RCU buckets,
+        which use ZonalFile for writes only with `rcu_rapid_write=True`,
         `finalize_on_close` defaults to `True`. When `finalize_on_close` is
         `False`, exiting a `with` block or closing the file will not
         automatically finalize it; to finalize the write, `.commit()` must be
         called explicitly or `finalize_on_close` must be set to `True`.
         On Zonal and RCU buckets an overwrite replaces the existing object as
         soon as the writer opens, so a failed append, flush or commit leaves
-        the partially written object in its place, unfinalized. An exception
-        raised by other code inside a `with` block still closes the file, which
-        finalizes the partial object when `finalize_on_close` is `True`.
+        the partially written object in its place, unfinalized. When other
+        code raises inside `ZonalFile`'s own `with` block
+        (`with fs.open(path, "wb") as f:`), closing skips opening the writer
+        if it has not been opened yet (leaving any existing object intact),
+        and otherwise leaves the object unfinalized, still holding the data
+        already written, unless `.commit()` has already finalized it. A
+        wrapper that only calls `close()` when its block exits, such as a
+        text-mode file or `fsspec.open()`, does not pass the exception on: it
+        still runs the closing flush (opening the writer even if nothing was
+        written yet, regardless of `finalize_on_close`) and finalizes the
+        object when `finalize_on_close` is `True`.
 
         For Zonal and RCU buckets, `flush_interval_bytes` controls the write buffer size before
         persisting data to GCS (default: 16 MiB). This value must be a multiple
         of `_MAX_CHUNK_SIZE_BYTES` (2 MiB). Note that this higher default value may
         increase memory usage.
+
+        Passing `kms_key_name` in write modes is supported on Zonal buckets
+        when `google-cloud-storage` provides `Preconditions` on
+        `AsyncAppendableObjectWriter.from_blob` (raising `NotImplementedError`
+        on older SDK releases), and always raises `NotImplementedError` for RCU
+        `rcu_rapid_write` uploads.
         """
         bucket, key, path_generation = gcsfs.split_path(path)
         generation = _coalesce_generation(generation, path_generation)
@@ -88,13 +112,26 @@ class ZonalFile(GCSFile):
         # MRD pool below has been opened; validate first so an invalid value
         # fails without a lookup.
         _resolve_open_generation_match(mode, if_generation_match)
-        if finalize_on_close is None:
-            from gcsfs.extended_gcsfs import ExtendedGcsFileSystem
+        bucket_layout = None
+        if (mode != "rb" and kms_key_name) or finalize_on_close is None:
+            from gcsfs.extended_gcsfs import (
+                ExtendedGcsFileSystem,
+                _validate_grpc_write_kms_key_name,
+            )
 
             if isinstance(gcsfs, ExtendedGcsFileSystem):
-                finalize_on_close = gcsfs._resolve_finalize_on_close(
-                    gcsfs._sync_lookup_bucket_layout(bucket)
-                )
+                bucket_layout = gcsfs._sync_lookup_bucket_layout(bucket)
+        if mode != "rb" and kms_key_name:
+            _validate_grpc_write_kms_key_name(bucket_layout, kms_key_name)
+            if generation is not None:
+                gen_int = zb_hns_utils._normalize_kms_generation(generation)
+                if "a" not in mode and gen_int > 0:
+                    raise ValueError(
+                        "kms_key_name cannot be set for an existing object generation"
+                    )
+        if finalize_on_close is None:
+            if bucket_layout is not None:
+                finalize_on_close = gcsfs._resolve_finalize_on_close(bucket_layout)
             else:
                 finalize_on_close = False
         self.aaow = None
@@ -109,7 +146,7 @@ class ZonalFile(GCSFile):
         object_size = None
         if self.mode == "rb":
             resolved_cache_type, resolved_cache_source = (
-                _get_prefetcher_and_cache_config(cache_type)
+                _get_prefetcher_and_cache_config(cache_type, kwargs)
             )
             # Reject an unknown cache type before checking out a pool and stream.
             if resolved_cache_type not in caches:
@@ -117,12 +154,11 @@ class ZonalFile(GCSFile):
         elif (
             metadata
             or fixed_key_metadata
-            or kms_key_name
             or (content_type and content_type != "application/octet-stream")
         ):
             logger.warning(
-                "Zonal and RCU buckets do not support content_type, metadata, fixed_key_metadata, "
-                "or kms_key_name during upload. These parameters will be ignored."
+                "Zonal and RCU buckets do not support content_type, metadata, "
+                "or fixed_key_metadata during upload. These parameters will be ignored."
             )
 
         # asyn.sync() does not cancel the checkout when the caller is interrupted
@@ -179,6 +215,9 @@ class ZonalFile(GCSFile):
                 if_generation_match=if_generation_match,
                 # Zonal buckets support append; this prevents GCSFile from forcing 'w' mode
                 _supports_append="a" in mode,
+                _allow_zero_generation=mode == "wb"
+                and generation is not None
+                and int(generation) == 0,
                 # pass persisted_size here so that Cache is initialized with correct object size
                 size=object_size if object_size is not None else caller_size,
                 **kwargs,
@@ -188,16 +227,7 @@ class ZonalFile(GCSFile):
                 handoff["aborted"] = True
                 if self.mrd_pool is None:
                     self.mrd_pool = handoff["pool"]
-            self.closed = True
-            # GCSFile.__init__ leaves the prefetcher to _close_impl(), which a
-            # file marked closed never reaches, so stop it here. Like
-            # _close_impl(), rely on BackgroundPrefetcher.close() to log its
-            # own teardown errors.
-            cache = getattr(self, "cache", None)
-            prefetcher = getattr(cache, "_prefetcher", None)
-            if prefetcher is not None:
-                cache._prefetcher = None
-                prefetcher.close()
+            self._abort_open()
             if self.mrd_pool is not None:
                 pool, self.mrd_pool = self.mrd_pool, None
                 try:
@@ -226,13 +256,56 @@ class ZonalFile(GCSFile):
             self.gcsfs.grpc_client, bucket_name, object_name, generation
         )
 
+    async def _resolve_kms_append(
+        self, bucket_name, object_name, generation, kms_key_name
+    ):
+        call_kwargs = {"json_out": True}
+        if generation is not None:
+            gen_int = zb_hns_utils._normalize_kms_generation(generation)
+            if gen_int == 0:
+                return 0, kms_key_name
+            call_kwargs["generation"] = str(gen_int)
+        try:
+            info = await self.gcsfs._call(
+                "GET", "b/{}/o/{}", bucket_name, object_name, **call_kwargs
+            )
+        except FileNotFoundError:
+            if generation is None:
+                return None, kms_key_name
+            raise
+        existing_kms_key = info.get("kmsKeyName")
+        if not _kms_key_matches(existing_kms_key, kms_key_name):
+            raise ValueError(
+                f"Cannot append with kms_key_name={kms_key_name!r}: existing "
+                f"object {bucket_name}/{object_name} uses {existing_kms_key!r}"
+            )
+        return generation or info.get("generation"), None
+
     async def _init_aaow(
         self, bucket_name, object_name, generation=None, flush_interval_bytes=None
     ):
         """
         Initializes the AsyncAppendableObjectWriter.
         """
+        kms_key_name = self.kms_key_name or None
         # generation is needed while creating aaow to append to existing objects
+        if "a" in self.mode and kms_key_name:
+            for attempt in range(2):
+                gen, key = await self._resolve_kms_append(
+                    bucket_name, object_name, generation, kms_key_name
+                )
+                try:
+                    return await self.gcsfs._init_aaow(
+                        bucket_name,
+                        object_name,
+                        gen,
+                        flush_interval_bytes,
+                        if_generation_match=0 if gen is None else None,
+                        kms_key_name=key,
+                    )
+                except FileExistsError:
+                    if attempt:
+                        raise
         if "a" in self.mode and generation is None:
             try:
                 # self.path might not be set yet, so reconstruct full path
@@ -241,12 +314,19 @@ class ZonalFile(GCSFile):
             except FileNotFoundError:
                 # if file doesn't exist, we don't need generation
                 pass
+        elif (
+            kms_key_name
+            and generation is not None
+            and zb_hns_utils._normalize_kms_generation(generation) == 0
+        ):
+            generation = 0
         return await self.gcsfs._init_aaow(
             bucket_name,
             object_name,
             generation,
             flush_interval_bytes,
             if_generation_match=self.if_generation_match,
+            kms_key_name=kms_key_name,
         )
 
     def _ensure_aaow(self):
@@ -355,6 +435,12 @@ class ZonalFile(GCSFile):
         if self.forced:
             raise ValueError("This file has been force-flushed, can only close")
 
+        # Accept any bytes-like object, as a binary file does. The writer
+        # truth-tests and len()s its argument, which fails for a numpy array
+        # and counts elements, not bytes, for a typed buffer. bytes is passed
+        # through as is, so the writer's io.BytesIO shares it without a copy.
+        data = as_byte_buffer(data)
+
         # Lazily initialize the AsyncAppendableObjectWriter on the first write to avoid
         # unnecessary object creation for files that are opened but never written to.
         self._ensure_aaow()
@@ -374,6 +460,9 @@ class ZonalFile(GCSFile):
         """
         if self.closed:
             raise ValueError("Flush on closed file.")
+        if self.readable():
+            # no-op to flush on read-mode
+            return
         if self.forced:
             if force:
                 raise ValueError("Force flush cannot be called more than once.")
@@ -383,10 +472,6 @@ class ZonalFile(GCSFile):
             return
         if force:
             self.forced = True
-
-        if self.readable():
-            # no-op to flush on read-mode
-            return
 
         # Case 1: Intermediate flush (force=False)
         # If no data has been written (aaow is None), there is nothing to flush.
@@ -430,7 +515,8 @@ class ZonalFile(GCSFile):
         self.finalize_on_close = False
 
     def _abort_write(self):
-        """Makes the file close-only after a failed append, flush or finalize.
+        """Makes the file close-only after a failed append, flush or finalize,
+        or after the `with` block raised.
 
         The SDK may have closed the stream, so close() must not flush it again,
         and the partially written object is not finalized.
@@ -441,10 +527,8 @@ class ZonalFile(GCSFile):
 
     def discard(self):
         """Discard is not applicable for Zonal and RCU buckets. Log a warning instead."""
-        logger.warning(
-            "Discard is not applicable for Zonal and RCU buckets. \
-            Data is uploaded via streaming and cannot be cancelled."
-        )
+        logger.warning("Discard is not applicable for Zonal and RCU buckets. \
+            Data is uploaded via streaming and cannot be cancelled.")
 
     def _initiate_upload(self):
         """Initiates the upload for Zonal and RCU buckets using gRPC."""
@@ -493,6 +577,33 @@ class ZonalFile(GCSFile):
         raise NotImplementedError(
             "_upload_chunk is not implemented yet for ZonalFile. Please use write() instead."
         )
+
+    def __exit__(self, exc_type, exc_value, traceback):
+        # Code inside the `with` block raised: still close the file, but abort
+        # any uncommitted write (skipping the closing flush, not opening a
+        # writer if nothing has opened it yet, and leaving any partial object
+        # unfinalized) and keep close errors from masking the active exception.
+        # Bytes already written are not rolled back: closing the stream
+        # persists them without the flush.
+        if exc_type is not None:
+            if self.writable() and not self._close_deferred:
+                if self.aaow is None:
+                    self.finalize_on_close = False
+                    self.closed = True
+                else:
+                    self._abort_write()
+            try:
+                return super().__exit__(exc_type, exc_value, traceback)
+            except Exception as e:
+                if not self._close_deferred:
+                    self.closed = True
+                logger.warning(
+                    "Failed to close %s after with-block exception: %r",
+                    self.path,
+                    e,
+                )
+                return False
+        return super().__exit__(exc_type, exc_value, traceback)
 
     def _close_impl(self):
         errors = []

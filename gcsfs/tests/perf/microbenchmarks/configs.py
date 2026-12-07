@@ -4,7 +4,11 @@ import os
 import yaml
 
 from gcsfs.tests.conftest import BUCKET_NAME_MAP
-from gcsfs.tests.settings import BENCHMARK_FILTER
+from gcsfs.tests.settings import (
+    BENCHMARK_BUCKET_TYPES,
+    BENCHMARK_FILTER,
+    BENCHMARK_PARALLEL_UPLOAD,
+)
 
 
 class BaseBenchmarkConfigurator:
@@ -27,7 +31,25 @@ class BaseBenchmarkConfigurator:
         return common, scenarios
 
     def get_bucket_name(self, bucket_type):
+        if BENCHMARK_BUCKET_TYPES:
+            allowed_types = {
+                item.strip()
+                for part in BENCHMARK_BUCKET_TYPES.split(",")
+                for item in part.split()
+                if item.strip()
+            }
+            if bucket_type not in allowed_types:
+                return None
         return BUCKET_NAME_MAP.get(bucket_type)
+
+    def parallel_upload_variants(self):
+        """Values of ``parallel_upload`` to build each upload case with.
+
+        ``None`` leaves the option unset, so the case follows the gcsfs
+        default. ``run.py --parallel-upload`` runs each case with the option
+        off and then on.
+        """
+        return [False, True] if BENCHMARK_PARALLEL_UPLOAD else [None]
 
     def generate_cases(self):
         common_config, scenarios = self._load_config()

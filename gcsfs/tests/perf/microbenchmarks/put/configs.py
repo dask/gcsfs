@@ -17,7 +17,12 @@ class PutConfigurator(BaseBenchmarkConfigurator):
 
         cases = []
         param_combinations = itertools.product(
-            procs_list, threads_list, file_sizes_mb, chunk_sizes_mb, bucket_types
+            procs_list,
+            threads_list,
+            file_sizes_mb,
+            chunk_sizes_mb,
+            bucket_types,
+            self.parallel_upload_variants(),
         )
 
         for (
@@ -26,6 +31,7 @@ class PutConfigurator(BaseBenchmarkConfigurator):
             file_size_mb,
             chunk_size_mb,
             bucket_type,
+            parallel_upload,
         ) in param_combinations:
             bucket_name = self.get_bucket_name(bucket_type)
             if not bucket_name:
@@ -35,6 +41,8 @@ class PutConfigurator(BaseBenchmarkConfigurator):
                 f"{scenario['name']}_{procs}procs_{threads}threads_"
                 f"{file_size_mb}MB_file_{chunk_size_mb}MB_chunk_{bucket_type}"
             )
+            if parallel_upload:
+                name += "_parallel_upload"
 
             params = PutBenchmarkParameters(
                 name=name,
@@ -46,6 +54,7 @@ class PutConfigurator(BaseBenchmarkConfigurator):
                 rounds=rounds,
                 file_size_bytes=int(file_size_mb * MB),
                 chunk_size_bytes=int(chunk_size_mb * MB),
+                parallel_upload=parallel_upload,
             )
             cases.append(params)
         return cases
