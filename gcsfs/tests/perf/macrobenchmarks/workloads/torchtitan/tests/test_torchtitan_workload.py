@@ -137,6 +137,18 @@ class TestResolveParallelism:
                 world_size=8, training_strategy="model_parallel_sharded", cp_size=0
             )
 
+    def test_6d_ep(self):
+        p = tt.resolve_parallelism(
+            world_size=128,
+            training_strategy="model_parallel_sharded",
+            tp_size=1,
+            dp_size=32,
+            pp_size=4,
+            ep_size=32,
+        )
+        assert p.expert_parallel_degree == 32
+        assert p.pipeline_parallel_degree == 4
+
 
 class TestRecipe:
     def test_builds_instrumented_trainer_config(self, recipe_env):

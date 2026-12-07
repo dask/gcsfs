@@ -69,6 +69,7 @@ def resolve_parallelism(
     dp_replicate_size: int = 1,
     cp_size: int = 1,
     pp_size: int = 1,
+    ep_size: int = 1,
 ) -> ParallelismConfig:
     """Map the benchmark's strategy/degree env vars onto ``ParallelismConfig``."""
     degrees = common.compute_parallelism_degrees(
@@ -79,6 +80,7 @@ def resolve_parallelism(
         dp_replicate_size=dp_replicate_size,
         cp_size=cp_size,
         pp_size=pp_size,
+        ep_size=ep_size,
     )
     return ParallelismConfig(
         data_parallel_replicate_degree=degrees.dp_replicate,
@@ -87,6 +89,7 @@ def resolve_parallelism(
         context_parallel_degree=degrees.cp,
         pipeline_parallel_degree=degrees.pp,
         num_pp_microbatches=degrees.pp,
+        expert_parallel_degree=degrees.ep,
     )
 
 
@@ -142,6 +145,19 @@ def _build_model_config(
     module = importlib.import_module(f"torchtitan.models.{model_package}")
     return module.build_model_config(
         flavor, seq_len=seq_len, parallelism=parallelism, attn_backend=attn_backend
+    )
+
+
+def _apply_optim_moment_dtype(optim: Any, moment_dtype: str) -> Any:
+    if not moment_dtype:
+        return optim
+    updated_optimizers = [
+        dataclasses.replace(opt, moment_dtype=moment_dtype)
+        for opt in optim.optimizer.optimizers
+    ]
+    return dataclasses.replace(
+        optim,
+        optimizer=dataclasses.replace(optim.optimizer, optimizers=updated_optimizers),
     )
 
 
@@ -209,7 +225,7 @@ def _build_gpu_trainer_config(spec: _GpuModelSpec) -> Trainer.Config:
         num_tokens_per_microbatch_per_dp_rank=tokens_per_microbatch,
         num_tokens_per_train_step=tokens_per_train_step,
     )
-    optim = base.optim
+    optim = _apply_optim_moment_dtype(base.optim, params.optim_moment_dtype)
     optim.lr_scheduler.warmup_steps = max(1, params.max_steps // 5)
     loss = ChunkedLossWrapper.Config(
         loss_fn=CrossEntropyLoss.Config(
@@ -230,6 +246,12 @@ def _build_gpu_trainer_config(spec: _GpuModelSpec) -> Trainer.Config:
     overrides: dict[str, Any] = {
         "model": model_config,
         "parallelism": parallelism,
+        "precision": dataclasses.replace(
+            base.precision,
+            dtype=params.precision_dtype,
+            param_dtype="bfloat16",
+            reduce_dtype=params.precision_dtype,
+        ),
         "training": training,
         "optim": optim,
         "loss": loss,

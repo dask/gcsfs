@@ -92,6 +92,12 @@ workload:
   # (upstream's "varlen" needs FlashAttention 3) and "sdpa" on TPU
   # (SplashAttention on 70B).
   attnBackend: ""
+  # Weights, gradients, and AdamW state dtype on every model: "" (float32,
+  # 12 B/param checkpoint), "float32", or "bfloat16" (6 B/param).
+  precisionDtype: ""
+  # GPU only: AdamW moment dtype override: "" (recipe default), "parameter",
+  # or "bfloat16". Rejected when accelerator=tpu.
+  optimMomentDtype: ""
 
   steps: 50
   # Saves at steps 15, 30, 45 and 50 (the last step always saves). TorchTitan
@@ -112,13 +118,15 @@ workload:
   # Parallelism and checkpointing strategy. Empty uses the recipe default:
   # "model_parallel_sharded" on GPU and "fsdp_sharded" (SimpleFSDP) on TPU.
   #   - "fsdp_sharded": 1D FSDP2 (GPU) or SimpleFSDP (TPU) + sharded DCP
-  #   - "model_parallel_sharded": Up to 5D parallelism (PP + HSDP + CP + TP) + sharded DCP.
+  #   - "model_parallel_sharded": Up to 6D parallelism (PP + HSDP + CP + TP + EP) + sharded DCP.
   #     The TPU recipe rejects contextParallelSize > 1.
   #     WORLD_SIZE = pipelineParallelSize * dpReplicateSize * dataParallelSize * contextParallelSize * tensorParallelSize
+  #     (dataParallelSize * contextParallelSize * tensorParallelSize) must be divisible by expertParallelSize
   trainingStrategy: ""
   tensorParallelSize: 4
   dataParallelSize: 4
   dpReplicateSize: 1
   contextParallelSize: 1
   pipelineParallelSize: 1
+  expertParallelSize: 1
   requirements: ""

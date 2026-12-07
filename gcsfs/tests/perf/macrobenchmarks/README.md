@@ -22,7 +22,7 @@ Choose a workload with the Cloud Build substitution `_WORKLOAD`.
 | :-- | :-- | :-- |
 | `hf-datasets-pytorch-lightning` (Cloud Build `_WORKLOAD` default) | Hugging Face Datasets streaming → PyTorch Lightning, launched with `torchrun` | CPU only. See below. |
 | `ray-data-ray-train-pytorch` (Cloud Build `_WORKLOAD`) | Ray Data → Ray Train `TorchTrainer` | CPU by default. GPU with `workload.gpu=true`. |
-| `torchtitan` (Helm deployment on GPU or TPU cluster) | TorchTitan `Trainer` (up to 5D parallelism on GPU: `PP` + `HSDP` + `CP` + `TP`. TPU has no `CP`) with a Grain dataloader streaming Parquet over `gcsfs` and TorchTitan's DCP checkpointer writing to `gs://` | Multi-node GPU (`pytorch/torchtitan@main`) and TPU (`google-pytorch/torchtitan@main` over TorchTPU) training and checkpointing benchmark for **Llama 3.1 70B**. |
+| `torchtitan` (Helm deployment on GPU or TPU cluster) | TorchTitan `Trainer` (up to 6D parallelism on GPU: `PP` + `HSDP` + `CP` + `TP` + `EP`. TPU has no `CP`) with a Grain dataloader streaming Parquet over `gcsfs` and TorchTitan's DCP checkpointer writing to `gs://` | Multi-node GPU (`pytorch/torchtitan@main`) and TPU (`google-pytorch/torchtitan@main` over TorchTPU) training and checkpointing benchmark for **Llama 3.1 70B**. |
 | `adk-agent` (Cloud Build `_WORKLOAD`, with `_SCENARIO`) | ADK `FsspecArtifactService` over `gcsfs`, driven by `adk_bench.py` | CPU only, one pod. See below. |
 
 **Lightning workload**
@@ -76,8 +76,11 @@ Choose a workload with the Cloud Build substitution `_WORKLOAD`.
   tokenize → upstream concatenate-then-split packing into `SEQ_LEN` rows.
   Each rank reads through one Grain iterator thread (no `DataLoader` worker
   processes).
-- Trains **Llama 3.1 70B** with FP32 parameter weights and FP32 AdamW states and
-  BF16 compute on both GPU (FSDP2) and TPU (SimpleFSDP).
+- Trains **Llama 3.1 70B** with FP32 parameter weights and FP32 AdamW states
+  (12 B/param checkpoint) and BF16 compute on both GPU (FSDP2) and TPU
+  (SimpleFSDP) by default. For smaller clusters, override
+  `workload.precisionDtype=bfloat16` (6 B/param) or, on GPU only,
+  `workload.optimMomentDtype=bfloat16` (8 B/param).
 
 CPU results measure I/O behavior, not model compute speed.
 
@@ -143,9 +146,9 @@ The defaults are `nodes: 2` and `ranksPerNode: 4`, which gives 8 ranks.
 | :-- | :-- | :-- | :-- | :-- |
 | `ddp` | DDP | DDP | Unsupported (70B requires sharding) | One file, written by rank 0 |
 | `fsdp_full` | FSDP (`FSDPStrategy`) | FSDP2 | Unsupported (70B uses sharded DCP) | One file, written by rank 0 |
-| `fsdp_sharded` | FSDP (`FSDPStrategy`) | FSDP2 | 1D FSDP2 (GPU) or SimpleFSDP (TPU) | One shard per rank |
+| `fsdp_sharded` | FSDP (`FSDPStrategy`) | FSDP2 | 1D FSDP2 (GPU) or SimpleFSDP (TPU). Rejects `EP > 1` | One shard per rank |
 | `model_parallel_full` | `ModelParallelStrategy` | FSDP2 + tensor parallel | Unsupported (70B uses sharded DCP) | One file, written by rank 0 |
-| `model_parallel_sharded` | `ModelParallelStrategy` | FSDP2 + tensor parallel | Up to 5D Parallelism (`PP`, `dp_replicate`, `dp_shard`, `CP`, `TP`). TPU rejects `CP` | One shard per rank |
+| `model_parallel_sharded` | `ModelParallelStrategy` | FSDP2 + tensor parallel | Up to 6D Parallelism (`PP`, `dp_replicate`, `dp_shard`, `CP`, `TP`, `EP`). TPU rejects `CP` | One shard per rank |
 
 ## Checkpoints
 
@@ -315,7 +318,7 @@ workloads/
 
 ### Deploying the TorchTitan workload (`torchtitan`)
 
-GPU (`a3-ultragpu-8g` / H200 with DRA RDMA, up to 5D parallelism where `WORLD_SIZE = pipelineParallelSize * dpReplicateSize * dataParallelSize * contextParallelSize * tensorParallelSize`):
+GPU (`a3-ultragpu-8g` / H200 with DRA RDMA, up to 6D parallelism where `WORLD_SIZE = pipelineParallelSize * dpReplicateSize * dataParallelSize * contextParallelSize * tensorParallelSize` and `dataParallelSize * contextParallelSize * tensorParallelSize` is divisible by `expertParallelSize`):
 
 ```bash
 helm install torchtitan-llama70b \

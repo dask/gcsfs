@@ -144,11 +144,14 @@ class TestHelmChartRendering:
 
         env = _container_env(resources)
         assert env["ACCELERATOR"] == "gpu"
+        assert env["EXPERT_PARALLEL_SIZE"] == "1"
         assert env["RANKS_PER_NODE"] == "8"
         assert "GPUS_PER_NODE" not in env
         # Empty values leave the defaults to the recipe.
         assert "ATTN_BACKEND" not in env
         assert "TRAINING_STRATEGY" not in env
+        assert "PRECISION_DTYPE" not in env
+        assert "OPTIM_MOMENT_DTYPE" not in env
         assert env["TORCH_NIGHTLY_INDEX"] == (
             "https://download.pytorch.org/whl/nightly/cu132"
         )
@@ -265,11 +268,17 @@ class TestHelmChartRendering:
             "workload.image=example.com/custom:tag",
             "workload.attnBackend=varlen",
             "workload.trainingStrategy=fsdp_sharded",
+            "workload.precisionDtype=bfloat16",
+            "workload.optimMomentDtype=bfloat16",
+            "workload.expertParallelSize=8",
         )
         assert _container(resources)["image"] == "example.com/custom:tag"
         env = _container_env(resources)
         assert env["ATTN_BACKEND"] == "varlen"
         assert env["TRAINING_STRATEGY"] == "fsdp_sharded"
+        assert env["PRECISION_DTYPE"] == "bfloat16"
+        assert env["OPTIM_MOMENT_DTYPE"] == "bfloat16"
+        assert env["EXPERT_PARALLEL_SIZE"] == "8"
 
     @pytest.mark.parametrize(
         "sets",
@@ -403,6 +412,21 @@ class TestHelmChartRendering:
                 ),
                 "conflicts with the chart's",
             ),
+            (
+                "tt-llama70b",
+                ("workload.precisionDtype=float16",),
+                "workload.precisionDtype must be empty",
+            ),
+            (
+                "tt-llama70b",
+                ("workload.optimMomentDtype=float16",),
+                "workload.optimMomentDtype must be empty",
+            ),
+            (
+                "tt-tpu",
+                (*TPU_REQUIRED_SETS, "workload.optimMomentDtype=bfloat16"),
+                "workload.optimMomentDtype is only supported when accelerator=gpu",
+            ),
         ],
     )
     def test_validation_rejects_invalid_values(self, release, sets, message):
@@ -490,7 +514,7 @@ class TestLauncherFailFast:
     def test_parse_tpu_slice_env_keeps_empty_fields(self):
         raw = "export TORCH_TPU_SLICEBUILDER_ADDRESSES='a:1,b:2'\nexport NODE_RANK=1\n"
         result = self._bash(
-            'mapfile -t f < <(parse_tpu_slice_env "$RAW")\nprintf "[%s]" "${f[@]}"',
+            'mapfile -t f < <(parse_tpu_slice_env "$RAW")\n' 'printf "[%s]" "${f[@]}"',
             RAW=raw,
         )
         assert result.returncode == 0, result.stderr
@@ -672,12 +696,64 @@ class TestCommonHelpers:
             pp_size=2,
         )
         assert degrees.dp_shard == 16
-        assert (degrees.tp, degrees.cp, degrees.pp, degrees.dp_replicate) == (
+        assert (
+            degrees.tp,
+            degrees.cp,
+            degrees.pp,
+            degrees.dp_replicate,
+            degrees.ep,
+        ) == (
+            1,
             1,
             1,
             1,
             1,
         )
+
+    def test_compute_parallelism_degrees_6d_ep(self):
+        degrees = common.compute_parallelism_degrees(
+            world_size=96,
+            training_strategy="model_parallel_sharded",
+            tp_size=2,
+            dp_size=24,
+            pp_size=2,
+            ep_size=16,
+        )
+        assert (degrees.pp, degrees.dp_shard, degrees.tp, degrees.ep) == (2, 24, 2, 16)
+
+    @pytest.mark.parametrize(
+        ("kwargs", "message"),
+        [
+            (
+                {
+                    "world_size": 16,
+                    "training_strategy": "model_parallel_sharded",
+                    "ep_size": 0,
+                },
+                "EXPERT_PARALLEL_SIZE must be >= 1",
+            ),
+            (
+                {
+                    "world_size": 16,
+                    "training_strategy": "fsdp_sharded",
+                    "ep_size": 4,
+                },
+                "EXPERT_PARALLEL_SIZE > 1 requires TRAINING_STRATEGY=",
+            ),
+            (
+                {
+                    "world_size": 16,
+                    "training_strategy": "model_parallel_sharded",
+                    "pp_size": 2,
+                    "ep_size": 16,
+                },
+                "must be divisible by EXPERT_PARALLEL_SIZE",
+            ),
+        ],
+    )
+    def test_compute_parallelism_degrees_ep_validation(self, kwargs, message):
+        with pytest.raises(ValueError, match=message):
+            common.compute_parallelism_degrees(**kwargs)
 
     def test_load_run_params_and_empty_defaults(self, monkeypatch):
         env_values = {
@@ -695,6 +771,7 @@ class TestCommonHelpers:
             "DP_REPLICATE_SIZE": "3",
             "CONTEXT_PARALLEL_SIZE": "5",
             "PIPELINE_PARALLEL_SIZE": "7",
+            "EXPERT_PARALLEL_SIZE": "11",
             "ATTN_BACKEND": "",
             "SHUFFLE_BUFFER_SIZE": "250",
             "TORCH_DISTRIBUTED_TIMEOUT_SECONDS": "1800",
@@ -704,6 +781,8 @@ class TestCommonHelpers:
             "CKPT_TO_KEEP": "4",
             "LOCAL_TOKENIZER_PATH": "/dev/shm/tok-llama",
             "TORCHTITAN_DUMP_FOLDER": "",
+            "PRECISION_DTYPE": "",
+            "OPTIM_MOMENT_DTYPE": "bfloat16",
         }
         for key, value in env_values.items():
             monkeypatch.setenv(key, value)
@@ -718,6 +797,8 @@ class TestCommonHelpers:
         assert params.flavor == "70B"
         assert params.training_strategy == "model_parallel_sharded"
         assert params.attn_backend == "flex"
+        assert params.precision_dtype == "float32"
+        assert params.optim_moment_dtype == "bfloat16"
         assert params.ckpt_write_path == "gs://bench-ckpt/out"
         assert params.ckpt_interval == 12  # clamped to MAX_STEPS
         assert params.ckpt_to_keep == 4
@@ -729,6 +810,7 @@ class TestCommonHelpers:
             "dp_replicate_size": 3,
             "cp_size": 5,
             "pp_size": 7,
+            "ep_size": 11,
         }
         assert params.dump_folder == "/tmp/torchtitan_outputs"
         assert params.step_token_counts(
@@ -748,12 +830,25 @@ class TestCommonHelpers:
             ({"SEQ_LEN": "0"}, ValueError, "SEQ_LEN must be >= 1"),
             ({"MAX_STEPS": "0"}, ValueError, "MAX_STEPS must be >= 1"),
             ({"WORLD_SIZE": "0"}, ValueError, "WORLD_SIZE must be >= 1"),
+            ({"PRECISION_DTYPE": "fp8"}, ValueError, "PRECISION_DTYPE must be one of"),
+            (
+                {"OPTIM_MOMENT_DTYPE": "fp8"},
+                ValueError,
+                "OPTIM_MOMENT_DTYPE must be one of",
+            ),
         ],
     )
     def test_load_run_params_validation(self, monkeypatch, bad_env, exc_type, message):
         monkeypatch.setenv("DATASET_PATH", "gs://bench-data/shards")
         monkeypatch.setenv("RUN_ID", "run-beta-7")
-        for key in ("TORCHTITAN_FLAVOR", "SEQ_LEN", "MAX_STEPS", "WORLD_SIZE"):
+        for key in (
+            "TORCHTITAN_FLAVOR",
+            "SEQ_LEN",
+            "MAX_STEPS",
+            "WORLD_SIZE",
+            "PRECISION_DTYPE",
+            "OPTIM_MOMENT_DTYPE",
+        ):
             monkeypatch.delenv(key, raising=False)
         for key, value in bad_env.items():
             monkeypatch.setenv(key, value)
@@ -782,10 +877,10 @@ class TestCommonHelpers:
             "load_only": True,
         }
         degrees = common.ParallelismDegrees(
-            dp_replicate=1, dp_shard=8, tp=2, cp=1, pp=4
+            dp_replicate=1, dp_shard=8, tp=2, cp=1, pp=4, ep=2
         )
-        merged = common.config_init_kwargs(degrees, {"tp": 4})
-        assert merged["tp"] == 4
+        merged = common.config_init_kwargs(degrees, {"ep": 16})
+        assert merged["ep"] == 16
         assert merged["pp"] == 4
         assert merged["dp_shard"] == 8
 
