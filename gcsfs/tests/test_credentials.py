@@ -365,3 +365,80 @@ def test_raw_token_live_tokeninfo_and_bucket_access(gcs):
             skip_instance_cache=True,
         )
     assert bad_token not in str(exc_info.value)
+
+
+@pytest.mark.parametrize(
+    "cache_key", [("other-project", "read_only"), ("my-project", "read_write")]
+)
+def test_cache_credentials_require_matching_project_and_access(monkeypatch, cache_key):
+    from google.oauth2.credentials import Credentials
+
+    cached = Credentials("cached-fixture-token")
+    monkeypatch.setattr(GoogleCredentials, "tokens", {cache_key: cached})
+    with pytest.raises(
+        ValueError, match="^No cached tokens for this project and access level$"
+    ):
+        GoogleCredentials(
+            project="my-project", access="read_only", token="cache", on_google=False
+        )
+
+
+@pytest.mark.parametrize(
+    "cache_key", [("other-project", "read_only"), ("my-project", "read_write")]
+)
+def test_unmatched_cache_continues_to_anonymous(monkeypatch, tmp_path, cache_key):
+    from google.oauth2.credentials import Credentials
+
+    cached = Credentials("cached-fixture-token")
+    monkeypatch.setattr(GoogleCredentials, "tokens", {cache_key: cached})
+    monkeypatch.setenv("GOOGLE_APPLICATION_CREDENTIALS", str(tmp_path / "missing.json"))
+    credentials = GoogleCredentials(
+        project="my-project", access="read_only", token=None, on_google=False
+    )
+    assert credentials.method == "anon"
+    assert credentials.credentials is None
+    assert GoogleCredentials.tokens == {cache_key: cached}
+
+
+def test_cache_credentials_preserve_matching_entry(monkeypatch):
+    from google.oauth2.credentials import Credentials
+
+    cached = Credentials("cached-fixture-token")
+    monkeypatch.setattr(
+        GoogleCredentials, "tokens", {("my-project", "read_only"): cached}
+    )
+    credentials = GoogleCredentials(
+        project="my-project", access="read_only", token="cache", on_google=False
+    )
+    headers = {}
+    credentials.apply(headers)
+    assert credentials.method == "cache"
+    assert credentials.credentials is cached
+    assert headers["authorization"] == "Bearer cached-fixture-token"
+
+
+@pytest.mark.parametrize(
+    "cache_key", [("other-project", "read_only"), ("my-project", "read_write")]
+)
+def test_unmatched_cache_filesystem_reads_anonymously(
+    monkeypatch, tmp_path, gcs, cache_key
+):
+    from google.oauth2.credentials import Credentials
+
+    if gcs.on_google:
+        pytest.skip("Anonymous fallback read uses the local emulator")
+    path = TEST_BUCKET + "/cache_fallback"
+    gcs.pipe(path, b"public emulator content")
+    monkeypatch.setattr(
+        GoogleCredentials, "tokens", {cache_key: Credentials("cached-fixture-token")}
+    )
+    monkeypatch.setenv("GOOGLE_APPLICATION_CREDENTIALS", str(tmp_path / "missing.json"))
+    fs = GCSFileSystem(
+        project="my-project",
+        access="read_only",
+        token=None,
+        endpoint_url=gcs._endpoint,
+        skip_instance_cache=True,
+    )
+    assert fs.credentials.method == "anon"
+    assert fs.cat_file(path) == b"public emulator content"
