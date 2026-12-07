@@ -56,6 +56,19 @@ def test_step_metrics_parsed():
     assert row.step_end_time == 0.0  # timestamp of the entry
 
 
+def test_step_metrics_parsed_with_nan_loss():
+    # TorchTitan prints "nan" on rank 0 when PP > 1 puts it off the last stage.
+    parsed = _parse(
+        [
+            "Global Rank: 0 | Step: 9 | Loss: nan | Step Time: 0.2500s | "
+            "Throughput: 20.51 samples/s"
+        ]
+    )
+    assert len(parsed.step_metrics) == 1
+    assert parsed.step_metrics[0].step == 9
+    assert parsed.step_metrics[0].step_duration == 0.25
+
+
 def test_checkpoint_write_pairing():
     parsed = _parse([SAVE_START, SAVE_END])
     rows = parsed.write_metrics[0]

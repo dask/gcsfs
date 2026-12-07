@@ -928,6 +928,14 @@ class TestCommonHelpers:
         assert "Fetch : 0 : Action : setup_train_dataloader" in out
         assert "Fetch : 2 : Action : [_TrainingEpochLoop].train_dataloader_next" in out
 
+    def test_step_metrics_print_nan_for_pp_loss_sentinel(self, capsys):
+        # Upstream reports -num_microbatches on ranks off the last PP stage.
+        common.print_step_metrics(3, -2.0, 0.5, 8, rank=0)
+        common.print_step_metrics(4, 12.8192, 0.25, 8, rank=0)
+        out = capsys.readouterr().out
+        assert "Global Rank: 0 | Step: 3 | Loss: nan | Step Time: 0.5000s" in out
+        assert "Global Rank: 0 | Step: 4 | Loss: 12.8192 | Step Time: 0.2500s" in out
+
     def test_benchmark_metrics_mixin(self, monkeypatch, capsys):
         monkeypatch.delenv("RANK", raising=False)
         calls: list = []
