@@ -30,6 +30,9 @@ from gcsfs.core import GCSFileSystem
 from gcsfs.extended_gcsfs import CachingTier, ExtendedGcsFileSystem
 
 _REAL_GCSFS_INFO = GCSFileSystem._info
+# zonal_write_mocks patches init_aaow, so keep the real one for tests that
+# mock the SDK writer under it.
+_REAL_INIT_AAOW = zb_hns_utils.init_aaow
 from gcsfs.retry import GenerationMismatchError, HttpError
 from gcsfs.tests import layouts
 from gcsfs.tests.conftest import RAPID_WRITE_LAYOUTS, requires_rapid
@@ -986,7 +989,6 @@ def test_zonal_file_open_append_mode(extended_gcsfs, zonal_write_mocks, file_pat
             _DEFAULT_FLUSH_INTERVAL_BYTES,
             if_generation_match=None,
             storage_class=zonal_write_mocks["storage_class"],
-            content_type="application/octet-stream",
         )
     else:
         assert extended_gcsfs.cat(file_path) == b"data"
@@ -1076,8 +1078,9 @@ def test_open_write_modes_use_zonal_file_on_rcu_with_rcu_rapid_write(
             {"content_type": "application/octet-stream"},
             ("application/octet-stream", None, None),
         ),
+        ({"content_type": None}, ("application/octet-stream", None, None)),
     ],
-    ids=["metadata", "default_content_type"],
+    ids=["metadata", "default_content_type", "none_content_type"],
 )
 @pytest.mark.parametrize("zonal_write_mocks", RAPID_WRITE_LAYOUTS, indirect=True)
 def test_zonal_writes_forward_object_metadata(
@@ -1138,6 +1141,54 @@ def test_zonal_put_file_guesses_content_type(
     lpath.write_bytes(b"data")
     extended_gcsfs.put_file(str(lpath), file_path)
     assert zonal_write_mocks["init_aaow"].await_args.kwargs["content_type"] == expected
+
+
+@pytest.mark.parametrize(
+    "exists, kwargs, warned",
+    [
+        (True, {"metadata": {"owner": "team-a"}}, "metadata"),
+        (True, {}, None),
+        (False, {"metadata": {"owner": "team-b"}}, None),
+    ],
+    ids=["existing_explicit_metadata", "existing_plain", "missing_creates"],
+)
+@pytest.mark.parametrize("zonal_write_mocks", RAPID_WRITE_LAYOUTS, indirect=True)
+def test_zonal_file_append_object_metadata(
+    extended_gcsfs, zonal_write_mocks, file_path, caplog, exists, kwargs, warned
+):
+    """An append to an existing object warns once about the object metadata the
+    caller passed and logs nothing for a plain append. An append that creates
+    the object sends the metadata."""
+    if zonal_write_mocks is None:
+        pytest.skip("Checks the mocked SDK writer.")
+    if not exists:
+        zonal_write_mocks["_gcsfs_info"].side_effect = FileNotFoundError(file_path)
+    writer = zonal_write_mocks["aaow"]
+    writer_cls = mock.Mock(return_value=writer)
+    writer_cls.from_blob.return_value = writer
+    with (
+        mock.patch.object(zb_hns_utils, "init_aaow", _REAL_INIT_AAOW),
+        mock.patch.object(zb_hns_utils, "AsyncAppendableObjectWriter", writer_cls),
+        caplog.at_level(logging.DEBUG, logger="gcsfs"),
+    ):
+        with extended_gcsfs.open(file_path, "ab", **kwargs) as f:
+            f.write(b"data")
+
+    if exists:
+        writer_cls.from_blob.assert_not_called()
+        assert writer_cls.call_args.kwargs["generation"] == "12345"
+    else:
+        writer_cls.assert_not_called()
+        blob = writer_cls.from_blob.call_args.kwargs["blob"]
+        assert blob.metadata == {"owner": "team-b"}
+    ignored = [
+        r for r in caplog.records if "appending to an existing object" in r.getMessage()
+    ]
+    if warned:
+        assert [r.levelno for r in ignored] == [logging.WARNING]
+        assert ignored[0].getMessage().startswith(f"{warned} ignored")
+    else:
+        assert ignored == []
 
 
 @pytest.mark.parametrize("mode", ["wb", "ab", "xb"])
@@ -1316,7 +1367,6 @@ def test_zonal_file_append_kms_key_name_retries_concurrent_create_matching_key(
             _DEFAULT_FLUSH_INTERVAL_BYTES,
             if_generation_match=None,
             storage_class=None,
-            content_type="application/octet-stream",
         ),
     ]
 
@@ -1475,7 +1525,6 @@ def test_zonal_file_append_existing_matching_kms_key_resumes_without_kms_kwarg(
         _DEFAULT_FLUSH_INTERVAL_BYTES,
         if_generation_match=None,
         storage_class=None,
-        content_type="application/octet-stream",
     )
 
 

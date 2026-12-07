@@ -1161,8 +1161,10 @@ def test_zonal_pipe_file_stores_object_metadata(
     extended_gcsfs, zonal_write_mocks, file_path
 ):
     """Rapid writes store content_type, metadata and fixed-key metadata, a
-    second create-only write fails, and the default content type is stored."""
+    second create-only write fails, and the default content type is stored,
+    also for an explicit content_type=None."""
     default_path = f"{file_path}-default"
+    none_path = f"{file_path}-none"
     try:
         extended_gcsfs.pipe_file(
             file_path,
@@ -1191,8 +1193,14 @@ def test_zonal_pipe_file_stores_object_metadata(
         )
         info = extended_gcsfs.info(default_path)
         assert info["contentType"] == "application/octet-stream"
+
+        extended_gcsfs.pipe_file(
+            none_path, b"none-payload", finalize_on_close=True, content_type=None
+        )
+        info = extended_gcsfs.info(none_path)
+        assert info["contentType"] == "application/octet-stream"
     finally:
-        for p in (file_path, default_path):
+        for p in (file_path, default_path, none_path):
             with contextlib.suppress(FileNotFoundError):
                 extended_gcsfs.rm_file(p)
 

@@ -365,7 +365,7 @@ async def init_aaow(
 
     ``content_type``, ``metadata`` and ``fixed_key_metadata`` are set on the
     ``Blob`` of a newly created or overwritten object. Appends to an existing
-    generation ignore them.
+    generation ignore them with a warning.
     """
     writer_options = {}
     # Only pass flush_interval_bytes if the user explicitly provided a
@@ -400,9 +400,14 @@ async def init_aaow(
     has_metadata = bool(content_type or metadata or fixed_key_metadata)
     if has_metadata and generation not in (None, 0, "0"):
         # AppendObjectSpec resumes the existing object and ignores the resource.
-        logger.debug(
-            "content_type, metadata and fixed_key_metadata are ignored when "
-            "appending to an existing object."
+        ignored = {
+            "content_type": content_type,
+            "metadata": metadata,
+            "fixed_key_metadata": fixed_key_metadata,
+        }
+        logger.warning(
+            "%s ignored when appending to an existing object.",
+            ", ".join(name for name, value in ignored.items() if value),
         )
         has_metadata = False
     if kms_key_name or has_metadata:

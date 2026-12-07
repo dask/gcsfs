@@ -142,6 +142,13 @@ class ZonalFile(GCSFile):
         self.flush_interval_bytes = flush_interval_bytes
         self.gcsfs = gcsfs
         self.pool_size = pool_size
+        # GCSFile fills in a guessed content type, so keep what the caller
+        # passed for appends to an existing object.
+        self._explicit_object_metadata = {
+            "content_type": content_type,
+            "metadata": metadata,
+            "fixed_key_metadata": fixed_key_metadata,
+        }
         caller_size = kwargs.pop("size", None)
         object_size = None
         if self.mode == "rb":
@@ -293,9 +300,7 @@ class ZonalFile(GCSFile):
                         flush_interval_bytes,
                         if_generation_match=0 if gen is None else None,
                         kms_key_name=key,
-                        content_type=self.content_type,
-                        metadata=self.metadata,
-                        fixed_key_metadata=self.fixed_key_metadata,
+                        **self._object_metadata(gen),
                     )
                 except FileExistsError:
                     if attempt:
@@ -321,10 +326,22 @@ class ZonalFile(GCSFile):
             flush_interval_bytes,
             if_generation_match=self.if_generation_match,
             kms_key_name=kms_key_name,
-            content_type=self.content_type,
-            metadata=self.metadata,
-            fixed_key_metadata=self.fixed_key_metadata,
+            **self._object_metadata(generation),
         )
+
+    def _object_metadata(self, generation):
+        """Object metadata to send for a writer opened at ``generation``.
+
+        An append to an existing generation sends only what the caller passed,
+        which init_aaow warns about. Other writes send the effective values.
+        """
+        if "a" in self.mode and generation not in (None, 0, "0"):
+            return self._explicit_object_metadata
+        return {
+            "content_type": self.content_type,
+            "metadata": self.metadata,
+            "fixed_key_metadata": self.fixed_key_metadata,
+        }
 
     def _ensure_aaow(self):
         if self.aaow is None:

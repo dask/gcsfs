@@ -3158,7 +3158,7 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
                         mode, if_generation_match
                     ),
                     kms_key_name=kms_key_name,
-                    content_type=content_type,
+                    content_type=content_type or "application/octet-stream",
                     metadata=metadata,
                     fixed_key_metadata=fixed_key_metadata,
                 )
@@ -3594,7 +3594,7 @@ async def initiate_upload(
                     mode, if_generation_match
                 ),
                 kms_key_name=kms_key_name,
-                content_type=content_type,
+                content_type=content_type or "application/octet-stream",
                 metadata=metadata,
                 fixed_key_metadata=fixed_key_metadata,
             )
@@ -3686,7 +3686,7 @@ async def simple_upload(
                     mode, if_generation_match
                 ),
                 kms_key_name=kms_key_name,
-                content_type=content_type,
+                content_type=content_type or "application/octet-stream",
                 metadata=metadatain,
                 fixed_key_metadata=fixed_key_metadata,
             )
