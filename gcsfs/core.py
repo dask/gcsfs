@@ -2676,9 +2676,10 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
         Raises
         ------
         ValueError
-            If the filesystem has anonymous credentials and neither explicit
-            signing ``credentials`` nor both ``service_account_email`` and
-            ``access_token`` are provided.
+            If no usable signing credentials are available (both the filesystem
+            and any explicit ``credentials`` are ``None`` or
+            ``AnonymousCredentials``) and neither explicit
+            ``service_account_email`` nor ``access_token`` is provided.
         """
         from google.auth.credentials import AnonymousCredentials, Signing
         from google.cloud import storage
@@ -2703,12 +2704,14 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
                 "`access_token`."
             )
 
+        has_explicit_signing_arg = any(
+            k in kwargs
+            for k in ("service_account_email", "access_token", "credentials")
+        )
         if (
             credentials is not None
             and not isinstance(credentials, Signing)
-            and "service_account_email" not in kwargs
-            and "access_token" not in kwargs
-            and "credentials" not in kwargs
+            and not has_explicit_signing_arg
         ):
             # No private key (e.g. GCE or GKE Workload Identity credentials):
             # have google-cloud-storage sign through the IAM signBlob API with
