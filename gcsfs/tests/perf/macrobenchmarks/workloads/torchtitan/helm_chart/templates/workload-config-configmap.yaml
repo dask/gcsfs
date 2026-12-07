@@ -8,5 +8,7 @@ data:
 {{ .Files.Get "torchtitan_common.py" | indent 4 }}
   torchtitan_train.py: |
 {{ .Files.Get "torchtitan_train.py" | indent 4 }}
+  torchtitan_tpu_train.py: |
+{{ .Files.Get "torchtitan_tpu_train.py" | indent 4 }}
   requirements.txt: |
 {{ .Files.Get "requirements.txt" | indent 4 }}

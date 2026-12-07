@@ -1,12 +1,15 @@
 """Torch-free checks for the TorchTitan Helm chart, launcher, and common helpers.
 
-Kept separate from ``test_torchtitan_workload.py`` (which needs TorchTitan
-``main`` + Grain and is skipped in CI) so these always run under
-``pytest gcsfs/``.
+Kept separate from ``test_torchtitan_workload.py`` (upstream GPU TorchTitan) and
+``test_torchtitan_tpu_workload.py`` (google-pytorch TPU TorchTitan), which are
+skipped when TorchTitan is absent, so these run without TorchTitan. Like all of
+``gcsfs/tests/perf``, they are collected only with ``--run-benchmarks-infra``,
+as in CI's ``pytest gcsfs/tests/perf/macrobenchmarks --run-benchmarks-infra``.
 """
 
 from __future__ import annotations
 
+import importlib.metadata
 import logging
 import os
 import re
@@ -26,6 +29,11 @@ if str(HELM_CHART_DIR) not in sys.path:
     sys.path.insert(0, str(HELM_CHART_DIR))
 
 import torchtitan_common as common  # noqa: E402
+
+TPU_REQUIRED_SETS = (
+    "accelerator=tpu",
+    "serviceAccount=bench-ksa",
+)
 
 
 def _helm_bin() -> str:
@@ -96,7 +104,11 @@ class TestHelmChartRendering:
         assert {"JobSet", "ConfigMap"} == kinds
 
         config = _config_map(resources, "-config")
-        for filename in ("torchtitan_common.py", "torchtitan_train.py"):
+        for filename in (
+            "torchtitan_common.py",
+            "torchtitan_train.py",
+            "torchtitan_tpu_train.py",
+        ):
             compile(config["data"][filename], filename, "exec")
         assert (
             "torchtitan @ git+https://github.com/pytorch/torchtitan.git@main"
@@ -104,6 +116,8 @@ class TestHelmChartRendering:
         )
         launcher = _config_map(resources, "-launcher")["data"]["launcher.sh"]
         assert "-m torchtitan.train" in launcher
+        assert "-m torchtitan_tpu_train" in launcher
+        assert "--rdzv_backend=static" in launcher
 
         jobset = next(r for r in resources if r.get("kind") == "JobSet")
         assert jobset["metadata"]["labels"]["kueue.x-k8s.io/queue-name"] == "gpu-queue"
@@ -129,7 +143,9 @@ class TestHelmChartRendering:
         assert container["image"].startswith("nvcr.io/nvidia/pytorch:26.08-py3@sha256:")
 
         env = _container_env(resources)
-        assert env["GPUS_PER_NODE"] == "8"
+        assert env["ACCELERATOR"] == "gpu"
+        assert env["RANKS_PER_NODE"] == "8"
+        assert "GPUS_PER_NODE" not in env
         # Empty values leave the defaults to the recipe.
         assert "ATTN_BACKEND" not in env
         assert "TRAINING_STRATEGY" not in env
@@ -165,6 +181,84 @@ class TestHelmChartRendering:
         assert container["securityContext"]["privileged"] is True
         assert "claims" not in container["resources"]
         assert _container_env(resources)["NCCL_PLUGIN_PATH"] == "/usr/local/gib/lib64"
+
+    def test_renders_tpu_multinode(self):
+        resources = _render(
+            *TPU_REQUIRED_SETS,
+            "workload.nodes=4",
+            "workload.ranksPerNode=8",
+            "zone=us-central1-c",
+            "tpu.priority=medium",
+            "tpu.durationMinutes=120",
+            "tpu.multiNodePlacementPolicy=my-policy",
+            "gcsfs.datasetPath=gs://b/dataset32",
+            "gcsfs.ckptWritePath=gs://b/checkpoints",
+        )
+        jobset = next(r for r in resources if r.get("kind") == "JobSet")
+        assert jobset["metadata"]["labels"]["kueue.x-k8s.io/priority-class"] == "medium"
+        replicated = jobset["spec"]["replicatedJobs"][0]["template"]["spec"]
+        assert replicated["parallelism"] == 4
+        assert (
+            replicated["template"]["metadata"]["labels"]["declared-duration-minutes"]
+            == "120"
+        )
+
+        pod = _pod_spec(resources)
+        assert pod["serviceAccountName"] == "bench-ksa"
+        assert pod["priorityClassName"] == "medium"
+        assert not pod.get("hostNetwork")
+        assert not pod.get("initContainers")
+        assert "resourceClaims" not in pod
+        assert pod["nodeSelector"] == {
+            "cloud.google.com/gke-tpu-accelerator": "tpu7x",
+            "cloud.google.com/gke-tpu-topology": "2x2x4",
+            "cloud.google.com/placement-policy-name": "my-policy",
+            "topology.kubernetes.io/zone": "us-central1-c",
+        }
+        assert pod["tolerations"] == [
+            {"key": "google.com/tpu", "operator": "Exists", "effect": "NoSchedule"}
+        ]
+
+        container = _container(resources)
+        assert "securityContext" not in container
+        assert container["resources"]["limits"] == {"google.com/tpu": 4}
+        assert "torch-tpu:0.3.0-rc1@sha256:" in container["image"]
+
+        env = _container_env(resources)
+        assert env["ACCELERATOR"] == "tpu"
+        assert env["WORLD_SIZE"] == "32"
+        assert env["RANKS_PER_NODE"] == "8"
+        assert env["TPU_TOPOLOGY_HINT"] == "2,2,4,2"
+        assert "TPU_LIBTPU_INIT_FLAGS" not in env
+        assert env["GLOO_SOCKET_IFNAME"] == "eth0"
+        assert "NCCL_DEBUG" not in env
+        assert "TORCH_NIGHTLY_INDEX" not in env
+
+    @pytest.mark.parametrize("priority", ["tpu.priority=", "tpu.priority=null"])
+    def test_tpu_empty_priority_omits_priority_class(self, priority):
+        resources = _render(*TPU_REQUIRED_SETS, "workload.nodes=1", priority)
+        jobset = next(r for r in resources if r.get("kind") == "JobSet")
+        labels = jobset["metadata"].get("labels") or {}
+        assert "kueue.x-k8s.io/priority-class" not in labels
+        assert "priorityClassName" not in _pod_spec(resources)
+
+    def test_tpu_single_node_omits_gloo_ifname_and_anti_affinity(self):
+        resources = _render(*TPU_REQUIRED_SETS, "workload.nodes=1")
+        pod = _pod_spec(resources)
+        assert "affinity" not in pod
+        assert "GLOO_SOCKET_IFNAME" not in _container_env(resources)
+
+    @pytest.mark.parametrize(
+        ("sets", "hint"),
+        [
+            (("workload.nodes=2",), "2,2,2,2"),
+            (("workload.nodes=4",), "2,2,4,2"),
+            (("workload.nodes=1", "workload.ranksPerNode=4"), "2,2,1"),
+        ],
+    )
+    def test_tpu_topology_hint(self, sets, hint):
+        env = _container_env(_render(*TPU_REQUIRED_SETS, *sets))
+        assert env["TPU_TOPOLOGY_HINT"] == hint
 
     def test_overrides_reach_container(self):
         resources = _render(
@@ -228,6 +322,7 @@ class TestHelmChartRendering:
     @pytest.mark.parametrize(
         ("release", "sets", "message"),
         [
+            ("tt-llama70b", ("accelerator=cpu",), "accelerator must be 'gpu' or 'tpu'"),
             (
                 "tt-llama70b",
                 ("network.gibVersion=gcr.io/x/gib:v1",),
@@ -254,6 +349,59 @@ class TestHelmChartRendering:
                     "workload.ranksPerNode=2",
                 ),
                 "needs full nodes",
+            ),
+            (
+                "this-release-name-is-too-long",
+                TPU_REQUIRED_SETS,
+                "<= 20 characters",
+            ),
+            (
+                "tt-tpu",
+                ("accelerator=tpu",),
+                "serviceAccount must be set",
+            ),
+            (
+                "tt-tpu",
+                (*TPU_REQUIRED_SETS, "tpu.priority=high"),
+                "tpu.priority must be empty or one of",
+            ),
+            (
+                "tt-tpu",
+                (*TPU_REQUIRED_SETS, "tpu.durationMinutes=181"),
+                "tpu.durationMinutes must be in [1, 180]",
+            ),
+            (
+                "tt-tpu",
+                (*TPU_REQUIRED_SETS, "workload.nodes=3"),
+                "no tpu.topology entry configured for workload.nodes=3",
+            ),
+            (
+                "tt-tpu",
+                (*TPU_REQUIRED_SETS, "workload.ranksPerNode=6"),
+                "must equal tpu.chipsPerNode or 2x it",
+            ),
+            (
+                "tt-tpu",
+                (*TPU_REQUIRED_SETS, "tpu.chipsPerNode=0"),
+                "must equal tpu.chipsPerNode or 2x it",
+            ),
+            (
+                "tt-tpu",
+                (*TPU_REQUIRED_SETS, "network.gibVersion=gcr.io/x/gib:v1"),
+                "only supported when accelerator=gpu",
+            ),
+            (
+                "tt-tpu",
+                (*TPU_REQUIRED_SETS, "network.hostNetwork=true"),
+                "only supported with legacy gIB on accelerator=gpu",
+            ),
+            (
+                "tt-tpu",
+                (
+                    *TPU_REQUIRED_SETS,
+                    "nodeSelector.cloud\\.google\\.com/gke-tpu-topology=2x2x8",
+                ),
+                "conflicts with the chart's",
             ),
         ],
     )
@@ -285,6 +433,7 @@ class TestHelmChartRendering:
 
 class TestLauncherFailFast:
     BASE = {
+        "ACCELERATOR": "gpu",
         "DATASET_PATH": "gs://b/dataset16",
         "CKPT_WRITE_PATH": "gs://b/checkpoints",
         "CKPT_LOAD_PATH": "",
@@ -309,16 +458,72 @@ class TestLauncherFailFast:
     @pytest.mark.parametrize(
         ("overrides", "message"),
         [
+            ({"ACCELERATOR": "cpu"}, "ACCELERATOR must be 'gpu' or 'tpu'"),
             ({"DATASET_PATH": ""}, "gcsfs.datasetPath"),
             ({"CKPT_WRITE_PATH": ""}, "gcsfs.ckptWritePath"),
             ({"MODEL_ID": "meta-llama/Llama-3.1-8B"}, "must be a gs:// path"),
             ({"MODEL_ID": ""}, "must be a gs:// path"),
+            (
+                {"ACCELERATOR": "tpu", "NNODES": "2", "TPU_TOPOLOGY_HINT": ""},
+                "TPU_TOPOLOGY_HINT is required",
+            ),
         ],
     )
     def test_rejects_missing_inputs(self, overrides, message):
         result = self._run(**overrides)
         assert result.returncode == 1
         assert message in result.stderr
+
+    def _bash(self, script: str, **env: str) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            ["bash", "-c", f'source "{LAUNCHER}"\n{script}'],
+            env={
+                # The test interpreter is the launcher's python3.
+                "PATH": f"{Path(sys.executable).parent}:{os.environ.get('PATH', '')}",
+                **env,
+            },
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+
+    def test_parse_tpu_slice_env_keeps_empty_fields(self):
+        raw = "export TORCH_TPU_SLICEBUILDER_ADDRESSES='a:1,b:2'\nexport NODE_RANK=1\n"
+        result = self._bash(
+            'mapfile -t f < <(parse_tpu_slice_env "$RAW")\n' 'printf "[%s]" "${f[@]}"',
+            RAW=raw,
+        )
+        assert result.returncode == 0, result.stderr
+        # A missing topology stays empty instead of shifting the addresses.
+        assert result.stdout == "[][a:1,b:2][1]"
+
+    @pytest.mark.parametrize("assigned_rank", ["0", "1"])
+    def test_collect_tpu_slice_env_checks_node_rank(self, tmp_path, assigned_rank):
+        fake = tmp_path / "torch" / "tpu"
+        fake.mkdir(parents=True)
+        (tmp_path / "torch" / "__init__.py").write_text("")
+        (fake / "__init__.py").write_text("")
+        (fake / "distributed.py").write_text(
+            "import os\n"
+            "print('export TORCH_TPU_TOPOLOGY=2,2,4,2')\n"
+            "print(\"export TORCH_TPU_SLICEBUILDER_ADDRESSES='a:1,b:2'\")\n"
+            "print('export NODE_RANK=' + os.environ['FAKE_NODE_RANK'])\n"
+        )
+        result = self._bash(
+            "collect_tpu_slice_env\n"
+            'echo "topo=$TORCH_TPU_TOPOLOGY addrs=$TORCH_TPU_SLICEBUILDER_ADDRESSES"',
+            PYTHONPATH=str(tmp_path),
+            FAKE_NODE_RANK=assigned_rank,
+            NODE_RANK="0",
+            TPU_TOPOLOGY_HINT="2,2,4,2",
+            RANKS_PER_NODE="8",
+        )
+        if assigned_rank == "0":
+            assert result.returncode == 0, result.stderr
+            assert "topo=2,2,4,2 addrs=a:1,b:2" in result.stdout
+        else:
+            assert result.returncode == 1
+            assert "assigned node rank 1, but this pod is NODE_RANK=0" in result.stderr
 
     def test_run_forwarding_signals_forwards_term(self, tmp_path):
         child = tmp_path / "child.sh"
@@ -344,6 +549,39 @@ class TestLauncherFailFast:
         out, _ = proc.communicate(timeout=10)
         assert "rc=7" in out
         assert time.monotonic() - start < 5
+
+    def test_write_pip_inputs_pins_installed_and_strips_them(self, tmp_path):
+        src = tmp_path / "reqs.txt"
+        src.write_text(
+            "# comment\n-r other.txt\npytest>=8\ntorch_tpu==0.3.0\n"
+            "gcsfs\ntokamax==0.0.17\n\n"
+        )
+        constraints = tmp_path / "constraints.txt"
+        dst = tmp_path / "filtered.txt"
+        subprocess.run(
+            [
+                "bash",
+                "-c",
+                f'source "{LAUNCHER}" && write_pip_inputs "$1" "$2" "$3"',
+                "_",
+                str(constraints),
+                str(src),
+                str(dst),
+            ],
+            check=True,
+            env={
+                # The test interpreter (with pytest installed) is the launcher's python3.
+                "PATH": f"{Path(sys.executable).parent}:{os.environ.get('PATH', '')}",
+                # torch-tpu is not installed here, so it is neither pinned nor stripped.
+                "PIN_PACKAGES": "pytest torch-tpu",
+            },
+        )
+        assert constraints.read_text() == (
+            f"pytest=={importlib.metadata.version('pytest')}\n"
+        )
+        assert dst.read_text() == (
+            "# comment\n-r other.txt\ntorch_tpu==0.3.0\ntokamax==0.0.17\n\n"
+        )
 
 
 class TestCommonHelpers:

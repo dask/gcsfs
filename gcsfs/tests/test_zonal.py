@@ -42,6 +42,7 @@ from gcsfs.tests.conftest import (
     csv_files,
     files,
     requires_rapid,
+    requires_real_gcs,
     text_files,
 )
 from gcsfs.tests.settings import TEST_BUCKET, TEST_KMS_KEY, TEST_ZONAL_BUCKET
@@ -891,6 +892,7 @@ async def test_simple_upload_zonal(
             None,
             if_generation_match=expected_match,
             storage_class=zonal_write_mocks["storage_class"],
+            content_type="application/octet-stream",
         )
         zonal_write_mocks["aaow"].append.assert_awaited_once_with(data)
         zonal_write_mocks["aaow"].close.assert_awaited_once_with(finalize_on_close=True)
@@ -920,6 +922,7 @@ async def test_initiate_upload_zonal(
             None,
             if_generation_match=expected_match,
             storage_class=zonal_write_mocks["storage_class"],
+            content_type="application/octet-stream",
         )
         assert writer is zonal_write_mocks["aaow"]
     else:
@@ -1040,6 +1043,7 @@ async def test_put_file_zonal(
                 None,
                 if_generation_match=expected_match,
                 storage_class=zonal_write_mocks["storage_class"],
+                content_type="application/octet-stream",
             )
             zonal_write_mocks["aaow"].append.assert_awaited_once_with(data)
 
@@ -1074,6 +1078,7 @@ async def test_pipe_file_zonal(
             None,
             if_generation_match=expected_match,
             storage_class=zonal_write_mocks["storage_class"],
+            content_type="application/octet-stream",
         )
         zonal_write_mocks["aaow"].append.assert_awaited_once_with(data)
         zonal_write_mocks["aaow"].close.assert_awaited_once_with(finalize_on_close=True)
@@ -1114,6 +1119,7 @@ def test_zonal_kms_key_name(extended_gcsfs, zonal_write_mocks, file_path):
             if_generation_match=None,
             storage_class=None,
             kms_key_name=TEST_KMS_KEY,
+            content_type="application/octet-stream",
         )
     else:
         append_path = f"{file_path}-append"
@@ -1148,6 +1154,55 @@ def test_zonal_kms_key_name(extended_gcsfs, zonal_write_mocks, file_path):
             for p in (file_path, append_path, plain_path):
                 with contextlib.suppress(FileNotFoundError):
                     extended_gcsfs.rm_file(p)
+
+
+@requires_real_gcs
+def test_zonal_pipe_file_stores_object_metadata(
+    extended_gcsfs, zonal_write_mocks, file_path
+):
+    """Rapid writes store content_type, metadata and fixed-key metadata, a
+    second create-only write fails, and the default content type is stored,
+    also for an explicit content_type=None."""
+    default_path = f"{file_path}-default"
+    none_path = f"{file_path}-none"
+    try:
+        extended_gcsfs.pipe_file(
+            file_path,
+            b"metadata-payload",
+            mode="create",
+            finalize_on_close=True,
+            content_type="text/csv",
+            metadata={"owner": "team-a"},
+            fixed_key_metadata={"content_language": "fr", "cache_control": "no-cache"},
+        )
+        info = extended_gcsfs.info(file_path)
+        assert info["contentType"] == "text/csv"
+        assert info["metadata"] == {"owner": "team-a"}
+        assert info["contentLanguage"] == "fr"
+        assert info["cacheControl"] == "no-cache"
+        assert extended_gcsfs.cat(file_path) == b"metadata-payload"
+
+        with pytest.raises(FileExistsError):
+            extended_gcsfs.pipe_file(
+                file_path, b"second-payload", mode="create", content_type="text/plain"
+            )
+        assert extended_gcsfs.cat(file_path) == b"metadata-payload"
+
+        extended_gcsfs.pipe_file(
+            default_path, b"default-payload", finalize_on_close=True
+        )
+        info = extended_gcsfs.info(default_path)
+        assert info["contentType"] == "application/octet-stream"
+
+        extended_gcsfs.pipe_file(
+            none_path, b"none-payload", finalize_on_close=True, content_type=None
+        )
+        info = extended_gcsfs.info(none_path)
+        assert info["contentType"] == "application/octet-stream"
+    finally:
+        for p in (file_path, default_path, none_path):
+            with contextlib.suppress(FileNotFoundError):
+                extended_gcsfs.rm_file(p)
 
 
 def test_get_file_from_zonal_bucket(extended_gcsfs, gcs_bucket_mocks):

@@ -430,9 +430,8 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
             default, writes to RCU buckets use the HTTP upload path and create
             ``STANDARD`` objects, as on a bucket without the cache. Reads use
             gRPC either way. A ``RAPID`` object stays in one zone until GCS
-            copies it to regional storage; these writes ignore
-            ``content_type``, ``metadata`` and ``fixed_key_metadata``, and
-            reject ``kms_key_name`` with ``NotImplementedError``. Can also be set with
+            copies it to regional storage; these writes reject
+            ``kms_key_name`` with ``NotImplementedError``. Can also be set with
             ``FSSPEC_GCS_RCU_RAPID_WRITE=true`` or
             ``fsspec.config.conf.setdefault("gcs", {})["rcu_rapid_write"] = True``.
             Has no effect on Zonal buckets, which always use the appendable
@@ -1110,6 +1109,9 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
         flush_interval_bytes=None,
         if_generation_match=None,
         kms_key_name=None,
+        content_type=None,
+        metadata=None,
+        fixed_key_metadata=None,
     ):
         """Open an AsyncAppendableObjectWriter for ``bucket/key``.
 
@@ -1153,6 +1155,12 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
         }
         if kms_key_name:
             init_kwargs["kms_key_name"] = kms_key_name
+        if content_type is not None:
+            init_kwargs["content_type"] = content_type
+        if metadata:
+            init_kwargs["metadata"] = metadata
+        if fixed_key_metadata:
+            init_kwargs["fixed_key_metadata"] = fixed_key_metadata
         try:
             return await zb_hns_utils.init_aaow(
                 self.grpc_client,
@@ -2938,17 +2946,17 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
         rpath: str
             Path on GCS to upload the file to.
         metadata: dict, optional
-            Ignored by appendable uploads.
+            Sets the new object's metadata.
         consistency: str, optional
             Ignored by appendable and parallel uploads.
         content_type: str, optional
-            Ignored by appendable uploads, except for the default.
+            Sets the new object's content type. Guessed from ``lpath`` when unset.
         chunksize: int, optional
             The size of chunks to upload data in.
         callback: fsspec.callbacks.Callback, optional
             Callback to monitor the upload progress.
         fixed_key_metadata: dict, optional
-            Ignored by appendable uploads.
+            Sets the new object's fixed-key metadata.
         mode: str, optional
             The write mode, either 'overwrite' or 'create'.
         if_generation_match: int, optional
@@ -3025,6 +3033,10 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
             finalize_on_close = self._resolve_finalize_on_close(
                 layout, kwargs.get("finalize_on_close")
             )
+            if content_type is None:
+                content_type = (
+                    mimetypes.guess_type(lpath)[0] or "application/octet-stream"
+                )
             with open(lpath, "rb") as f:
                 try:
                     writer = await self._init_aaow(
@@ -3034,20 +3046,17 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
                             mode, if_generation_match
                         ),
                         kms_key_name=kms_key_name,
+                        content_type=content_type,
+                        metadata=metadata,
+                        fixed_key_metadata=fixed_key_metadata,
                     )
                 except RapidCacheUltraDisabledError as e:
                     logger.warning("%s Retrying the write over HTTP.", e)
                 else:
-                    if (
-                        metadata
-                        or fixed_key_metadata
-                        or consistency
-                        or (content_type and content_type != "application/octet-stream")
-                    ):
+                    if consistency:
                         logger.warning(
-                            "Zonal and RCU buckets do not support content_type, metadata, "
-                            "fixed_key_metadata or consistency during upload. "
-                            "These parameters will be ignored."
+                            "Zonal and RCU buckets do not support consistency during upload. "
+                            "This parameter will be ignored."
                         )
                     # The open writer has already replaced the object, so update
                     # the cache even if the write fails.
@@ -3122,13 +3131,13 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
         data: bytes-like
             The content to write to the file.
         metadata: dict, optional
-            Ignored by appendable uploads.
+            Sets the new object's metadata.
         consistency: str, optional
             Ignored by appendable and parallel uploads.
         content_type: str, optional
-            Ignored by appendable uploads, except for the default.
+            Sets the new object's content type.
         fixed_key_metadata: dict, optional
-            Ignored by appendable uploads.
+            Sets the new object's fixed-key metadata.
         chunksize: int, optional
             The size of chunks to upload data in.
         mode: str, optional
@@ -3196,19 +3205,13 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
                         mode, if_generation_match
                     ),
                     kms_key_name=kms_key_name,
+                    content_type=content_type or "application/octet-stream",
+                    metadata=metadata,
+                    fixed_key_metadata=fixed_key_metadata,
                 )
             except RapidCacheUltraDisabledError as e:
                 logger.warning("%s Retrying the write over HTTP.", e)
             else:
-                if (
-                    metadata
-                    or fixed_key_metadata
-                    or (content_type and content_type != "application/octet-stream")
-                ):
-                    logger.warning(
-                        "Zonal and RCU buckets do not support content_type, metadata or "
-                        "fixed_key_metadata during upload. These parameters will be ignored."
-                    )
                 # The open writer has already replaced the object, so update the
                 # cache even if the write fails.
                 try:
@@ -3669,11 +3672,11 @@ async def initiate_upload(
     key: str
         The target object key.
     content_type: str, optional
-        Ignored by gRPC uploads, except for the default.
+        Sets the new object's content type.
     metadata: dict, optional
-        Ignored by gRPC uploads.
+        Sets the new object's metadata.
     fixed_key_metadata: dict, optional
-        Ignored by gRPC uploads.
+        Sets the new object's fixed-key metadata.
     mode: str, optional
         The write mode, either 'overwrite' or 'create'.
     kms_key_name: str, optional
@@ -3696,19 +3699,13 @@ async def initiate_upload(
                     mode, if_generation_match
                 ),
                 kms_key_name=kms_key_name,
+                content_type=content_type or "application/octet-stream",
+                metadata=metadata,
+                fixed_key_metadata=fixed_key_metadata,
             )
         except RapidCacheUltraDisabledError as e:
             logger.warning("%s Retrying the write over HTTP.", e)
         else:
-            if (
-                metadata
-                or fixed_key_metadata
-                or (content_type and content_type != "application/octet-stream")
-            ):
-                logger.warning(
-                    "Zonal and RCU buckets do not support content_type, metadata, "
-                    "or fixed_key_metadata during upload. These parameters will be ignored."
-                )
             return writer
 
     from gcsfs.core import initiate_upload as core_initiate_upload
@@ -3762,13 +3759,13 @@ async def simple_upload(
     datain: bytes
         The data to be uploaded.
     metadatain: dict, optional
-        Ignored by gRPC uploads.
+        Sets the new object's metadata.
     consistency: str, optional
         Ignored by gRPC uploads.
     content_type: str, optional
-        Ignored by gRPC uploads, except for the default.
+        Sets the new object's content type.
     fixed_key_metadata: dict, optional
-        Ignored by gRPC uploads.
+        Sets the new object's fixed-key metadata.
     mode: str, optional
         The write mode, either 'overwrite' or 'create'.
     kms_key_name: str, optional
@@ -3794,20 +3791,17 @@ async def simple_upload(
                     mode, if_generation_match
                 ),
                 kms_key_name=kms_key_name,
+                content_type=content_type or "application/octet-stream",
+                metadata=metadatain,
+                fixed_key_metadata=fixed_key_metadata,
             )
         except RapidCacheUltraDisabledError as e:
             logger.warning("%s Retrying the write over HTTP.", e)
         else:
-            if (
-                metadatain
-                or fixed_key_metadata
-                or consistency
-                or (content_type and content_type != "application/octet-stream")
-            ):
+            if consistency:
                 logger.warning(
-                    "Zonal and RCU buckets do not support content_type, metadatain, "
-                    "fixed_key_metadata, or consistency during upload. "
-                    "These parameters will be ignored."
+                    "Zonal and RCU buckets do not support consistency during upload. "
+                    "This parameter will be ignored."
                 )
             try:
                 await writer.append(datain)

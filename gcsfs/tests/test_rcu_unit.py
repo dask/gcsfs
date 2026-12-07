@@ -752,30 +752,6 @@ async def test_pipe_file_retries_over_http_when_rcu_disabled(
 
 
 @pytest.mark.asyncio
-async def test_pipe_file_warns_on_ignored_params_when_writer_opens(rcu_fs, caplog):
-    """The ignored-parameters warning is still logged when the gRPC writer opens."""
-    fs, init_aaow = rcu_fs
-    fs._storage_layout_cache[BUCKET] = layouts.STANDARD_RCU
-    init_aaow.return_value = _writer()
-
-    with (
-        mock.patch(
-            "gcsfs.core.GCSFileSystem._pipe_file", new_callable=mock.AsyncMock
-        ) as http_pipe_file,
-        caplog.at_level(logging.WARNING, logger="gcsfs"),
-    ):
-        await fs._pipe_file(PATH, b"data", metadata={"k": "v"})
-
-    http_pipe_file.assert_not_awaited()
-    assert any(
-        r.name == "gcsfs"
-        and r.levelno == logging.WARNING
-        and "These parameters will be ignored" in r.getMessage()
-        for r in caplog.records
-    )
-
-
-@pytest.mark.asyncio
 async def test_put_file_retries_over_http_when_rcu_disabled(rcu_fs, open_error):
     """put_file retries once over HTTP after RCU was disabled on the bucket."""
     fs, init_aaow = rcu_fs

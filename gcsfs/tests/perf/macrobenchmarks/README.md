@@ -22,7 +22,7 @@ Choose a workload with the Cloud Build substitution `_WORKLOAD`.
 | :-- | :-- | :-- |
 | `hf-datasets-pytorch-lightning` (Cloud Build `_WORKLOAD` default) | Hugging Face Datasets streaming → PyTorch Lightning, launched with `torchrun` | CPU only. See below. |
 | `ray-data-ray-train-pytorch` (Cloud Build `_WORKLOAD`) | Ray Data → Ray Train `TorchTrainer` | CPU by default. GPU with `workload.gpu=true`. |
-| `torchtitan` (Helm deployment on GPU cluster) | Upstream TorchTitan `main` `Trainer` (up to 5D parallelism: `PP` + `HSDP` + `CP` + `TP`) with a Grain dataloader streaming Parquet over `gcsfs` and TorchTitan's DCP checkpointer writing to `gs://` | Multi-node GPU training & checkpointing benchmark for **Llama 3.1 70B**. |
+| `torchtitan` (Helm deployment on GPU or TPU cluster) | TorchTitan `Trainer` (up to 5D parallelism on GPU: `PP` + `HSDP` + `CP` + `TP`. TPU has no `CP`) with a Grain dataloader streaming Parquet over `gcsfs` and TorchTitan's DCP checkpointer writing to `gs://` | Multi-node GPU (`pytorch/torchtitan@main`) and TPU (`google-pytorch/torchtitan@main` over TorchTPU) training and checkpointing benchmark for **Llama 3.1 70B**. |
 | `adk-agent` (Cloud Build `_WORKLOAD`, with `_SCENARIO`) | ADK `FsspecArtifactService` over `gcsfs`, driven by `adk_bench.py` | CPU only, one pod. See below. |
 
 **Lightning workload**
@@ -47,26 +47,37 @@ Choose a workload with the Cloud Build substitution `_WORKLOAD`.
 
 **TorchTitan workload**
 
-- Deployed directly via Helm onto a GPU cluster (e.g., `a3-ultragpu-8g` / H200);
-  rejected by the CPU-only Cloud Build `init_variables.sh` pipeline.
-- Always runs the **latest TorchTitan `main`** (not pinned). `launcher.sh`
-  replaces the image's `torch`/`torchao` with PyTorch nightlies (`main` tracks
-  nightly) and logs the exact versions and TorchTitan commit in a
+- Deployed directly via Helm onto a GPU (`accelerator=gpu`, default) or TPU
+  (`accelerator=tpu`, TorchTPU) GKE cluster. Rejected by the CPU-only Cloud
+  Build `init_variables.sh` pipeline.
+- Both accelerators share one Helm chart, one `launcher.sh` (static `torchrun`
+  rendezvous so global rank 0 stays on node 0), and shared helpers in
+  `torchtitan_common.py`, emitting the exact metric lines parsed by
+  `metrics/parsers/hf.py`.
+- **GPU (`accelerator=gpu`):** runs the latest upstream `pytorch/torchtitan`
+  `main` via `python -m torchtitan.train` with recipe
+  `torchtitan_train.llama3_70b_gcsfs`. Replaces the image's `torch`/`torchao`
+  with PyTorch nightlies from `workload.torchNightlyIndex`, defaults to `flex`
+  attention (`varlen` needs FlashAttention 3) and `model_parallel_sharded`.
+- **TPU (`accelerator=tpu`):** runs the latest `google-pytorch/torchtitan`
+  `main` (`torchtitan/experiments/tpu`) via `python -m torchtitan_tpu_train`
+  with recipe `torchtitan_tpu_train.llama3_70b_tpu_gcsfs`. Keeps the container's
+  pre-installed `torch`, `torch_tpu`, and `libtpu` constrained in a
+  `--system-site-packages` venv, installs `jax` and `jaxlib` from
+  `google-pytorch/torchtitan`'s TPU requirements (auto-skips cloning if the
+  image already bundles `torchtitan.experiments.tpu`), installs `gcsfs` last,
+  and defaults to
+  `sdpa` (with SplashAttention on `70B`) and `fsdp_sharded` (SimpleFSDP,
+  enabling `enable_tpu_topo_mesh` when `DeviceMesh` supports
+  `preserve_rank_order` on `torch>=2.15`).
+- Logs exact package versions and the TorchTitan commit in a
   `Workload Versions : ...` line.
-- Runs upstream `python -m torchtitan.train` with the recipe
-  `torchtitan_train.llama3_70b_gcsfs`, which starts from upstream
-  `llama3_70b()` and only swaps in the `gs://` dataset, the `gs://` checkpoint
-  folder, the parallelism layout, and the run length. Thin `Trainer` /
-  `TrainingEngine` / `GrainDataLoader` subclasses print the metric lines
-  parsed by `metrics/parsers/hf.py`.
 - Data: Grain `HuggingFaceStreamingSource` (`datasets` streaming via `gcsfs`) →
   tokenize → upstream concatenate-then-split packing into `SEQ_LEN` rows.
   Each rank reads through one Grain iterator thread (no `DataLoader` worker
   processes).
-- Uses the `flex` attention backend; upstream's default `varlen` needs
-  FlashAttention 3 in the image.
 - Trains **Llama 3.1 70B** with FP32 parameter weights and FP32 AdamW states and
-  BF16 compute (FSDP2 mixed precision).
+  BF16 compute on both GPU (FSDP2) and TPU (SimpleFSDP).
 
 CPU results measure I/O behavior, not model compute speed.
 
@@ -132,9 +143,9 @@ The defaults are `nodes: 2` and `ranksPerNode: 4`, which gives 8 ranks.
 | :-- | :-- | :-- | :-- | :-- |
 | `ddp` | DDP | DDP | Unsupported (70B requires sharding) | One file, written by rank 0 |
 | `fsdp_full` | FSDP (`FSDPStrategy`) | FSDP2 | Unsupported (70B uses sharded DCP) | One file, written by rank 0 |
-| `fsdp_sharded` | FSDP (`FSDPStrategy`) | FSDP2 | 1D FSDP2 | One shard per rank |
+| `fsdp_sharded` | FSDP (`FSDPStrategy`) | FSDP2 | 1D FSDP2 (GPU) or SimpleFSDP (TPU) | One shard per rank |
 | `model_parallel_full` | `ModelParallelStrategy` | FSDP2 + tensor parallel | Unsupported (70B uses sharded DCP) | One file, written by rank 0 |
-| `model_parallel_sharded` | `ModelParallelStrategy` | FSDP2 + tensor parallel | Up to 5D Parallelism (`PP`, `dp_replicate`, `dp_shard`, `CP`, `TP`) | One shard per rank |
+| `model_parallel_sharded` | `ModelParallelStrategy` | FSDP2 + tensor parallel | Up to 5D Parallelism (`PP`, `dp_replicate`, `dp_shard`, `CP`, `TP`). TPU rejects `CP` | One shard per rank |
 
 ## Checkpoints
 
@@ -221,9 +232,9 @@ Cloud Build deletes the cluster at the end of each build (unless
 
 To turn the cache off, set the Helm value `workload.hostCachePath=""`. Cloud
 Build does not expose this setting. The TorchTitan chart defaults it to `""`
-because shared GPU clusters may not allow `hostPath` mounts.
+because shared GPU and TPU clusters may not allow `hostPath` mounts.
 
-## GPU
+## GPU and TPU
 
 Cloud Build's default `create_cluster.sh` provisions CPU nodes (`c4-standard-192`)
 and never sets `workload.gpu`, so default Cloud Build runs are CPU only.
@@ -231,18 +242,31 @@ and never sets `workload.gpu`, so default Cloud Build runs are CPU only.
 - **Ray (`ray-data-ray-train-pytorch`)**: supports `workload.gpu=true` when deployed
   with Helm onto a GPU node pool. It then requests `ranksPerNode` GPUs per pod and
   adds a `nvidia.com/gpu` `NoSchedule` toleration.
-- **TorchTitan (`torchtitan`)**: is a GPU-native workload for **Llama 3.1 70B**
-  that requests `ranksPerNode` GPUs per pod (default 8 on `a3-ultragpu-8g`) with
-  unprivileged pod networking (preserving Workload Identity) and a DRA RDMA claim
-  (`gpu.rdmaClaimTemplate=default-rdma`). For older clusters without DRA, clear
-  `gpu.rdmaClaimTemplate=""` and set `network.gibVersion` with
-  `network.hostNetwork=true` to use the legacy `nccl-plugin-gib` installer.
-  With `kueueQueue`, multi-node runs must use full nodes
-  (`workload.ranksPerNode` equal to `gpu.gpusPerNode`, default 8), because Kueue
-  topology-aware scheduling packs partial-node pods onto one host.
-  The default image (`nvcr.io/nvidia/pytorch:26.08-py3`, digest-pinned) provides
-  CUDA and system libraries. `torch` and `torchao` are replaced with nightlies
-  from `workload.torchNightlyIndex`.
+- **TorchTitan (`torchtitan`)**: supports both GPU (`accelerator=gpu`, default)
+  and single-slice TPU (`accelerator=tpu`) for **Llama 3.1 70B**.
+  - **GPU:** unprivileged pod networking (preserving Workload Identity) with
+    `ranksPerNode` GPUs per pod (default 8 on `a3-ultragpu-8g`) and a DRA RDMA
+    claim (`gpu.rdmaClaimTemplate=default-rdma`). For older clusters without
+    DRA, clear `gpu.rdmaClaimTemplate=""` and set `network.gibVersion` with
+    `network.hostNetwork=true` to use the legacy `nccl-plugin-gib` installer.
+    With `kueueQueue`, multi-node runs must use full nodes
+    (`workload.ranksPerNode` equal to `gpu.gpusPerNode`, default 8), because
+    Kueue topology-aware scheduling packs partial-node pods onto one host.
+    The default image (`nvcr.io/nvidia/pytorch:26.08-py3`, digest-pinned)
+    provides CUDA and system libraries. `torch` and `torchao` are replaced with
+    nightlies from `workload.torchNightlyIndex`.
+  - **TPU:** requests `tpu.chipsPerNode` (`google.com/tpu`, default 4 chips for
+    `tpu7x-standard-4t`) with `workload.ranksPerNode` ranks per host (default 8,
+    one TensorCore per rank). Requires `serviceAccount` (Workload Identity) and
+    a release name of at most 20 characters. `tpu.priority` (default `low`) sets
+    both the Kueue priority label and `priorityClassName`, so the cluster needs
+    that PriorityClass. Set `tpu.priority=""` to leave both unset. Uses the
+    digest-pinned `torch-tpu:0.3.0-rc1` image by default, with `jax` and
+    `jaxlib` from the TorchTitan requirements and `flax>=0.12.10`. Full FP32
+    Llama 3.1 70B with
+    AdamW requires at least 4 `tpu7x-standard-4t` nodes (`2x2x4`, 32
+    TensorCores) because 2 nodes (`2x2x2`, 96 GiB per TensorCore) hits HBM OOM
+    even with full activation checkpointing.
 
 ## Layout
 
@@ -270,11 +294,12 @@ workloads/
 │   ├── helm_chart/
 │   │   ├── Chart.yaml
 │   │   ├── values_base.yaml
-│   │   ├── torchtitan_common.py  # shared validation and metric emitters
-│   │   ├── torchtitan_train.py   # recipe + instrumented Trainer subclasses
+│   │   ├── torchtitan_common.py      # shared validation and metric emitters
+│   │   ├── torchtitan_train.py       # GPU recipe (pytorch/torchtitan main)
+│   │   ├── torchtitan_tpu_train.py   # TPU recipe (google-pytorch/torchtitan main)
 │   │   ├── launcher.sh
-│   │   ├── requirements.txt
-│   │   └── templates/      # JobSet, optional headless Service, ConfigMaps
+│   │   ├── requirements.txt          # GPU upstream TorchTitan requirement
+│   │   └── templates/                # JobSet, optional headless Service, ConfigMaps
 │   └── tests/
 └── adk-agent/
     ├── helm_chart/
@@ -288,22 +313,41 @@ workloads/
     └── tests/
 ```
 
-### Deploying the TorchTitan GPU workload (`torchtitan`)
+### Deploying the TorchTitan workload (`torchtitan`)
 
-To deploy the TorchTitan Llama 3.1 70B GPU workload (e.g., on `a3-ultragpu-8g` / H200 GKE nodes, supporting up to 5D parallelism where `WORLD_SIZE = pipelineParallelSize * dpReplicateSize * dataParallelSize * contextParallelSize * tensorParallelSize`):
+GPU (`a3-ultragpu-8g` / H200 with DRA RDMA, up to 5D parallelism where `WORLD_SIZE = pipelineParallelSize * dpReplicateSize * dataParallelSize * contextParallelSize * tensorParallelSize`):
 
 ```bash
 helm install torchtitan-llama70b \
   gcsfs/tests/perf/macrobenchmarks/workloads/torchtitan/helm_chart \
   -f gcsfs/tests/perf/macrobenchmarks/workloads/torchtitan/helm_chart/values_base.yaml \
+  --set accelerator=gpu \
   --set gcsfs.datasetPath=gs://<bucket>/<parquet-dataset-dir> \
   --set gcsfs.ckptWritePath=gs://<bucket>/checkpoints \
   --set workload.modelFlavor=70B \
   --set workload.nodes=2 \
   --set workload.ranksPerNode=8 \
   --set workload.tensorParallelSize=4 \
-  --set workload.dataParallelSize=4 \
-  --set workload.dpReplicateSize=1 \
-  --set workload.contextParallelSize=1 \
-  --set workload.pipelineParallelSize=1
+  --set workload.dataParallelSize=4
+```
+
+TPU (`tpu7x-standard-4t`, 4 chips / 8 TensorCores per node, release name at most 20 characters):
+
+```bash
+helm install tt-llama70b-tpu \
+  gcsfs/tests/perf/macrobenchmarks/workloads/torchtitan/helm_chart \
+  -f gcsfs/tests/perf/macrobenchmarks/workloads/torchtitan/helm_chart/values_base.yaml \
+  --set accelerator=tpu \
+  --set serviceAccount=<kubernetes-service-account> \
+  --set gcsfs.datasetPath=gs://<bucket>/<parquet-dataset-dir> \
+  --set gcsfs.ckptWritePath=gs://<bucket>/checkpoints \
+  --set workload.modelFlavor=70B \
+  --set workload.nodes=4 \
+  --set workload.ranksPerNode=8
+```
+
+Uninstall TPU releases gracefully with foreground cascade (never force-delete TPU pods):
+
+```bash
+helm uninstall tt-llama70b-tpu --cascade foreground --wait --timeout 10m
 ```
