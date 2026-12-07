@@ -2684,18 +2684,21 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
         from google.auth.credentials import AnonymousCredentials, Signing
         from google.cloud import storage
 
-        for key in ("credentials", "service_account_email", "access_token"):
+        signing_keys = ("credentials", "service_account_email", "access_token")
+        for key in signing_keys:
             if key in kwargs and kwargs[key] is None:
                 kwargs.pop(key)
 
         credentials = self.credentials.credentials
+        client_credentials = (
+            credentials if credentials is not None else AnonymousCredentials()
+        )
         has_explicit_sign_blob = bool(
             kwargs.get("service_account_email") and kwargs.get("access_token")
         )
-        signing_credentials = kwargs.get("credentials") or credentials
-        if not has_explicit_sign_blob and (
-            signing_credentials is None
-            or isinstance(signing_credentials, AnonymousCredentials)
+        signing_credentials = kwargs.get("credentials") or client_credentials
+        if not has_explicit_sign_blob and isinstance(
+            signing_credentials, AnonymousCredentials
         ):
             raise ValueError(
                 "Cannot sign URL without signing credentials; "
@@ -2704,29 +2707,20 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
                 "`access_token`."
             )
 
-        has_explicit_signing_arg = any(
-            k in kwargs
-            for k in ("service_account_email", "access_token", "credentials")
-        )
-        if (
-            credentials is not None
-            and not isinstance(credentials, Signing)
-            and not has_explicit_signing_arg
-        ):
+        if not isinstance(
+            client_credentials, (AnonymousCredentials, Signing)
+        ) and not any(k in kwargs for k in signing_keys):
             # No private key (e.g. GCE or GKE Workload Identity credentials):
             # have google-cloud-storage sign through the IAM signBlob API with
             # the service account's access token instead.
             self.credentials.maybe_refresh()
-            email = getattr(credentials, "service_account_email", None)
+            email = getattr(client_credentials, "service_account_email", None)
             # Compute Engine credentials report "default" until a refresh has
             # looked up the real email on the metadata server.
-            if email and email != "default" and credentials.token:
+            if email and email != "default" and client_credentials.token:
                 kwargs["service_account_email"] = email
-                kwargs["access_token"] = credentials.token
+                kwargs["access_token"] = client_credentials.token
 
-        client_credentials = (
-            credentials if credentials is not None else AnonymousCredentials()
-        )
         client = storage.Client(credentials=client_credentials, project=self.project)
 
         bucket, key, generation = self.split_path(path)

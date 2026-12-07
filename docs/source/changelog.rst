@@ -13,7 +13,8 @@ Unreleased
   raises ``ValueError`` unless explicit signing ``credentials`` or both
   ``service_account_email`` and ``access_token`` are provided. Explicit
   ``None`` values for ``credentials``, ``service_account_email``, or
-  ``access_token`` are now ignored so keyless credentials still auto-populate
+  ``access_token`` are now ignored so credentials without a private key (such
+  as Compute Engine or Workload Identity) still auto-populate IAM
   ``signBlob`` parameters (#1192).
 * ``get()`` / ``get_file()`` on Zonal and RCU buckets now honours ``consistency``
   (``"size"``, ``"md5"`` or ``"crc32c"``, from the call or the filesystem default)
