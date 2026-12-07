@@ -8,14 +8,15 @@ Unreleased
 ----------
 
 * ``GCSFileSystem.sign()`` no longer falls back to Application Default
-  Credentials when no usable signing credentials are configured (e.g.
-  anonymous credentials or explicit ``credentials=AnonymousCredentials()``); it
-  raises ``ValueError`` unless explicit signing ``credentials`` or both
-  ``service_account_email`` and ``access_token`` are provided. Explicit
-  ``None`` values for ``credentials``, ``service_account_email``, or
-  ``access_token`` are now ignored so credentials without a private key (such
-  as Compute Engine or Workload Identity) still auto-populate IAM
-  ``signBlob`` parameters (#1192).
+  Credentials when the effective signing credentials are anonymous or missing
+  (unless explicit signing ``credentials``, an authenticated ``client``, or
+  both ``service_account_email`` and ``access_token`` are provided); it raises
+  ``ValueError`` instead, including when explicit
+  ``credentials=AnonymousCredentials()`` or only one ``signBlob`` parameter is
+  passed. Explicit ``None`` values for ``credentials``,
+  ``service_account_email``, ``access_token``, or ``client`` are now ignored so
+  credentials without a private key (such as Compute Engine or Workload
+  Identity) still auto-populate IAM ``signBlob`` parameters (#1192).
 * ``get()`` / ``get_file()`` on Zonal and RCU buckets now honours ``consistency``
   (``"size"``, ``"md5"`` or ``"crc32c"``, from the call or the filesystem default)
   on single-stream gRPC downloads. A hash mismatch raises ``ChecksumError`` and

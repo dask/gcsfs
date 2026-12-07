@@ -2656,8 +2656,8 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
         token. The service account then needs the
         ``roles/iam.serviceAccountTokenCreator`` role on itself. Passing
         ``service_account_email`` and ``access_token`` explicitly selects this
-        path with any credentials, and passing ``credentials`` signs with those
-        instead.
+        path with any credentials, and passing ``credentials`` or ``client``
+        signs with those instead.
 
         Parameters
         ----------
@@ -2676,15 +2676,21 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
         Raises
         ------
         ValueError
-            If no usable signing credentials are available (both the filesystem
-            and any explicit ``credentials`` are ``None`` or
-            ``AnonymousCredentials``) and neither explicit
-            ``service_account_email`` nor ``access_token`` is provided.
+            If the effective signing credentials (explicit ``credentials``,
+            explicit ``client``'s credentials, or otherwise the filesystem's
+            credentials) are ``None`` or ``AnonymousCredentials`` and
+            ``service_account_email`` and ``access_token`` are not both
+            provided.
         """
         from google.auth.credentials import AnonymousCredentials, Signing
         from google.cloud import storage
 
-        signing_keys = ("credentials", "service_account_email", "access_token")
+        signing_keys = (
+            "credentials",
+            "service_account_email",
+            "access_token",
+            "client",
+        )
         for key in signing_keys:
             if key in kwargs and kwargs[key] is None:
                 kwargs.pop(key)
@@ -2696,15 +2702,21 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
         has_explicit_sign_blob = bool(
             kwargs.get("service_account_email") and kwargs.get("access_token")
         )
-        signing_credentials = kwargs.get("credentials") or client_credentials
-        if not has_explicit_sign_blob and isinstance(
-            signing_credentials, AnonymousCredentials
+        explicit_client = kwargs.get("client")
+        signing_credentials = kwargs.get("credentials") or (
+            getattr(explicit_client, "_credentials", None)
+            if explicit_client is not None
+            else client_credentials
+        )
+        if not has_explicit_sign_blob and (
+            signing_credentials is None
+            or isinstance(signing_credentials, AnonymousCredentials)
         ):
             raise ValueError(
                 "Cannot sign URL without signing credentials; "
                 "initialize GCSFileSystem with credentials, pass explicit "
-                "`credentials=`, or pass both `service_account_email` and "
-                "`access_token`."
+                "`credentials=` or `client=`, or pass both "
+                "`service_account_email` and `access_token`."
             )
 
         if not isinstance(
