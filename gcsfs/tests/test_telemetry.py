@@ -2313,9 +2313,11 @@ def zonal_fs_harness(monkeypatch):
     monkeypatch.setattr(
         zb_hns_utils.AsyncMultiRangeDownloader, "create_mrd", fake_create_mrd
     )
-    monkeypatch.setattr(
-        zb_hns_utils, "AsyncAppendableObjectWriter", lambda **kwargs: fake_writer
-    )
+    # Writes with a content type open through from_blob, others through the
+    # constructor.
+    fake_writer_cls = mock.Mock(return_value=fake_writer)
+    fake_writer_cls.from_blob.return_value = fake_writer
+    monkeypatch.setattr(zb_hns_utils, "AsyncAppendableObjectWriter", fake_writer_cls)
     monkeypatch.setattr(ExtendedGcsFileSystem, "_cat_file", fake_cat_file)
     monkeypatch.setattr(zb_hns_utils.MRDPool, "close", fake_mrd_pool_close)
 

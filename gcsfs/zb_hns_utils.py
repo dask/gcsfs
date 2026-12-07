@@ -3,6 +3,7 @@ import collections
 import concurrent.futures
 import contextlib
 import ctypes
+import datetime
 import functools
 import inspect
 import logging
@@ -42,6 +43,14 @@ except ValueError:
     DEFAULT_CONCURRENCY = 4
 MAX_PREFETCH_SIZE = 256 * 1024 * 1024
 logger = logging.getLogger("gcsfs")
+
+SUPPORTED_FIXED_KEY_METADATA = {
+    "content_encoding": "contentEncoding",
+    "cache_control": "cacheControl",
+    "content_disposition": "contentDisposition",
+    "content_language": "contentLanguage",
+    "custom_time": "customTime",
+}
 
 
 try:
@@ -271,6 +280,54 @@ def _normalize_kms_generation(generation):
     return gen_int
 
 
+def build_blob(
+    bucket,
+    key,
+    content_type,
+    metadata,
+    fixed_key_metadata,
+    storage_class,
+    kms_key_name,
+    generation=None,
+):
+    """Returns the ``Blob`` describing the object to create.
+
+    A value of ``None`` (or an empty ``metadata`` or ``kms_key_name``) leaves
+    its field unset. ``metadata`` keys and values are sent as strings.
+    ``fixed_key_metadata`` keys other than the ones in
+    ``SUPPORTED_FIXED_KEY_METADATA`` are ignored.
+    """
+    blob = Blob(key, Bucket(None, bucket), generation=generation)
+    if content_type is not None:
+        blob.content_type = content_type
+    if metadata:
+        blob.metadata = {
+            str(k): "" if v is None else str(v) for k, v in metadata.items()
+        }
+    if storage_class is not None:
+        blob.storage_class = storage_class
+    if kms_key_name:
+        if "/cryptoKeyVersions/" in kms_key_name:
+            raise ValueError(
+                "kms_key_name must not include /cryptoKeyVersions/: GCS encrypts "
+                "new objects with the key's primary version."
+            )
+        blob.kms_key_name = kms_key_name
+    fixed_key_metadata = fixed_key_metadata or {}
+    for name in SUPPORTED_FIXED_KEY_METADATA:
+        value = fixed_key_metadata.get(name)
+        if value is None:
+            continue
+        if name == "custom_time":
+            if isinstance(value, str):
+                value = datetime.datetime.fromisoformat(value)
+            # Blob.custom_time expects UTC.
+            if value.tzinfo is not None:
+                value = value.astimezone(datetime.timezone.utc)
+        setattr(blob, name, value)
+    return blob
+
+
 async def init_aaow(
     grpc_client,
     bucket_name,
@@ -280,6 +337,9 @@ async def init_aaow(
     if_generation_match=None,
     storage_class=None,
     kms_key_name=None,
+    content_type=None,
+    metadata=None,
+    fixed_key_metadata=None,
 ):
     """
     Creates and opens the AsyncAppendableObjectWriter.
@@ -302,6 +362,10 @@ async def init_aaow(
     ``Preconditions``). Combining ``kms_key_name`` with a positive
     ``generation`` raises ``ValueError`` because ``AppendObjectSpec`` resumes an
     existing object without reading ``Blob`` metadata.
+
+    ``content_type``, ``metadata`` and ``fixed_key_metadata`` are set on the
+    ``Blob`` of a newly created or overwritten object. Appends to an existing
+    generation ignore them with a warning.
     """
     writer_options = {}
     # Only pass flush_interval_bytes if the user explicitly provided a
@@ -333,20 +397,42 @@ async def init_aaow(
                 "release whose AsyncAppendableObjectWriter accepts Preconditions"
             )
         kwargs["preconditions"] = Preconditions(if_generation_match=if_generation_match)
-    if kms_key_name:
-        if Preconditions is None:
+    has_metadata = bool(content_type or metadata or fixed_key_metadata)
+    if has_metadata and generation not in (None, 0, "0"):
+        # AppendObjectSpec resumes the existing object and ignores the resource.
+        ignored = {
+            "content_type": content_type,
+            "metadata": metadata,
+            "fixed_key_metadata": fixed_key_metadata,
+        }
+        logger.warning(
+            "%s ignored when appending to an existing object.",
+            ", ".join(name for name, value in ignored.items() if value),
+        )
+        has_metadata = False
+    if kms_key_name or has_metadata:
+        if kms_key_name and Preconditions is None:
             raise NotImplementedError(
                 "kms_key_name on Zonal buckets requires a google-cloud-storage "
                 "release whose AsyncAppendableObjectWriter.from_blob accepts Preconditions."
             )
-        bucket = Bucket(client=None, name=bucket_name)
-        blob = Blob(name=object_name, bucket=bucket, kms_key_name=kms_key_name)
-        if storage_class is not None:
-            blob.storage_class = storage_class
+        # Released from_blob takes no generation argument and passes
+        # blob.generation to the writer, so create-only puts 0 on the Blob.
+        blob = build_blob(
+            bucket_name,
+            object_name,
+            content_type,
+            metadata,
+            fixed_key_metadata,
+            storage_class,
+            kms_key_name,
+            generation,
+        )
+        if kms_key_name:
+            kwargs["generation"] = generation
         writer = AsyncAppendableObjectWriter.from_blob(
             client=grpc_client,
             blob=blob,
-            generation=generation,
             writer_options=writer_options,
             **kwargs,
         )

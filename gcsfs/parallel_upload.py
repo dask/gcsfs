@@ -5,12 +5,10 @@ describes the object and call the SDK's parallel upload functions.
 """
 
 import base64
-import datetime
 
 from fsspec.utils import stringify_path
-from google.cloud.storage import Blob, Bucket
 
-from gcsfs.core import SUPPORTED_FIXED_KEY_METADATA
+from gcsfs.zb_hns_utils import build_blob
 
 # Prefer the regular path, and fall back to the experimental one.
 try:
@@ -25,53 +23,6 @@ _UNSUPPORTED_MESSAGE = (
     "parallel_upload requires a google-cloud-storage release that supports "
     "parallel uploads."
 )
-
-
-def _build_blob(
-    bucket,
-    key,
-    content_type,
-    metadata,
-    fixed_key_metadata,
-    storage_class,
-    kms_key_name,
-):
-    """Returns the ``Blob`` describing the object to create.
-
-    A value of ``None`` (or an empty ``metadata`` or ``kms_key_name``) leaves
-    its field unset. ``metadata`` keys and values are sent as strings.
-    ``fixed_key_metadata`` keys other than the ones in
-    ``SUPPORTED_FIXED_KEY_METADATA`` are ignored.
-    """
-    blob = Blob(key, Bucket(None, bucket))
-    if content_type is not None:
-        blob.content_type = content_type
-    if metadata:
-        blob.metadata = {
-            str(k): "" if v is None else str(v) for k, v in metadata.items()
-        }
-    if storage_class is not None:
-        blob.storage_class = storage_class
-    if kms_key_name:
-        if "/cryptoKeyVersions/" in kms_key_name:
-            raise ValueError(
-                "kms_key_name must not include /cryptoKeyVersions/: GCS encrypts "
-                "new objects with the key's primary version."
-            )
-        blob.kms_key_name = kms_key_name
-    fixed_key_metadata = fixed_key_metadata or {}
-    for name in SUPPORTED_FIXED_KEY_METADATA:
-        value = fixed_key_metadata.get(name)
-        if value is None:
-            continue
-        if name == "custom_time":
-            if isinstance(value, str):
-                value = datetime.datetime.fromisoformat(value)
-            # Blob.custom_time expects UTC.
-            if value.tzinfo is not None:
-                value = value.astimezone(datetime.timezone.utc)
-        setattr(blob, name, value)
-    return blob
 
 
 def _upload_kwargs(
@@ -90,7 +41,7 @@ def _upload_kwargs(
     ``max_workers`` is included only when given.
     """
     kwargs = {
-        "blob": _build_blob(
+        "blob": build_blob(
             bucket,
             key,
             content_type,
