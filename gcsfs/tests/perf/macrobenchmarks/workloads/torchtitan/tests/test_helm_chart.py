@@ -2,7 +2,9 @@
 
 Kept separate from ``test_torchtitan_workload.py`` (upstream GPU TorchTitan) and
 ``test_torchtitan_tpu_workload.py`` (google-pytorch TPU TorchTitan), which are
-skipped when TorchTitan is absent, so these always run under ``pytest gcsfs/``.
+skipped when TorchTitan is absent, so these run without TorchTitan. Like all of
+``gcsfs/tests/perf``, they are collected only with ``--run-benchmarks-infra``,
+as in CI's ``pytest gcsfs/tests/perf/macrobenchmarks --run-benchmarks-infra``.
 """
 
 from __future__ import annotations
