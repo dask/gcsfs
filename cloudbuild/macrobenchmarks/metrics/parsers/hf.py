@@ -27,7 +27,7 @@ _to_log_entry = _common_to_log_entry
 
 # --- regexes -----------------------------------------------------------
 STEP_METRICS_PATTERN = (
-    r"Global Rank: 0 \| Step: ([0-9]+) \| Loss: [0-9.]+ \| "
+    r"Global Rank: 0 \| Step: ([0-9]+) \| Loss: (?:[0-9.]+|nan) \| "
     r"Step Time: ([0-9.]+)s \| Throughput: ([0-9.]+) samples/s"
 )
 CHECKPOINT_START_PATTERN = (

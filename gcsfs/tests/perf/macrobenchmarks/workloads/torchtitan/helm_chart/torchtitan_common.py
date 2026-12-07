@@ -500,10 +500,13 @@ def print_step_metrics(
         return
     # Loss may be a device tensor; read it only on the rank that prints.
     loss_value = float(loss.item() if hasattr(loss, "item") else loss)
+    # With PP > 1, rank 0 is not on the last stage and upstream reports a
+    # negative sentinel instead of the loss. hf.py only parses the step time.
+    loss_text = f"{loss_value:.4f}" if loss_value >= 0 else "nan"
     throughput = samples_per_step / duration_s if duration_s > 0 else 0.0
     emit_line(
         f"Global Rank: 0 | Step: {step} | "
-        f"Loss: {abs(loss_value):.4f} | Step Time: {duration_s:.4f}s | "
+        f"Loss: {loss_text} | Step Time: {duration_s:.4f}s | "
         f"Throughput: {throughput:.2f} samples/s",
     )
 
