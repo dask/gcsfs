@@ -1,3 +1,5 @@
+import csv
+import io
 from datetime import datetime
 
 
@@ -424,6 +426,18 @@ class InventoryReport:
 
         return inventory_report_content
 
+    @staticmethod
+    def _create_csv_reader(content, delimiter):
+        return csv.reader(
+            io.StringIO(content, newline=""),
+            delimiter=delimiter,
+            quotechar='"',
+            doublequote=True,
+            escapechar=None,
+            skipinitialspace=False,
+            strict=True,
+        )
+
     def _parse_inventory_report_content(
         gcs_file_system,
         inventory_report_content,
@@ -453,32 +467,37 @@ class InventoryReport:
         """
         # Get the csv configuration for each inventory report.
         csv_options = inventory_report_config.csv_options
-        record_separator = csv_options.get("recordSeparator", "\n")
-        delimiter = csv_options.get("delimiter", ",")
+        record_separator = csv_options.get("recordSeparator") or "\n"
+        delimiter = csv_options.get("delimiter") or ","
         header_required = csv_options.get("headerRequired", False)
+
+        if record_separator not in ("\n", "\r\n"):
+            raise ValueError(f"Unsupported CSV recordSeparator: {record_separator!r}.")
 
         objects = []
 
         for content in inventory_report_content:
-            # Split the content into lines based on the specified separator.
-            lines = content.split(record_separator)
+            reader = InventoryReport._create_csv_reader(content, delimiter)
 
-            # Remove the header, if present.
-            if header_required:
-                lines = lines[1:]
+            try:
+                # Remove the header, if present.
+                if header_required:
+                    next(reader, None)
 
-            # Parse each line of the inventory report.
-            for line in lines:
-                obj = InventoryReport._parse_inventory_report_line(
-                    inventory_report_line=line,
-                    use_snapshot_listing=use_snapshot_listing,
-                    gcs_file_system=gcs_file_system,
-                    inventory_report_config=inventory_report_config,
-                    delimiter=delimiter,
-                    bucket=bucket,
-                )
+                # Parse each row of the inventory report.
+                for row in reader:
+                    obj = InventoryReport._parse_inventory_report_line(
+                        inventory_report_line=row,
+                        use_snapshot_listing=use_snapshot_listing,
+                        gcs_file_system=gcs_file_system,
+                        inventory_report_config=inventory_report_config,
+                        delimiter=delimiter,
+                        bucket=bucket,
+                    )
 
-                objects.append(obj)
+                    objects.append(obj)
+            except csv.Error as e:
+                raise ValueError(f"Malformed CSV in inventory report: {e}") from e
 
         return objects
 
@@ -491,11 +510,12 @@ class InventoryReport:
         bucket,
     ):
         """
-        Parses a single line of the inventory report and extracts object details.
+        Parses a single row of the inventory report and extracts object details.
 
         Parameters:
-            inventory_report_line (str): A string representing a single line of
-            the raw content from the inventory report.
+            inventory_report_line (str or list[str]): A string representing a
+            single CSV record or a pre-parsed sequence of fields from the
+            inventory report.
             use_snapshot_listing (bool): A flag indicating whether to use snapshot
             listing in the inventory report.
             gcs_file_system (GCSFileSystem): An instance of the 'GCSFileSystem'
@@ -515,21 +535,37 @@ class InventoryReport:
         obj_name_idx = inventory_report_config.obj_name_idx
         metadata_fields = inventory_report_config.metadata_fields
 
+        if isinstance(inventory_report_line, str):
+            try:
+                rows = list(
+                    InventoryReport._create_csv_reader(inventory_report_line, delimiter)
+                )
+            except csv.Error as e:
+                raise ValueError(f"Malformed CSV row in inventory report: {e}") from e
+            if len(rows) != 1:
+                raise ValueError(
+                    f"Expected 1 CSV record in inventory report line, got {len(rows)}."
+                )
+            fields = rows[0]
+        else:
+            fields = list(inventory_report_line)
+
+        if len(fields) != len(metadata_fields):
+            raise ValueError(
+                f"Expected {len(metadata_fields)} CSV fields in inventory report row, "
+                f"got {len(fields)}."
+            )
+
         # If the client wants to do listing from the snapshot, we need
         # to fetch all the metadata for each object. Otherwise, we only
         # need to fetch the name.
         if use_snapshot_listing is True:
             obj = gcs_file_system._process_object(
                 bucket,
-                {
-                    key: value
-                    for key, value in zip(
-                        metadata_fields, inventory_report_line.strip().split(delimiter)
-                    )
-                },
+                dict(zip(metadata_fields, fields)),
             )
         else:
-            obj = {"name": inventory_report_line.strip().split(delimiter)[obj_name_idx]}
+            obj = {"name": fields[obj_name_idx]}
 
         return obj
 

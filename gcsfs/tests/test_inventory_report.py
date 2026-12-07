@@ -585,6 +585,288 @@ class TestInventoryReport:
 
         assert result == expected
 
+    @pytest.mark.parametrize(
+        "inventory_report_line, use_snapshot_listing, metadata_fields, delimiter, expected",
+        [
+            # Quoted object name containing delimiter and doubled quotes.
+            (
+                '"dir/file,v1""test.csv",1024,text/plain',
+                True,
+                ["name", "size", "contentType"],
+                ",",
+                {
+                    "name": 'dir/file,v1"test.csv',
+                    "size": "1024",
+                    "contentType": "text/plain",
+                },
+            ),
+            # Writer-controlled field before name with quoted commas cannot shift columns.
+            (
+                '"gzip,protected/secret.txt,999,x",untrusted/obj,123',
+                True,
+                ["contentEncoding", "name", "size"],
+                ",",
+                {
+                    "contentEncoding": "gzip,protected/secret.txt,999,x",
+                    "name": "untrusted/obj",
+                    "size": "123",
+                },
+            ),
+            (
+                '"gzip,protected/secret.txt,999,x",untrusted/obj,123',
+                False,
+                ["contentEncoding", "name", "size"],
+                ",",
+                {"name": "untrusted/obj"},
+            ),
+            # Literal backslashes and leading/trailing spaces are preserved verbatim.
+            (
+                'a\\b,"a\\,b", spaced ',
+                True,
+                ["name", "contentType", "contentEncoding"],
+                ",",
+                {
+                    "name": "a\\b",
+                    "contentType": "a\\,b",
+                    "contentEncoding": " spaced ",
+                },
+            ),
+            # Doubled quotes wrapping an entire value (Storage Insights StandardFieldFormatter).
+            (
+                'obj1,"""REGIONAL""",10',
+                True,
+                ["name", "storageClass", "size"],
+                ",",
+                {"name": "obj1", "storageClass": '"REGIONAL"', "size": "10"},
+            ),
+            # Tab delimiter preserves trailing empty (unset) metadata field.
+            (
+                "obj1\t100\t",
+                True,
+                ["name", "size", "contentEncoding"],
+                "\t",
+                {"name": "obj1", "size": "100", "contentEncoding": ""},
+            ),
+            # Custom pipe delimiter with quoted pipe in name.
+            (
+                '"dir/a|b"|42',
+                True,
+                ["name", "size"],
+                "|",
+                {"name": "dir/a|b", "size": "42"},
+            ),
+        ],
+    )
+    def test_parse_inventory_report_line_rfc4180_csv(
+        self,
+        inventory_report_line,
+        use_snapshot_listing,
+        metadata_fields,
+        delimiter,
+        expected,
+    ):
+        inventory_report_config = InventoryReportConfig(
+            csv_options={"delimiter": delimiter},
+            bucket="bucket",
+            destination_path="",
+            metadata_fields=metadata_fields,
+            obj_name_idx=metadata_fields.index("name"),
+        )
+        gcs_file_system = mock.MagicMock(spec=GCSFileSystem)
+        gcs_file_system._process_object = mock.Mock(side_effect=lambda bucket, obj: obj)
+
+        result = InventoryReport._parse_inventory_report_line(
+            inventory_report_line=inventory_report_line,
+            use_snapshot_listing=use_snapshot_listing,
+            gcs_file_system=gcs_file_system,
+            inventory_report_config=inventory_report_config,
+            delimiter=delimiter,
+            bucket="bucket",
+        )
+
+        assert result == expected
+
+    @pytest.mark.parametrize("use_snapshot_listing", [True, False])
+    @pytest.mark.parametrize(
+        "bad_line",
+        [
+            # Extra unquoted column.
+            "obj1,100,extra",
+            # Missing column.
+            "obj1",
+            # Empty string.
+            "",
+            # Multiple unquoted records passed as a single line.
+            "obj1,100\nforged,200",
+            # Unclosed quote (strict RFC 4180).
+            '"obj1,100',
+            # Trailing characters after closing quote.
+            '"obj1"junk,100',
+        ],
+    )
+    def test_parse_inventory_report_line_rejects_malformed_rows(
+        self, use_snapshot_listing, bad_line
+    ):
+        inventory_report_config = InventoryReportConfig(
+            csv_options={"delimiter": ","},
+            bucket="bucket",
+            destination_path="",
+            metadata_fields=["name", "size"],
+            obj_name_idx=0,
+        )
+        gcs_file_system = mock.MagicMock(spec=GCSFileSystem)
+        gcs_file_system._process_object = mock.Mock(side_effect=lambda bucket, obj: obj)
+
+        with pytest.raises(ValueError):
+            InventoryReport._parse_inventory_report_line(
+                inventory_report_line=bad_line,
+                use_snapshot_listing=use_snapshot_listing,
+                gcs_file_system=gcs_file_system,
+                inventory_report_config=inventory_report_config,
+                delimiter=",",
+                bucket="bucket",
+            )
+
+    @pytest.mark.parametrize("use_snapshot_listing", [True, False])
+    @pytest.mark.parametrize(
+        "content, csv_options, metadata_fields, expected_snapshot_objs",
+        [
+            # Quoted embedded LF must not forge a second snapshot entry.
+            (
+                'contentEncoding,name,size\n"gzip\nplain,protected/forged.txt,999",untrusted/a,10\n,untrusted/b,20',
+                {"recordSeparator": "\n", "delimiter": ",", "headerRequired": True},
+                ["contentEncoding", "name", "size"],
+                [
+                    {
+                        "contentEncoding": "gzip\nplain,protected/forged.txt,999",
+                        "name": "untrusted/a",
+                        "size": "10",
+                    },
+                    {"contentEncoding": "", "name": "untrusted/b", "size": "20"},
+                ],
+            ),
+            # Quoted embedded CRLF plus Storage Insights dangling trailing CR at EOF.
+            (
+                "name,size,contentType\r\n"
+                '"untrusted/a\r\nprotected/forged.txt,999,text/plain",'
+                '10,"text/plain; charset=""utf-8"""\r\n'
+                'obj2,20,"a,b"\r',
+                {"recordSeparator": "\r\n", "delimiter": ",", "headerRequired": True},
+                ["name", "size", "contentType"],
+                [
+                    {
+                        "name": "untrusted/a\r\nprotected/forged.txt,999,text/plain",
+                        "size": "10",
+                        "contentType": 'text/plain; charset="utf-8"',
+                    },
+                    {"name": "obj2", "size": "20", "contentType": "a,b"},
+                ],
+            ),
+            # Trailing record separator on final row produces no bogus empty entry.
+            (
+                "name,size\nobj1,100\n",
+                {"recordSeparator": "\n", "delimiter": ",", "headerRequired": True},
+                ["name", "size"],
+                [{"name": "obj1", "size": "100"}],
+            ),
+            # Header-only shard returns empty list.
+            (
+                "name,size\n",
+                {"recordSeparator": "\n", "delimiter": ",", "headerRequired": True},
+                ["name", "size"],
+                [],
+            ),
+            # Empty report content returns empty list.
+            (
+                "",
+                {"recordSeparator": "\n", "delimiter": ",", "headerRequired": False},
+                ["name", "size"],
+                [],
+            ),
+            # Empty delimiter / recordSeparator in csvOptions defaults to ',' and '\n'.
+            (
+                '"a,b",100',
+                {"recordSeparator": "", "delimiter": "", "headerRequired": False},
+                ["name", "size"],
+                [{"name": "a,b", "size": "100"}],
+            ),
+        ],
+    )
+    def test_parse_inventory_report_content_rfc4180_csv(
+        self,
+        use_snapshot_listing,
+        content,
+        csv_options,
+        metadata_fields,
+        expected_snapshot_objs,
+    ):
+        inventory_report_config = InventoryReportConfig(
+            csv_options=csv_options,
+            bucket="bucket",
+            destination_path="",
+            metadata_fields=metadata_fields,
+            obj_name_idx=metadata_fields.index("name"),
+        )
+        gcs_file_system = mock.MagicMock(spec=GCSFileSystem)
+        gcs_file_system._process_object = mock.Mock(side_effect=lambda bucket, obj: obj)
+
+        result = InventoryReport._parse_inventory_report_content(
+            gcs_file_system=gcs_file_system,
+            inventory_report_content=[content],
+            inventory_report_config=inventory_report_config,
+            use_snapshot_listing=use_snapshot_listing,
+            bucket="bucket",
+        )
+
+        if use_snapshot_listing:
+            assert result == expected_snapshot_objs
+        else:
+            assert result == [{"name": obj["name"]} for obj in expected_snapshot_objs]
+
+    @pytest.mark.parametrize(
+        "content, csv_options",
+        [
+            # Unsupported recordSeparator.
+            ("obj1,100|obj2,200", {"recordSeparator": "|", "delimiter": ","}),
+            # Delimiter equal to quotechar.
+            ('obj1"100', {"recordSeparator": "\n", "delimiter": '"'}),
+            # Delimiter equal to newline.
+            ("obj1\n100", {"recordSeparator": "\r\n", "delimiter": "\n"}),
+            # Unclosed quote spanning EOF.
+            ('"obj1,100\nobj2,200', {"recordSeparator": "\n", "delimiter": ","}),
+            # Malformed quote in header row.
+            (
+                '"name"bad,size\nobj1,100',
+                {"recordSeparator": "\n", "delimiter": ",", "headerRequired": True},
+            ),
+            # Column count mismatch (extra column).
+            ("obj1,100,extra", {"recordSeparator": "\n", "delimiter": ","}),
+            # Blank line in the middle of the report.
+            ("obj1,100\n\nobj2,200", {"recordSeparator": "\n", "delimiter": ","}),
+        ],
+    )
+    def test_parse_inventory_report_content_rejects_malformed_csv(
+        self, content, csv_options
+    ):
+        inventory_report_config = InventoryReportConfig(
+            csv_options=csv_options,
+            bucket="bucket",
+            destination_path="",
+            metadata_fields=["name", "size"],
+            obj_name_idx=0,
+        )
+        gcs_file_system = mock.MagicMock(spec=GCSFileSystem)
+        gcs_file_system._process_object = mock.Mock(side_effect=lambda bucket, obj: obj)
+
+        with pytest.raises(ValueError):
+            InventoryReport._parse_inventory_report_content(
+                gcs_file_system=gcs_file_system,
+                inventory_report_content=[content],
+                inventory_report_config=inventory_report_config,
+                use_snapshot_listing=True,
+                bucket="bucket",
+            )
+
     @pytest.fixture(
         params=[
             # One file, one lines.
