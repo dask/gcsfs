@@ -39,7 +39,7 @@
   {{- if .Values.network.gibVersion -}}
     {{- fail "network.gibVersion is only supported when accelerator=gpu" -}}
   {{- end -}}
-  {{- $prio := toString .Values.tpu.priority -}}
+  {{- $prio := .Values.tpu.priority | default "" | toString -}}
   {{- if and $prio (not (has $prio (list "medium" "low" "very-low"))) -}}
     {{- fail (printf "tpu.priority must be empty or one of medium, low, very-low (got %q)" $prio) -}}
   {{- end -}}

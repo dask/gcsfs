@@ -232,8 +232,9 @@ class TestHelmChartRendering:
         assert "NCCL_DEBUG" not in env
         assert "TORCH_NIGHTLY_INDEX" not in env
 
-    def test_tpu_empty_priority_omits_priority_class(self):
-        resources = _render(*TPU_REQUIRED_SETS, "workload.nodes=1", "tpu.priority=")
+    @pytest.mark.parametrize("priority", ["tpu.priority=", "tpu.priority=null"])
+    def test_tpu_empty_priority_omits_priority_class(self, priority):
+        resources = _render(*TPU_REQUIRED_SETS, "workload.nodes=1", priority)
         jobset = next(r for r in resources if r.get("kind") == "JobSet")
         labels = jobset["metadata"].get("labels") or {}
         assert "kueue.x-k8s.io/priority-class" not in labels

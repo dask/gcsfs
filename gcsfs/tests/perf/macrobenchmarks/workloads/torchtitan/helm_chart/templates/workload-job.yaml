@@ -18,7 +18,7 @@
 {{- with .Values.zone }}
 {{- $_ := set $nodeSelector "topology.kubernetes.io/zone" (toString .) -}}
 {{- end }}
-{{- $tpuPriority := and (eq $acc "tpu") (ne (toString .Values.tpu.priority) "") -}}
+{{- $tpuPriority := and (eq $acc "tpu") (not (empty .Values.tpu.priority)) -}}
 
 apiVersion: jobset.x-k8s.io/v1alpha2
 kind: JobSet
