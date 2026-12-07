@@ -1564,15 +1564,68 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
             await asyncio.gather(*tasks, return_exceptions=True)
             raise
 
+    # Caller headers that leave a ranged GET's result unchanged.
+    _CHUNKABLE_HEADERS = frozenset(
+        {
+            "user-agent",
+            "if-match",
+            "x-goog-encryption-algorithm",
+            "x-goog-encryption-key",
+            "x-goog-encryption-key-sha256",
+        }
+    )
+
+    async def _cat_file_chunked_headers(self, path, concurrency, **kwargs):
+        """Unbounded read with caller headers, chunked only when plainly safe.
+
+        Everything else (Range, conditional range/representation, auth, billing,
+        duplicate or non-mapping headers), a zero/short object, or a failed size
+        lookup uses the single request, so the server still evaluates the headers.
+        """
+        headers = kwargs["headers"]
+        names = None
+        if hasattr(headers, "items"):  # a single-use iterator must stay unread
+            names = {k.lower() for k in headers if isinstance(k, str)}
+        if (
+            names is None
+            or len(names) != len(headers)
+            or not names <= self._CHUNKABLE_HEADERS
+        ):
+            return await self._cat_file_sequential(path, **kwargs)
+
+        # Snapshot once, before any await: a caller mutation during the size
+        # lookup must not change the headers sent with the data GETs.
+        kwargs["headers"] = dict(headers)
+        bucket, key, path_generation = self.split_path(path)
+        generation = _coalesce_generation(kwargs.get("generation"), path_generation)
+        try:
+            # Fresh, un-headered size (headers go to data GETs only): a cached
+            # listing can be stale and would truncate the read.
+            meta = await self._call(
+                "GET", "b/{}/o/{}", bucket, key, json_out=True, generation=generation
+            )
+            size = int(meta["size"])
+        except OSError:
+            size = 0  # no metadata: the data request below decides the outcome
+        chunks = split_range(size, concurrency, self.MIN_CHUNK_SIZE_FOR_CONCURRENCY)
+        if len(chunks) < 2:
+            return await self._cat_file_sequential(path, **kwargs)
+        return await self._cat_file_concurrent(
+            path, start=0, end=size, concurrency=concurrency, **kwargs
+        )
+
     async def _cat_file(self, path, start=None, end=None, **kwargs):
         """Simple one-shot, or concurrent get of file data"""
         concurrency = kwargs.pop("concurrency", 1)
-        # Caller `headers` are honored only on the sequential HTTP path: the
-        # concurrent path chunks with its own Range and runs un-headered _info().
+        # Caller `headers` apply to the data GETs, not the size lookup. Only
+        # unbounded reads with allowlisted names are chunked (see
+        # `_cat_file_chunked_headers`).
         if concurrency > 1 and not kwargs.get("headers"):
             return await self._cat_file_concurrent(
                 path, start=start, end=end, concurrency=concurrency, **kwargs
             )
+        if concurrency > 1 and start is None and end is None:
+            return await self._cat_file_chunked_headers(path, concurrency, **kwargs)
 
         # While we could just call _cat_file_concurrent(concurrency=1), we are choosing
         # to keep it separate because concurrency code path is still in an experimental phase.

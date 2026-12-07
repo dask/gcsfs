@@ -115,3 +115,150 @@ async def test_cat_ranges_forwards_headers_per_range_http():
     assert sorted(h["Range"] for h in sent) == ["bytes=0-2", "bytes=5-7"]
     assert all(h["If-Match"] == "fake-etag" for h in sent)
     assert headers == {"If-Match": "fake-etag"}
+
+
+DATA = b"abcdefghijklmnop"
+SAFE = {
+    "User-Agent": "fake-agent/1.0",
+    "if-match": "fake-etag",
+    "X-Goog-Encryption-Algorithm": "AES256",
+    "x-goog-encryption-key": "FAKE-CSEK",
+    "x-goog-encryption-key-sha256": "FAKE-SHA",
+}
+
+
+def _chunk_fs(size=None, meta_error=None, data_error=None):
+    """Offline fs whose ``_call`` serves dummy JSON metadata and ranged data GETs."""
+    fs = _fs()
+    fs.MIN_CHUNK_SIZE_FOR_CONCURRENCY = 4  # the 16-byte object splits in four
+    meta, sent = [], []
+
+    async def call(method, path, *args, json_out=False, **kw):
+        if json_out:
+            meta.append(args)
+            if meta_error:
+                raise meta_error
+            return {"size": str(len(DATA) if size is None else size)}
+        sent.append(dict(kw["headers"]))
+        if data_error:
+            raise data_error
+        if "Range" not in kw["headers"]:
+            return {}, DATA
+        lo, hi = map(int, kw["headers"]["Range"][6:].split("-"))
+        return {}, DATA[lo : hi + 1]
+
+    fs._call = call
+    return fs, meta, sent
+
+
+@pytest.mark.asyncio
+async def test_cat_file_safe_headers_read_in_parallel_on_cold_cache():
+    fs, meta, sent = _chunk_fs()
+    headers = dict(SAFE)
+    out = await fs._cat_file("bucket/f", concurrency=4, headers=headers)
+    assert out == DATA
+    assert len(meta) == 1
+    ranges = [h.pop("Range") for h in sent]
+    spans = [tuple(map(int, r.removeprefix("bytes=").split("-"))) for r in ranges]
+    # Numeric order: exact ranges and count (no duplicates), not completion order.
+    assert sorted(spans) == [(0, 3), (4, 7), (8, 11), (12, 15)]
+    assert all(h == SAFE for h in sent)  # ordinary headers on every chunk
+    assert headers == SAFE  # caller mapping untouched
+
+
+@pytest.mark.asyncio
+async def test_cat_file_safe_headers_ignore_stale_cached_size():
+    fs, meta, sent = _chunk_fs()
+    fs.dircache["bucket"] = [dict(name="bucket/f", size=8, type="file")]
+    headers = {"If-Match": "fake-etag"}
+    assert await fs._cat_file("bucket/f", concurrency=4, headers=headers) == DATA
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("size,requests", [(None, 4), (5, 1)])
+async def test_cat_file_safe_headers_snapshot_before_size_lookup(size, requests):
+    fs, meta, sent = _chunk_fs(size=size)
+    headers = {"If-Match": "first"}
+    inner = fs._call
+
+    async def call(method, path, *args, json_out=False, **kw):
+        if json_out:
+            headers["If-Match"] = "second"  # caller mutates during the await
+        return await inner(method, path, *args, json_out=json_out, **kw)
+
+    fs._call = call
+    out = await fs._cat_file("bucket/f", concurrency=4, headers=headers)
+    assert out == DATA
+    assert len(meta) == 1 and len(sent) == requests
+    assert all(h["If-Match"] == "first" for h in sent)
+    assert headers == {"If-Match": "second"}  # the mutation really happened
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("size", [0, 5])
+async def test_cat_file_empty_or_short_object_still_sends_conditional_get(size):
+    error = ValueError("mock precondition failed")
+    fs, meta, sent = _chunk_fs(size=size, data_error=error)
+    headers = {"If-Match": "fake-etag"}
+    with pytest.raises(ValueError, match="mock precondition"):
+        await fs._cat_file("bucket/f", concurrency=4, headers=headers)
+    assert sent == [headers]
+
+
+@pytest.mark.asyncio
+async def test_cat_file_failed_metadata_falls_back_to_one_data_request():
+    fs, meta, sent = _chunk_fs(meta_error=PermissionError("fake forbidden"))
+    out = await fs._cat_file("bucket/f", concurrency=4, headers=dict(SAFE))
+    assert out == DATA
+    assert sent == [SAFE]
+
+
+@pytest.mark.asyncio
+async def test_cat_file_failed_metadata_does_not_swallow_data_errors():
+    fs, meta, sent = _chunk_fs(
+        meta_error=PermissionError("fake meta"),
+        data_error=PermissionError("fake data"),
+    )
+    with pytest.raises(PermissionError, match="fake data"):
+        await fs._cat_file("bucket/f", concurrency=4, headers=dict(SAFE))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("start,end", [(0, 16), (None, 16), (4, 12)])
+async def test_cat_file_bounded_reads_need_no_metadata(start, end):
+    fs, meta, sent = _chunk_fs(meta_error=PermissionError("fake forbidden"))
+    out = await fs._cat_file(
+        "bucket/f", start=start, end=end, concurrency=4, headers=dict(SAFE)
+    )
+    assert out == DATA[start:end]
+    assert not meta and len(sent) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "headers",
+    [
+        {"Range": "bytes=0-1"},
+        {"If-Range": "fake-etag"},
+        {"If-None-Match": "fake-etag"},
+        {"If-Modified-Since": "Mon, 01 Jan 2024 00:00:00 GMT"},
+        {"Accept-Encoding": "identity"},
+        {"Authorization": "Bearer FAKE-AUTH"},
+        {"X-Goog-User-Project": "fake-project"},
+        {"If-Match": "fake-etag", "X-Fake-Header": "fake-plain"},
+        {"If-Match": "fake-a", "if-match": "fake-b"},
+        {b"If-Match": "fake-etag"},
+    ],
+)
+async def test_cat_file_other_headers_keep_single_request(headers):
+    fs, meta, sent = _chunk_fs()
+    await fs._cat_file("bucket/f", concurrency=4, headers=headers)
+    assert not meta and sent == [headers]
+
+
+@pytest.mark.asyncio
+async def test_cat_file_single_use_iterator_headers_stay_unread():
+    fs, meta, sent = _chunk_fs()
+    headers = iter([("If-Match", "fake-etag")])
+    await fs._cat_file("bucket/f", concurrency=4, headers=headers)
+    assert not meta and sent == [{"If-Match": "fake-etag"}]
