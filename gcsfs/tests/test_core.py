@@ -19,6 +19,7 @@ import aiohttp
 import fsspec.asyn
 import fsspec.core
 import google.auth.compute_engine
+import google.auth.credentials
 import pytest
 import requests
 from fsspec.asyn import sync
@@ -3349,6 +3350,182 @@ def test_sign_without_private_key_calls_signblob_api(monkeypatch):
     params = parse_qs(urlparse(url).query)
     assert params["GoogleAccessId"] == [IAM_SIGN_EMAIL]
     assert params["Signature"] == [signature]
+
+
+@pytest.mark.parametrize(
+    "token, sign_kwargs",
+    [
+        pytest.param("anon", {}, id="anon-token"),
+        pytest.param(
+            google.auth.credentials.AnonymousCredentials(),
+            {},
+            id="anonymous-credentials",
+        ),
+        pytest.param("anon", {"credentials": None}, id="explicit-none"),
+        pytest.param(
+            "anon",
+            {"credentials": google.auth.credentials.AnonymousCredentials()},
+            id="explicit-anonymous-credentials",
+        ),
+        pytest.param(
+            "anon",
+            {"service_account_email": IAM_SIGN_EMAIL},
+            id="email-without-access-token",
+        ),
+        pytest.param(
+            "anon",
+            {"access_token": "explicit-token"},
+            id="access-token-without-email",
+        ),
+        pytest.param("anon", {"client": None}, id="explicit-client-none"),
+        pytest.param(
+            "anon",
+            {
+                "client": mock.Mock(
+                    _credentials=google.auth.credentials.AnonymousCredentials()
+                )
+            },
+            id="explicit-anonymous-client",
+        ),
+        pytest.param(
+            FAKE_SERVICE_ACCOUNT_FILE,
+            {"credentials": google.auth.credentials.AnonymousCredentials()},
+            id="signing-fs-explicit-anonymous-credentials",
+        ),
+        pytest.param(
+            FAKE_SERVICE_ACCOUNT_FILE,
+            {"client": mock.Mock(_credentials=None)},
+            id="signing-fs-explicit-unauthenticated-client",
+        ),
+    ],
+)
+def test_sign_rejects_anonymous_credentials(monkeypatch, token, sign_kwargs):
+    client_cls = mock.Mock()
+    monkeypatch.setattr("google.cloud.storage.Client", client_cls)
+    fs = GCSFileSystem(token=token, skip_instance_cache=True)
+
+    with pytest.raises(ValueError, match="Cannot sign URL without signing credentials"):
+        fs.sign("bucket/key", **sign_kwargs)
+
+    client_cls.assert_not_called()
+
+
+def test_sign_anon_with_explicit_credentials(monkeypatch):
+    from google.cloud import storage
+
+    blob = _fake_storage_client(monkeypatch)
+    fs = GCSFileSystem(token="anon", skip_instance_cache=True)
+
+    assert fs.sign("bucket/key", expiration=300, credentials=SIGNER) == (
+        "https://signed.example/key"
+    )
+    client_creds = storage.Client.call_args.kwargs["credentials"]
+    assert isinstance(client_creds, google.auth.credentials.AnonymousCredentials)
+    assert blob.generate_signed_url.call_args.kwargs["credentials"] is SIGNER
+
+
+def test_sign_anon_with_explicit_client(monkeypatch):
+    from google.cloud import storage
+    from google.oauth2 import service_account
+
+    monkeypatch.setattr(
+        "google.auth.default",
+        mock.Mock(side_effect=AssertionError("ADC must not run")),
+    )
+    sa_creds = service_account.Credentials.from_service_account_file(
+        FAKE_SERVICE_ACCOUNT_FILE
+    )
+    signed_client = storage.Client(credentials=sa_creds, project="explicit-project")
+    fs = GCSFileSystem(token="anon", skip_instance_cache=True)
+
+    url = fs.sign("bucket/key", expiration=300, client=signed_client)
+    params = parse_qs(urlparse(url).query)
+    assert params["GoogleAccessId"] == [sa_creds.service_account_email]
+    assert "Signature" in params
+
+
+def test_sign_keyless_credentials_with_explicit_client_skips_autofill(monkeypatch):
+    from google.cloud import storage
+    from google.oauth2 import service_account
+
+    sa_creds = service_account.Credentials.from_service_account_file(
+        FAKE_SERVICE_ACCOUNT_FILE
+    )
+    signed_client = storage.Client(credentials=sa_creds, project="explicit-project")
+    blob = _fake_storage_client(monkeypatch)
+    keyless_fs = GCSFileSystem(token=_keyless_credentials(), skip_instance_cache=True)
+
+    assert (
+        keyless_fs.sign("bucket/key", client=signed_client)
+        == "https://signed.example/key"
+    )
+    sign_kwargs = blob.generate_signed_url.call_args.kwargs
+    assert sign_kwargs["client"] is signed_client
+    assert "service_account_email" not in sign_kwargs
+    assert "access_token" not in sign_kwargs
+
+
+def test_sign_anon_with_explicit_signblob_kwargs(monkeypatch):
+    monkeypatch.setattr(
+        "google.auth.default",
+        mock.Mock(side_effect=AssertionError("ADC must not run")),
+    )
+    signature = base64.b64encode(b"signature").decode()
+    calls = []
+
+    def fake_request():
+        def request(url, method, body, headers):
+            calls.append((url, method, body, headers))
+            return mock.Mock(
+                status=200, data=json.dumps({"signedBlob": signature}).encode()
+            )
+
+        return request
+
+    monkeypatch.setattr("google.cloud.storage._signing.requests.Request", fake_request)
+    fs = GCSFileSystem(token="anon", skip_instance_cache=True)
+
+    url = fs.sign(
+        "bucket/key",
+        service_account_email=IAM_SIGN_EMAIL,
+        access_token="explicit-token",
+    )
+    assert len(calls) == 1
+    assert calls[0][3]["Authorization"] == "Bearer explicit-token"
+    params = parse_qs(urlparse(url).query)
+    assert params["GoogleAccessId"] == [IAM_SIGN_EMAIL]
+    assert params["Signature"] == [signature]
+
+
+def test_sign_signing_credentials_with_explicit_none_kwarg(monkeypatch):
+    from google.cloud import storage
+    from google.oauth2 import service_account
+
+    blob = _fake_storage_client(monkeypatch)
+    fs = GCSFileSystem(token=FAKE_SERVICE_ACCOUNT_FILE, skip_instance_cache=True)
+
+    assert fs.sign("bucket/key", credentials=None) == "https://signed.example/key"
+    client_creds = storage.Client.call_args.kwargs["credentials"]
+    assert isinstance(client_creds, service_account.Credentials)
+    assert "credentials" not in blob.generate_signed_url.call_args.kwargs
+
+
+def test_sign_keyless_credentials_with_explicit_none_kwargs(monkeypatch):
+    keyless_blob = _fake_storage_client(monkeypatch)
+    keyless_fs = GCSFileSystem(token=_keyless_credentials(), skip_instance_cache=True)
+    assert (
+        keyless_fs.sign(
+            "bucket/key",
+            credentials=None,
+            service_account_email=None,
+            access_token=None,
+            client=None,
+        )
+        == "https://signed.example/key"
+    )
+    sign_kwargs = keyless_blob.generate_signed_url.call_args.kwargs
+    assert sign_kwargs["service_account_email"] == IAM_SIGN_EMAIL
+    assert sign_kwargs["access_token"] == "access-token"
 
 
 def test_write_x_mpu(gcs):

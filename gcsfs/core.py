@@ -352,7 +352,9 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
     - ``token='google_default'``, your default gcloud credentials will be used,
       which are typically established by doing ``gcloud login`` in a terminal.
     - ``token='cache'``, credentials from previously successful gcsfs
-      authentication will be used (use this after "browser" auth succeeded)
+      authentication will be used (use this after "browser" auth succeeded);
+      raises ``ValueError`` if no cached token matches ``project`` and
+      ``access``.
     - ``token='anon'``, no authentication is performed, and you can only
       access data which is accessible to allUsers (in this case, the project and
       access level parameters are meaningless)
@@ -2651,8 +2653,8 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
         token. The service account then needs the
         ``roles/iam.serviceAccountTokenCreator`` role on itself. Passing
         ``service_account_email`` and ``access_token`` explicitly selects this
-        path with any credentials, and passing ``credentials`` signs with those
-        instead.
+        path with any credentials, and passing ``credentials`` or ``client``
+        signs with those instead.
 
         Parameters
         ----------
@@ -2667,30 +2669,68 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
         -------
         URL : str
             The signed URL
+
+        Raises
+        ------
+        ValueError
+            If the effective signing credentials (explicit ``credentials``,
+            explicit ``client``'s credentials, or otherwise the filesystem's
+            credentials) are ``None`` or ``AnonymousCredentials`` and
+            ``service_account_email`` and ``access_token`` are not both
+            provided.
         """
-        from google.auth.credentials import Signing
+        from google.auth.credentials import AnonymousCredentials, Signing
         from google.cloud import storage
 
+        signing_keys = (
+            "credentials",
+            "service_account_email",
+            "access_token",
+            "client",
+        )
+        for key in signing_keys:
+            if key in kwargs and kwargs[key] is None:
+                kwargs.pop(key)
+
         credentials = self.credentials.credentials
-        if (
-            credentials is not None
-            and not isinstance(credentials, Signing)
-            and "service_account_email" not in kwargs
-            and "access_token" not in kwargs
-            and "credentials" not in kwargs
+        client_credentials = (
+            credentials if credentials is not None else AnonymousCredentials()
+        )
+        has_explicit_sign_blob = bool(
+            kwargs.get("service_account_email") and kwargs.get("access_token")
+        )
+        explicit_client = kwargs.get("client")
+        signing_credentials = kwargs.get("credentials") or (
+            getattr(explicit_client, "_credentials", None)
+            if explicit_client is not None
+            else client_credentials
+        )
+        if not has_explicit_sign_blob and (
+            signing_credentials is None
+            or isinstance(signing_credentials, AnonymousCredentials)
         ):
+            raise ValueError(
+                "Cannot sign URL without signing credentials; "
+                "initialize GCSFileSystem with credentials, pass explicit "
+                "`credentials=` or `client=`, or pass both "
+                "`service_account_email` and `access_token`."
+            )
+
+        if not isinstance(
+            client_credentials, (AnonymousCredentials, Signing)
+        ) and not any(k in kwargs for k in signing_keys):
             # No private key (e.g. GCE or GKE Workload Identity credentials):
             # have google-cloud-storage sign through the IAM signBlob API with
             # the service account's access token instead.
             self.credentials.maybe_refresh()
-            email = getattr(credentials, "service_account_email", None)
+            email = getattr(client_credentials, "service_account_email", None)
             # Compute Engine credentials report "default" until a refresh has
             # looked up the real email on the metadata server.
-            if email and email != "default" and credentials.token:
+            if email and email != "default" and client_credentials.token:
                 kwargs["service_account_email"] = email
-                kwargs["access_token"] = credentials.token
+                kwargs["access_token"] = client_credentials.token
 
-        client = storage.Client(credentials=credentials, project=self.project)
+        client = storage.Client(credentials=client_credentials, project=self.project)
 
         bucket, key, generation = self.split_path(path)
         bucket = client.bucket(bucket)
