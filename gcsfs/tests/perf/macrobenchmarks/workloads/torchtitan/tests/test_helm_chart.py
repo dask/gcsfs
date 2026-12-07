@@ -44,7 +44,9 @@ def _helm_bin() -> str:
 
 
 def _render_raw(
-    *sets: str, release: str = "tt-llama70b"
+    *sets: str,
+    release: str = "tt-llama70b",
+    values_files: tuple[str, ...] = (),
 ) -> subprocess.CompletedProcess:
     cmd = [
         _helm_bin(),
@@ -54,6 +56,8 @@ def _render_raw(
         "-f",
         str(HELM_CHART_DIR / "values_base.yaml"),
     ]
+    for filename in values_files:
+        cmd += ["-f", str(HELM_CHART_DIR / filename)]
     for value in sets:
         # "string:key=value" passes the value with --set-string.
         if value.startswith("string:"):
@@ -63,8 +67,12 @@ def _render_raw(
     return subprocess.run(cmd, capture_output=True, text=True)
 
 
-def _render(*sets: str, release: str = "tt-llama70b") -> list[dict]:
-    result = _render_raw(*sets, release=release)
+def _render(
+    *sets: str,
+    release: str = "tt-llama70b",
+    values_files: tuple[str, ...] = (),
+) -> list[dict]:
+    result = _render_raw(*sets, release=release, values_files=values_files)
     assert result.returncode == 0, result.stderr
     return [doc for doc in yaml.safe_load_all(result.stdout) if doc]
 
@@ -144,6 +152,10 @@ class TestHelmChartRendering:
 
         env = _container_env(resources)
         assert env["ACCELERATOR"] == "gpu"
+        assert env["TORCHTITAN_MODEL"] == "llama3_70b"
+        # A null model (e.g. --set workload.model=null) falls back to the default.
+        null_model_env = _container_env(_render("workload.model=null"))
+        assert null_model_env["TORCHTITAN_MODEL"] == "llama3_70b"
         assert env["EXPERT_PARALLEL_SIZE"] == "1"
         assert env["RANKS_PER_NODE"] == "8"
         assert "GPUS_PER_NODE" not in env
@@ -281,6 +293,58 @@ class TestHelmChartRendering:
         assert env["EXPERT_PARALLEL_SIZE"] == "8"
 
     @pytest.mark.parametrize(
+        ("preset_file", "extra_sets", "expected_env", "expected_tpu_topo"),
+        [
+            (
+                "values_qwen3_5_397b_gpu.yaml",
+                (),
+                {
+                    "ACCELERATOR": "gpu",
+                    "TORCHTITAN_MODEL": "qwen3_5_397b",
+                    "TORCHTITAN_FLAVOR": "397B-A17B_mm",
+                    "WORLD_SIZE": "96",
+                    "TENSOR_PARALLEL_SIZE": "2",
+                    "DATA_PARALLEL_SIZE": "24",
+                    "PIPELINE_PARALLEL_SIZE": "2",
+                    "EXPERT_PARALLEL_SIZE": "16",
+                    "MODEL_ID": "gs://huggingface-model-weights/Qwen3.5-397B-A17B",
+                },
+                None,
+            ),
+        ],
+    )
+    def test_model_presets_render_valid_parallelism(
+        self, preset_file, extra_sets, expected_env, expected_tpu_topo
+    ):
+        resources = _render(
+            *extra_sets,
+            release="tt-preset",
+            values_files=(preset_file,),
+        )
+        env = _container_env(resources)
+        for key, value in expected_env.items():
+            assert env[key] == value, key
+        assert env["DATASET_PATH"] == ""
+        assert env["CKPT_WRITE_PATH"] == ""
+        # Presets that keep the recipes' FP32 default leave PRECISION_DTYPE unset.
+        assert env.get("PRECISION_DTYPE") == expected_env.get("PRECISION_DTYPE")
+        # Every shipped preset must pass shared 6D parallelism validation.
+        degrees = common.compute_parallelism_degrees(
+            world_size=int(env["WORLD_SIZE"]),
+            training_strategy=env["TRAINING_STRATEGY"],
+            tp_size=int(env["TENSOR_PARALLEL_SIZE"]),
+            dp_size=int(env["DATA_PARALLEL_SIZE"]),
+            dp_replicate_size=int(env["DP_REPLICATE_SIZE"]),
+            cp_size=int(env["CONTEXT_PARALLEL_SIZE"]),
+            pp_size=int(env["PIPELINE_PARALLEL_SIZE"]),
+            ep_size=int(env["EXPERT_PARALLEL_SIZE"]),
+        )
+        assert degrees.ep == int(env["EXPERT_PARALLEL_SIZE"])
+        if expected_tpu_topo is not None:
+            selector = _pod_spec(resources)["nodeSelector"]
+            assert selector["cloud.google.com/gke-tpu-topology"] == expected_tpu_topo
+
+    @pytest.mark.parametrize(
         "sets",
         [
             # A blank DRA template falls back to legacy gIB, even when null.
@@ -414,6 +478,11 @@ class TestHelmChartRendering:
             ),
             (
                 "tt-llama70b",
+                ("workload.model=unknown_model",),
+                "workload.model must be one of",
+            ),
+            (
+                "tt-llama70b",
                 ("workload.precisionDtype=float16",),
                 "workload.precisionDtype must be empty",
             ),
@@ -421,6 +490,21 @@ class TestHelmChartRendering:
                 "tt-llama70b",
                 ("workload.optimMomentDtype=float16",),
                 "workload.optimMomentDtype must be empty",
+            ),
+            (
+                "tt-tpu",
+                (*TPU_REQUIRED_SETS, "workload.model=qwen3_5_397b"),
+                "workload.model=qwen3_5_397b is only supported when accelerator=gpu",
+            ),
+            (
+                "tt-llama70b",
+                ("workload.model=qwen3_5_397b",),
+                'workload.modelFlavor="70B" is not a qwen3_5_397b flavor',
+            ),
+            (
+                "tt-llama70b",
+                ("workload.modelFlavor=397B-A17B_mm",),
+                "is not a llama3_70b flavor",
             ),
             (
                 "tt-tpu",
@@ -433,6 +517,12 @@ class TestHelmChartRendering:
         result = _render_raw(*sets, release=release)
         assert result.returncode != 0
         assert message in result.stderr
+
+    def test_empty_model_flavor_uses_recipe_default(self):
+        env = _container_env(
+            _render("workload.model=qwen3_5_397b", "workload.modelFlavor=")
+        )
+        assert env["TORCHTITAN_FLAVOR"] == ""
 
     def test_run_id_is_unique_per_install(self):
         env = _container_env(_render())
@@ -490,6 +580,14 @@ class TestLauncherFailFast:
             (
                 {"ACCELERATOR": "tpu", "NNODES": "2", "TPU_TOPOLOGY_HINT": ""},
                 "TPU_TOPOLOGY_HINT is required",
+            ),
+            (
+                {"TORCHTITAN_MODEL": "unknown_model"},
+                "TORCHTITAN_MODEL must be one of",
+            ),
+            (
+                {"ACCELERATOR": "tpu", "TORCHTITAN_MODEL": "qwen3_5_397b"},
+                "TORCHTITAN_MODEL=qwen3_5_397b is only supported when ACCELERATOR=gpu",
             ),
         ],
     )
@@ -573,6 +671,37 @@ class TestLauncherFailFast:
         out, _ = proc.communicate(timeout=10)
         assert "rc=7" in out
         assert time.monotonic() - start < 5
+
+    @pytest.mark.parametrize(
+        ("accelerator", "model", "expected_recipe"),
+        [
+            ("gpu", "llama3_70b", "llama3_70b_gcsfs"),
+            ("gpu", "qwen3_5_397b", "qwen3_5_397b_gcsfs"),
+            ("tpu", "llama3_70b", "llama3_70b_tpu_gcsfs"),
+        ],
+    )
+    def test_default_torchtitan_config_routing(
+        self, accelerator, model, expected_recipe
+    ):
+        result = self._bash(f'default_torchtitan_config "{accelerator}" "{model}"')
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.strip() == expected_recipe
+
+    @pytest.mark.parametrize(
+        ("cuda_major", "expected_requirement"),
+        [
+            ("12", "flash-attn-4[cu13]>=4.0.0b38"),
+            ("10", "flash-attn-4[cu13]>=4.0.0b38"),
+            ("9", "flash-attn-3"),
+            ("8", ""),
+        ],
+    )
+    def test_flash_attn_requirement_matches_gpu_arch(
+        self, cuda_major, expected_requirement
+    ):
+        result = self._bash(f'flash_attn_requirement "{cuda_major}"')
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.strip() == expected_requirement
 
     def test_write_pip_inputs_pins_installed_and_strips_them(self, tmp_path):
         src = tmp_path / "reqs.txt"
@@ -816,6 +945,8 @@ class TestCommonHelpers:
         assert params.step_token_counts(
             max_context_length=4096, num_pp_microbatches=2, dp_degree=24
         ) == (12288, 5 * 12288 * 2 * 24)
+        assert params.warmup_steps(200, clamp_to_base=True) == 12
+        assert params.warmup_steps(200, clamp_to_base=False) == 2
 
     @pytest.mark.parametrize(
         ("bad_env", "exc_type", "message"),

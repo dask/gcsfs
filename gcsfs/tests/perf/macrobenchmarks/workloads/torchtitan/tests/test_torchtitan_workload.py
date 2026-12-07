@@ -287,6 +287,104 @@ class TestContextParallelRecipe:
         assert not isinstance(inner, CPInnerAttention.Config)
 
 
+class TestMoeRecipes:
+    def test_qwen3_5_debugmodel_multimodal_recipe(self, recipe_env):
+        from torchtitan.components.data.multimodal.mm_collator import MultiModalCollator
+        from torchtitan.components.data.multimodal.mm_datasets import MM_DATASETS
+        from torchtitan.components.data.multimodal.vision_processor import (
+            VisionProcessor,
+        )
+        from torchtitan.components.tokenizer import MultiModalTokenizer
+
+        for key, value in {
+            "WORLD_SIZE": "8",
+            "TORCHTITAN_FLAVOR": "debugmodel_moe_mm",
+            "TENSOR_PARALLEL_SIZE": "2",
+            "DATA_PARALLEL_SIZE": "4",
+            "EXPERT_PARALLEL_SIZE": "4",
+            "MAX_STEPS": "12",
+            "PRECISION_DTYPE": "bfloat16",
+            "OPTIM_MOMENT_DTYPE": "bfloat16",
+        }.items():
+            recipe_env.setenv(key, value)
+
+        cfg = tt.qwen3_5_397b_gcsfs()
+        assert isinstance(cfg, tt.GcsfsBenchmarkTrainer.Config)
+        assert cfg.parallelism.expert_parallel_degree == 4
+        assert cfg.training.disable_accelerator_graphs is True
+        assert cfg.precision.dtype == "bfloat16"
+        assert cfg.precision.reduce_dtype == "bfloat16"
+        optimizers = cfg.optim.optimizer.optimizers
+        assert optimizers
+        assert all(opt.moment_dtype == "bfloat16" for opt in optimizers)
+        assert cfg.optim.lr_scheduler.warmup_steps == 12
+        assert isinstance(cfg.tokenizer, MultiModalTokenizer.Config)
+        assert isinstance(cfg.vision_processor, VisionProcessor.Config)
+        assert cfg.dataloader.dataset.processor == MM_DATASETS["cc12m"].processor
+        assert isinstance(cfg.dataloader.collator, MultiModalCollator.Config)
+        source = cfg.dataloader.dataset.source
+        assert source.path == "webdataset"
+        assert source.load_dataset_kwargs == {
+            "data_files": "gs://bucket/dataset16/*.tar"
+        }
+
+    def test_qwen3_5_multimodal_rejects_per_device_batch_above_one(self, recipe_env):
+        recipe_env.setenv("TORCHTITAN_FLAVOR", "debugmodel_moe_mm")
+        recipe_env.setenv("PER_DEVICE_TRAIN_BATCH_SIZE", "2")
+        with pytest.raises(ValueError, match="PER_DEVICE_TRAIN_BATCH_SIZE must be 1"):
+            tt.qwen3_5_397b_gcsfs()
+
+    def test_qwen3_5_rejects_tp_above_kv_heads(self, recipe_env):
+        # Both Qwen3.5 flavors have 2 KV heads.
+        for key, value in {
+            "WORLD_SIZE": "8",
+            "TORCHTITAN_FLAVOR": "debugmodel_moe_mm",
+            "TENSOR_PARALLEL_SIZE": "4",
+            "DATA_PARALLEL_SIZE": "2",
+            "EXPERT_PARALLEL_SIZE": "4",
+        }.items():
+            recipe_env.setenv(key, value)
+        with pytest.raises(
+            ValueError, match=r"must divide the model's n_kv_heads \(2\)"
+        ):
+            tt.qwen3_5_397b_gcsfs()
+
+    def test_qwen3_5_defaults_pass_moe_validation(self, recipe_env):
+        recipe_env.setenv("TORCHTITAN_FLAVOR", "debugmodel_moe_mm")
+        for key in (
+            "TENSOR_PARALLEL_SIZE",
+            "DATA_PARALLEL_SIZE",
+            "EXPERT_PARALLEL_SIZE",
+            "TRAINING_STRATEGY",
+        ):
+            recipe_env.delenv(key, raising=False)
+        cfg = tt.qwen3_5_397b_gcsfs()
+        assert cfg.parallelism.tensor_parallel_degree == 1
+
+    def test_qwen3_5_cp2_transforms_gdn_layers(self, recipe_env):
+        from torchtitan.models.common.attention.cp_gdn import ContextParallelInnerGDN
+
+        for key, value in {
+            "WORLD_SIZE": "8",
+            "TORCHTITAN_FLAVOR": "debugmodel_moe_mm",
+            "TENSOR_PARALLEL_SIZE": "1",
+            "CONTEXT_PARALLEL_SIZE": "2",
+            "DATA_PARALLEL_SIZE": "4",
+            "EXPERT_PARALLEL_SIZE": "2",
+        }.items():
+            recipe_env.setenv(key, value)
+
+        cfg = tt.qwen3_5_397b_gcsfs()
+        assert cfg.parallelism.context_parallel_degree == 2
+        gdn_owners = [
+            layer.attention.inner_attention._owner
+            for layer in cfg.model.layers
+            if hasattr(layer, "attention")
+            and hasattr(layer.attention, "inner_attention")
+        ]
+        assert ContextParallelInnerGDN in gdn_owners
+
+
 class TestUpstreamHookShape:
     """Fail loudly when TorchTitan main renames the internals this workload wraps."""
 

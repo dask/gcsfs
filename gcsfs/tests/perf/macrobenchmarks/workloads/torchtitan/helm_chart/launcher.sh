@@ -136,6 +136,35 @@ run_forwarding_signals() {
   return "$rc"
 }
 
+default_torchtitan_config() {
+  local accelerator="$1"
+  local model="$2"
+  case "${accelerator}:${model}" in
+    gpu:llama3_70b) echo "llama3_70b_gcsfs" ;;
+    gpu:qwen3_5_397b) echo "qwen3_5_397b_gcsfs" ;;
+    tpu:llama3_70b) echo "llama3_70b_tpu_gcsfs" ;;
+    tpu:qwen3_5_397b)
+      echo "ERROR: TORCHTITAN_MODEL=qwen3_5_397b is only supported when ACCELERATOR=gpu." >&2
+      return 1
+      ;;
+    *)
+      echo "ERROR: TORCHTITAN_MODEL must be one of llama3_70b, qwen3_5_397b (got '${model}')." >&2
+      return 1
+      ;;
+  esac
+}
+
+# Prints the FlashAttention wheel that TorchTitan's varlen attention requires for a
+# CUDA compute-capability major version (FA4 on SM100+, FA3 on SM90), matching
+# upstream scripts/install_rl_env.sh. Prints nothing when FA2 is enough.
+flash_attn_requirement() {
+  if [[ "$1" -ge 10 ]]; then
+    echo "flash-attn-4[cu13]>=4.0.0b38"
+  elif [[ "$1" -eq 9 ]]; then
+    echo "flash-attn-3"
+  fi
+}
+
 if [[ "${BASH_SOURCE[0]}" != "$0" ]]; then
   return 0
 fi
@@ -145,6 +174,7 @@ trap 'exit 143' TERM INT
 
 export PYTHONUNBUFFERED=1
 ACCELERATOR="${ACCELERATOR:-gpu}"
+TORCHTITAN_MODEL="${TORCHTITAN_MODEL:-llama3_70b}"
 RANKS_PER_NODE="${RANKS_PER_NODE:-${GPUS_PER_NODE:-8}}"
 NNODES="${NNODES:-1}"
 NODE_RANK="${NODE_RANK:-${JOB_COMPLETION_INDEX:-0}}"
@@ -159,6 +189,8 @@ case "${ACCELERATOR}" in
     exit 1
     ;;
 esac
+# Also validates TORCHTITAN_MODEL (exits on unknown models).
+DEFAULT_TORCHTITAN_CONFIG="$(default_torchtitan_config "${ACCELERATOR}" "${TORCHTITAN_MODEL}")"
 if [[ -z "${DATASET_PATH:-}" ]]; then
   echo "ERROR: gcsfs.datasetPath (DATASET_PATH) is required." >&2
   exit 1
@@ -246,6 +278,24 @@ if [[ "${ACCELERATOR}" == "gpu" ]]; then
 
   echo "Installing upstream TorchTitan main..."
   pip install -r /etc/workload-config/requirements.txt
+  if [[ "${TORCHTITAN_MODEL}" == "qwen3_5_397b" ]]; then
+    echo "Installing multimodal VLM dependencies (nightly torchvision, av, FlashAttention)..."
+    pip install --pre --force-reinstall --no-deps torchvision --index-url "${TORCH_NIGHTLY_INDEX}"
+    pip install av
+    # Qwen3.5's vision encoder uses varlen attention, which needs FA4 (SM100+) or
+    # FA3 (SM90). The image's FA2 build does not match the nightly torch ABI and
+    # shadows the flash_attn namespace, so remove it first.
+    pip uninstall -y flash-attn || true
+    CUDA_MAJOR="$(python3 -c 'import torch; print(torch.cuda.get_device_capability()[0])')"
+    FLASH_ATTN_REQ="$(flash_attn_requirement "${CUDA_MAJOR}")"
+    if [[ "${CUDA_MAJOR}" -ge 10 ]]; then
+      # FA4 is published only on PyPI.
+      pip install "${FLASH_ATTN_REQ}"
+    elif [[ -n "${FLASH_ATTN_REQ}" ]]; then
+      # FA3 comes only from the PyTorch index. PyPI has an unrelated flash-attn-3.
+      pip install "${FLASH_ATTN_REQ}" --index-url "${TORCH_NIGHTLY_INDEX}"
+    fi
+  fi
 else
   # Isolate pip installs in a system-site-packages venv so prebuilt container
   # torch/torch_tpu/libtpu stay untouched while shadowing system packages cleanly.
@@ -408,7 +458,7 @@ export PYTHONPATH="/etc/workload-config${PYTHONPATH:+:${PYTHONPATH}}"
 
 if [[ "${ACCELERATOR}" == "tpu" ]]; then
   TORCHTITAN_MODULE="${TORCHTITAN_MODULE:-torchtitan_tpu_train}"
-  TORCHTITAN_CONFIG="${TORCHTITAN_CONFIG:-llama3_70b_tpu_gcsfs}"
+  TORCHTITAN_CONFIG="${TORCHTITAN_CONFIG:-${DEFAULT_TORCHTITAN_CONFIG}}"
   TRAIN_ARGS=(-m torchtitan_tpu_train --module "${TORCHTITAN_MODULE}" --config "${TORCHTITAN_CONFIG}" "$@")
   if [[ "${NNODES}" -gt 1 ]]; then
     collect_tpu_slice_env
@@ -418,7 +468,7 @@ if [[ "${ACCELERATOR}" == "tpu" ]]; then
   fi
 else
   TORCHTITAN_MODULE="${TORCHTITAN_MODULE:-torchtitan_train}"
-  TORCHTITAN_CONFIG="${TORCHTITAN_CONFIG:-llama3_70b_gcsfs}"
+  TORCHTITAN_CONFIG="${TORCHTITAN_CONFIG:-${DEFAULT_TORCHTITAN_CONFIG}}"
   TRAIN_ARGS=(-m torchtitan.train --module "${TORCHTITAN_MODULE}" --config "${TORCHTITAN_CONFIG}" "$@")
 fi
 
@@ -446,7 +496,8 @@ echo "  NNODES=${NNODES}"
 echo "  RANKS_PER_NODE=${RANKS_PER_NODE}"
 echo "  NODE_RANK=${NODE_RANK}"
 echo "  RDZV_ENDPOINT=${MASTER_ADDR:-127.0.0.1}:${MASTER_PORT:-29500}"
-echo "  TORCHTITAN_FLAVOR=${TORCHTITAN_FLAVOR:-70B}"
+echo "  TORCHTITAN_MODEL=${TORCHTITAN_MODEL}"
+echo "  TORCHTITAN_FLAVOR=${TORCHTITAN_FLAVOR:-<recipe default>}"
 echo "  RECIPE=${TORCHTITAN_MODULE}.${TORCHTITAN_CONFIG}"
 
 if [[ "${ACCELERATOR}" == "tpu" && "${NNODES}" -eq 1 && "${RANKS_PER_NODE}" -gt 1 ]]; then
