@@ -109,9 +109,11 @@ class TestHelmChartRendering:
         assert jobset["metadata"]["labels"]["kueue.x-k8s.io/queue-name"] == "gpu-queue"
         replicated = jobset["spec"]["replicatedJobs"][0]["template"]["spec"]
         assert replicated["parallelism"] == 2
-        # Two pods on separate hosts: no Kueue hint to pack them on one host.
-        assert "kueue.x-k8s.io/podset-preferred-topology" not in (
-            replicated["template"]["metadata"]["annotations"]
+        assert (
+            replicated["template"]["metadata"]["annotations"][
+                "kueue.x-k8s.io/podset-preferred-topology"
+            ]
+            == "kubernetes.io/hostname"
         )
         pod = _pod_spec(resources)
         assert pod["affinity"]["podAntiAffinity"]
@@ -176,22 +178,28 @@ class TestHelmChartRendering:
         assert env["TRAINING_STRATEGY"] == "fsdp_sharded"
 
     @pytest.mark.parametrize(
-        ("sets", "annotated"),
+        "sets",
         [
-            (("workload.nodes=1",), True),
-            (("workload.nodes=2", "workload.singlePodPerNode=false"), True),
-            (("workload.nodes=2",), False),
+            # A blank DRA template falls back to legacy gIB, even when null.
+            (
+                "gpu.rdmaClaimTemplate=null",
+                "network.gibVersion=gcr.io/x/gib:v1",
+                "network.hostNetwork=true",
+            ),
+            # A null gIB image means no installer, only the DRA claim.
+            ("network.gibVersion=null",),
         ],
     )
-    def test_kueue_hostname_hint_only_without_anti_affinity(self, sets, annotated):
-        resources = _render("kueueQueue=gpu-queue", *sets)
-        jobset = next(r for r in resources if r.get("kind") == "JobSet")
-        template = jobset["spec"]["replicatedJobs"][0]["template"]["spec"]["template"]
-        hinted = "kueue.x-k8s.io/podset-preferred-topology" in (
-            template["metadata"]["annotations"]
-        )
-        assert hinted is annotated
-        assert ("affinity" in template["spec"]) is not annotated
+    def test_null_values_match_validation(self, sets):
+        resources = _render(*sets)
+        pod = _pod_spec(resources)
+        uses_gib = "initContainers" in pod
+        assert uses_gib is ("resourceClaims" not in pod)
+        assert ("securityContext" in _container(resources)) is uses_gib
+
+    def test_zone_with_null_node_selector(self):
+        pod = _pod_spec(_render("zone=europe-west1-b", "nodeSelector=null"))
+        assert pod["nodeSelector"] == {"topology.kubernetes.io/zone": "europe-west1-b"}
 
     def test_zone_merges_with_node_selector(self):
         pod = _pod_spec(_render("zone=europe-west1-b", "nodeSelector.pool=a3-ultra"))
@@ -237,6 +245,15 @@ class TestHelmChartRendering:
                     "nodeSelector.topology\\.kubernetes\\.io/zone=europe-west1-c",
                 ),
                 "conflicts with nodeSelector",
+            ),
+            (
+                "tt-llama70b",
+                (
+                    "kueueQueue=gpu-queue",
+                    "workload.nodes=2",
+                    "workload.ranksPerNode=2",
+                ),
+                "needs full nodes",
             ),
         ],
     )

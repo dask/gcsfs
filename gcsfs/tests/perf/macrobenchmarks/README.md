@@ -237,6 +237,9 @@ and never sets `workload.gpu`, so default Cloud Build runs are CPU only.
   (`gpu.rdmaClaimTemplate=default-rdma`). For older clusters without DRA, clear
   `gpu.rdmaClaimTemplate=""` and set `network.gibVersion` with
   `network.hostNetwork=true` to use the legacy `nccl-plugin-gib` installer.
+  With `kueueQueue`, multi-node runs must use full nodes
+  (`workload.ranksPerNode` equal to `gpu.gpusPerNode`, default 8), because Kueue
+  topology-aware scheduling packs partial-node pods onto one host.
   The default image (`nvcr.io/nvidia/pytorch:26.08-py3`, digest-pinned) provides
   CUDA and system libraries. `torch` and `torchao` are replaced with nightlies
   from `workload.torchNightlyIndex`.

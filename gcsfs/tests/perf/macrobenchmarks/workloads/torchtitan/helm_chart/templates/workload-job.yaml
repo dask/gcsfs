@@ -2,8 +2,8 @@
 {{- $nodes := int .Values.workload.nodes -}}
 {{- $ranksPerNode := int .Values.workload.ranksPerNode -}}
 {{- $worldSize := mul $nodes $ranksPerNode -}}
-{{- $useDra := ne (toString .Values.gpu.rdmaClaimTemplate) "" -}}
-{{- $useGib := ne (toString .Values.network.gibVersion) "" -}}
+{{- $useDra := not (empty .Values.gpu.rdmaClaimTemplate) -}}
+{{- $useGib := not (empty .Values.network.gibVersion) -}}
 {{- $spreadPods := and .Values.workload.singlePodPerNode (gt $nodes 1) -}}
 {{- $deadline := int (.Values.activeDeadlineSeconds | default 0) -}}
 {{- $nodeSelector := deepCopy (.Values.nodeSelector | default dict) -}}
@@ -42,8 +42,7 @@ spec:
           metadata:
             annotations:
               kubectl.kubernetes.io/default-container: workload
-              {{- /* Packing on one host would contradict the one-pod-per-host anti-affinity below. */}}
-              {{- if and .Values.kueueQueue (not $spreadPods) }}
+              {{- if .Values.kueueQueue }}
               kueue.x-k8s.io/podset-preferred-topology: kubernetes.io/hostname
               {{- end }}
           spec:

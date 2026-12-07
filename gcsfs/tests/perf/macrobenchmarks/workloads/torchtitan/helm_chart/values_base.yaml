@@ -12,6 +12,10 @@ image:
   gpu: "nvcr.io/nvidia/pytorch:26.08-py3@sha256:3becd068f49bd2ad38f90db5f9a4803019a76933a24e63d821376c44e7a9200a"
 
 gpu:
+  # GPUs per node. With kueueQueue, multi-node runs must use full nodes
+  # (workload.ranksPerNode = gpusPerNode): Kueue topology-aware scheduling packs
+  # partial-node pods onto one host and ignores pod anti-affinity.
+  gpusPerNode: 8
   # DRA ResourceClaimTemplate that grants the node's RDMA NICs (unprivileged pod
   # networking, preserving Workload Identity). Set to "" to disable DRA, for
   # example when opting into legacy network.gibVersion on older clusters.
