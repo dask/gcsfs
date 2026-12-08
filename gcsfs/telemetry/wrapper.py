@@ -522,6 +522,18 @@ def _gcs_sync_wrapper(
     return sync_fn_wrapper
 
 
+def _name_as_attribute(fn: Callable, obj: type, name: str) -> None:
+    """Name a wrapper stored as `obj.<name>` after that attribute.
+
+    `functools.wraps` copies the wrapped function's names (e.g. `_cat_file` for the sync mirror
+    `cat_file`, or `AsyncFileSystem.open_async`). Pickle saves functions by
+    `__module__`/`__qualname__`, so without this the class attribute cannot be pickled.
+    """
+    fn.__name__ = name
+    fn.__qualname__ = f"{obj.__qualname__}.{name}"
+    fn.__module__ = obj.__module__
+
+
 def mirror_gcs_methods(obj: type) -> None:
     """
     Binds sync and native async methods on a GCSFileSystem class using
@@ -593,10 +605,12 @@ def mirror_gcs_methods(obj: type) -> None:
                 async_fn = _gcs_async_wrapper(
                     async_fn, super_cls=super_cls, method_name=tracked_name
                 )
+                _name_as_attribute(async_fn, obj, method)
                 setattr(obj, method, async_fn)
             if is_public_sync and not was_already_async_wrapped:
                 mth = _gcs_sync_wrapper(async_fn, method_name=tracked_name)
                 mth.__dict__.pop("_is_gcs_async_wrapped", None)
+                _name_as_attribute(mth, obj, smethod)
                 if not getattr(mth, "__doc__", None):
                     mth.__doc__ = getattr(
                         getattr(AbstractFileSystem, smethod, None), "__doc__", ""
@@ -625,11 +639,38 @@ def mirror_gcs_methods(obj: type) -> None:
             and not getattr(sync_fn, "_is_gcs_sync_wrapped", False)
         ):
             super_cls = None if sync_name in obj.__dict__ else obj
-            setattr(
-                obj,
-                sync_name,
-                _gcs_sync_wrapper(sync_fn, super_cls=super_cls, method_name=sync_name),
+            wrapped_sync = _gcs_sync_wrapper(
+                sync_fn, super_cls=super_cls, method_name=sync_name
             )
+            _name_as_attribute(wrapped_sync, obj, sync_name)
+            setattr(obj, sync_name, wrapped_sync)
+
+
+def _instance_sync_method(fs: Any, method: Callable) -> Callable:
+    """Return `method` bound to `fs` as a plain function closing over `fs`.
+
+    Like the functions fsspec's `mirror_sync_methods` stores, this is a plain function rather than
+    a bound method, so `ray.remote(fs.cat_file)` accepts it. Stdlib pickle saves it by qualname and
+    raises `PicklingError` (it does not resolve to this per-instance function); cloudpickle saves
+    it by value.
+    """
+
+    def sync_method(*args, **kwargs):
+        return method(fs, *args, **kwargs)
+
+    functools.update_wrapper(sync_method, method)
+    # Report the signature without `self`, as a bound method would; Ray binds arguments to it.
+    try:
+        sig = inspect.signature(method)
+    except (TypeError, ValueError):
+        return sync_method
+    params = list(sig.parameters.values())
+    if params and params[0].kind in (
+        params[0].POSITIONAL_ONLY,
+        params[0].POSITIONAL_OR_KEYWORD,
+    ):
+        sync_method.__signature__ = sig.replace(parameters=params[1:])
+    return sync_method
 
 
 def bind_gcs_sync_methods(fs: Any) -> None:
@@ -637,8 +678,9 @@ def bind_gcs_sync_methods(fs: Any) -> None:
     Bind the class-level telemetry sync wrappers set by `mirror_gcs_methods` onto `fs`.
 
     This matches `fsspec.asyn.mirror_sync_methods`, which fsspec runs for every async filesystem
-    instance (and which bound GCSFileSystem's sync methods before they moved to the class). The
-    bound methods stored in `fs.__dict__` reference `fs`, so the instance is only freed by the
+    instance (and which bound GCSFileSystem's sync methods before they moved to the class): each
+    method is stored in `fs.__dict__` as a plain function that closes over `fs` (see
+    `_instance_sync_method`). These functions reference `fs`, so the instance is only freed by the
     cyclic garbage collector rather than as soon as its last outside reference is dropped. This
     matters after `fork()`: fsspec clears `cls._cache` in the child (e.g. in
     `subprocess.Popen(..., preexec_fn=...)`, used by `ray.init()`), and an instance only the cache
@@ -662,7 +704,7 @@ def bind_gcs_sync_methods(fs: Any) -> None:
             inspect.isfunction(method)
             and getattr(method, "_is_gcs_sync_wrapped", False) is True
         ):
-            setattr(fs, name, types.MethodType(method, fs))
+            setattr(fs, name, _instance_sync_method(fs, method))
 
 
 def _setup_file_telemetry(file_obj, file_method: str = "") -> contextvars.Token | None:
