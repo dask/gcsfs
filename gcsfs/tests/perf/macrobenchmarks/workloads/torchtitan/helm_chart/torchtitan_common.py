@@ -6,13 +6,14 @@ log-bridge, and metric-formatting checks run in default torch-free CI.
 
 from __future__ import annotations
 
+import dataclasses
 import importlib
 import logging
 import os
 import re
 import sys
 import time
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -159,6 +160,148 @@ def compute_parallelism_degrees(
         cp=cp,
         pp=pp,
     )
+
+
+@dataclass(frozen=True, slots=True)
+class RunParams:
+    """Validated benchmark parameters loaded from environment variables."""
+
+    dataset_path: str
+    run_id: str
+    flavor: str
+    seq_len: int
+    max_steps: int
+    per_device_batch: int
+    grad_accum: int
+    world_size: int
+    training_strategy: str
+    tp_size: int
+    dp_size: int | None
+    dp_replicate_size: int
+    cp_size: int
+    pp_size: int
+    attn_backend: str
+    shuffle_buffer_size: int
+    timeout_seconds: int
+    ckpt_write_path: str
+    ckpt_load_path: str
+    ckpt_interval: int
+    ckpt_to_keep: int
+    local_tokenizer_path: str
+    dump_folder: str
+
+    def parallelism_kwargs(self) -> dict[str, Any]:
+        """Keyword arguments for ``compute_parallelism_degrees``."""
+        return {
+            "world_size": self.world_size,
+            "training_strategy": self.training_strategy,
+            "tp_size": self.tp_size,
+            "dp_size": self.dp_size,
+            "dp_replicate_size": self.dp_replicate_size,
+            "cp_size": self.cp_size,
+            "pp_size": self.pp_size,
+        }
+
+    def step_token_counts(
+        self, *, max_context_length: int, num_pp_microbatches: int, dp_degree: int
+    ) -> tuple[int, int]:
+        tokens_per_microbatch = self.per_device_batch * max_context_length
+        tokens_per_train_step = (
+            self.grad_accum * tokens_per_microbatch * num_pp_microbatches * dp_degree
+        )
+        return tokens_per_microbatch, tokens_per_train_step
+
+
+def load_run_params(
+    *,
+    supported_flavors: tuple[str, ...],
+    default_training_strategy: str,
+    default_attn_backend: str,
+    default_tp_size: int = 1,
+) -> RunParams:
+    """Parse and validate common GPU/TPU benchmark settings from the environment.
+
+    The first supported flavor is the default.
+    """
+    dataset_path = env_str("DATASET_PATH").rstrip("/")
+    if not dataset_path:
+        raise SystemExit("DATASET_PATH env var is required.")
+    run_id = env_str("RUN_ID")
+    if not run_id:
+        raise SystemExit("RUN_ID env var is required.")
+
+    flavor = env_str("TORCHTITAN_FLAVOR") or supported_flavors[0]
+    if flavor not in supported_flavors:
+        raise ValueError(
+            f"Unsupported TORCHTITAN_FLAVOR={flavor!r}. "
+            f"Supported flavors: {supported_flavors}"
+        )
+    seq_len = env_int("SEQ_LEN", 2048)
+    if seq_len < 1:
+        raise ValueError(f"SEQ_LEN must be >= 1 (got {seq_len})")
+    max_steps = env_int("MAX_STEPS", 50)
+    if max_steps < 1:
+        raise ValueError(f"MAX_STEPS must be >= 1 (got {max_steps})")
+    world_size = env_int("WORLD_SIZE", 1)
+    if world_size < 1:
+        raise ValueError(f"WORLD_SIZE must be >= 1 (got {world_size})")
+    dp_size_env = env_str("DATA_PARALLEL_SIZE")
+    return RunParams(
+        dataset_path=dataset_path,
+        run_id=run_id,
+        flavor=flavor,
+        seq_len=seq_len,
+        max_steps=max_steps,
+        per_device_batch=max(1, env_int("PER_DEVICE_TRAIN_BATCH_SIZE", 1)),
+        grad_accum=max(1, env_int("GRADIENT_ACCUMULATION_STEPS", 1)),
+        world_size=world_size,
+        training_strategy=env_str("TRAINING_STRATEGY") or default_training_strategy,
+        tp_size=env_int("TENSOR_PARALLEL_SIZE", default_tp_size),
+        dp_size=int(dp_size_env) if dp_size_env else None,
+        dp_replicate_size=env_int("DP_REPLICATE_SIZE", 1),
+        cp_size=env_int("CONTEXT_PARALLEL_SIZE", 1),
+        pp_size=env_int("PIPELINE_PARALLEL_SIZE", 1),
+        attn_backend=env_str("ATTN_BACKEND") or default_attn_backend,
+        shuffle_buffer_size=max(1, env_int("SHUFFLE_BUFFER_SIZE", 1000)),
+        timeout_seconds=env_int("TORCH_DISTRIBUTED_TIMEOUT_SECONDS", 3600),
+        ckpt_write_path=env_str("CKPT_WRITE_PATH").rstrip("/"),
+        ckpt_load_path=env_str("CKPT_LOAD_PATH"),
+        ckpt_interval=min(env_int("CHECKPOINT_WRITE_INTERVAL", 15), max_steps),
+        ckpt_to_keep=env_int("CKPT_TO_KEEP", 2),
+        local_tokenizer_path=env_str("LOCAL_TOKENIZER_PATH"),
+        dump_folder=env_str("TORCHTITAN_DUMP_FOLDER") or "/tmp/torchtitan_outputs",
+    )
+
+
+def checkpointer_kwargs(
+    *,
+    ckpt_write_path: str,
+    run_id: str,
+    interval: int,
+    keep_latest_k: int,
+    ckpt_load_path: str,
+) -> dict[str, Any]:
+    """Shared ``CheckpointManager.Config`` fields for GPU and TPU recipes."""
+    return {
+        "folder": (
+            f"{ckpt_write_path.rstrip('/')}/{run_id}"
+            if ckpt_write_path
+            else "checkpoint"
+        ),
+        "interval": max(1, interval),
+        "keep_latest_k": keep_latest_k,
+        "last_save_model_only": False,
+        "initial_load_path": ckpt_load_path or None,
+        "initial_load_model_only": False,
+        "load_only": bool(ckpt_load_path) and not ckpt_write_path,
+    }
+
+
+def config_init_kwargs(base: Any, overrides: Mapping[str, Any]) -> dict[str, Any]:
+    """Copy dataclass init fields from ``base`` and apply ``overrides``."""
+    kwargs = {f.name: getattr(base, f.name) for f in dataclasses.fields(base) if f.init}
+    kwargs.update(overrides)
+    return kwargs
 
 
 def import_fsspec_reader():

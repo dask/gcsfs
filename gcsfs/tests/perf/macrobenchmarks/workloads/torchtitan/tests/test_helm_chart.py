@@ -490,7 +490,7 @@ class TestLauncherFailFast:
     def test_parse_tpu_slice_env_keeps_empty_fields(self):
         raw = "export TORCH_TPU_SLICEBUILDER_ADDRESSES='a:1,b:2'\nexport NODE_RANK=1\n"
         result = self._bash(
-            'mapfile -t f < <(parse_tpu_slice_env "$RAW")\n' 'printf "[%s]" "${f[@]}"',
+            'mapfile -t f < <(parse_tpu_slice_env "$RAW")\nprintf "[%s]" "${f[@]}"',
             RAW=raw,
         )
         assert result.returncode == 0, result.stderr
@@ -678,6 +678,116 @@ class TestCommonHelpers:
             1,
             1,
         )
+
+    def test_load_run_params_and_empty_defaults(self, monkeypatch):
+        env_values = {
+            "DATASET_PATH": "gs://bench-data/shards/",
+            "RUN_ID": "run-alpha-42",
+            "TORCHTITAN_FLAVOR": "",
+            "SEQ_LEN": "4096",
+            "MAX_STEPS": "12",
+            "PER_DEVICE_TRAIN_BATCH_SIZE": "3",
+            "GRADIENT_ACCUMULATION_STEPS": "5",
+            "WORLD_SIZE": "96",
+            "TRAINING_STRATEGY": "",
+            "TENSOR_PARALLEL_SIZE": "2",
+            "DATA_PARALLEL_SIZE": "24",
+            "DP_REPLICATE_SIZE": "3",
+            "CONTEXT_PARALLEL_SIZE": "5",
+            "PIPELINE_PARALLEL_SIZE": "7",
+            "ATTN_BACKEND": "",
+            "SHUFFLE_BUFFER_SIZE": "250",
+            "TORCH_DISTRIBUTED_TIMEOUT_SECONDS": "1800",
+            "CKPT_WRITE_PATH": "gs://bench-ckpt/out/",
+            "CKPT_LOAD_PATH": "gs://bench-ckpt/seed/step-1",
+            "CHECKPOINT_WRITE_INTERVAL": "25",
+            "CKPT_TO_KEEP": "4",
+            "LOCAL_TOKENIZER_PATH": "/dev/shm/tok-llama",
+            "TORCHTITAN_DUMP_FOLDER": "",
+        }
+        for key, value in env_values.items():
+            monkeypatch.setenv(key, value)
+
+        params = common.load_run_params(
+            supported_flavors=("70B", "debugmodel"),
+            default_training_strategy="model_parallel_sharded",
+            default_attn_backend="flex",
+        )
+        assert params.dataset_path == "gs://bench-data/shards"
+        assert params.run_id == "run-alpha-42"
+        assert params.flavor == "70B"
+        assert params.training_strategy == "model_parallel_sharded"
+        assert params.attn_backend == "flex"
+        assert params.ckpt_write_path == "gs://bench-ckpt/out"
+        assert params.ckpt_interval == 12  # clamped to MAX_STEPS
+        assert params.ckpt_to_keep == 4
+        assert params.parallelism_kwargs() == {
+            "world_size": 96,
+            "training_strategy": "model_parallel_sharded",
+            "tp_size": 2,
+            "dp_size": 24,
+            "dp_replicate_size": 3,
+            "cp_size": 5,
+            "pp_size": 7,
+        }
+        assert params.dump_folder == "/tmp/torchtitan_outputs"
+        assert params.step_token_counts(
+            max_context_length=4096, num_pp_microbatches=2, dp_degree=24
+        ) == (12288, 5 * 12288 * 2 * 24)
+
+    @pytest.mark.parametrize(
+        ("bad_env", "exc_type", "message"),
+        [
+            ({"DATASET_PATH": ""}, SystemExit, "DATASET_PATH"),
+            ({"RUN_ID": ""}, SystemExit, "RUN_ID"),
+            (
+                {"TORCHTITAN_FLAVOR": "bogus"},
+                ValueError,
+                "Unsupported TORCHTITAN_FLAVOR",
+            ),
+            ({"SEQ_LEN": "0"}, ValueError, "SEQ_LEN must be >= 1"),
+            ({"MAX_STEPS": "0"}, ValueError, "MAX_STEPS must be >= 1"),
+            ({"WORLD_SIZE": "0"}, ValueError, "WORLD_SIZE must be >= 1"),
+        ],
+    )
+    def test_load_run_params_validation(self, monkeypatch, bad_env, exc_type, message):
+        monkeypatch.setenv("DATASET_PATH", "gs://bench-data/shards")
+        monkeypatch.setenv("RUN_ID", "run-beta-7")
+        for key in ("TORCHTITAN_FLAVOR", "SEQ_LEN", "MAX_STEPS", "WORLD_SIZE"):
+            monkeypatch.delenv(key, raising=False)
+        for key, value in bad_env.items():
+            monkeypatch.setenv(key, value)
+        with pytest.raises(exc_type, match=message):
+            common.load_run_params(
+                supported_flavors=("70B", "debugmodel"),
+                default_training_strategy="model_parallel_sharded",
+                default_attn_backend="flex",
+            )
+
+    def test_checkpointer_kwargs_and_config_init_kwargs(self):
+        load_only = common.checkpointer_kwargs(
+            ckpt_write_path="",
+            run_id="run-gamma-9",
+            interval=0,
+            keep_latest_k=3,
+            ckpt_load_path="gs://bench-ckpt/seed/step-5",
+        )
+        assert load_only == {
+            "folder": "checkpoint",
+            "interval": 1,
+            "keep_latest_k": 3,
+            "last_save_model_only": False,
+            "initial_load_path": "gs://bench-ckpt/seed/step-5",
+            "initial_load_model_only": False,
+            "load_only": True,
+        }
+        degrees = common.ParallelismDegrees(
+            dp_replicate=1, dp_shard=8, tp=2, cp=1, pp=4
+        )
+        merged = common.config_init_kwargs(degrees, {"tp": 4})
+        assert merged["tp"] == 4
+        assert merged["pp"] == 4
+        assert merged["dp_shard"] == 8
 
     def test_maybe_exclude_incompatible_dataloader(self, capsys):
         excluded: list[str] = []

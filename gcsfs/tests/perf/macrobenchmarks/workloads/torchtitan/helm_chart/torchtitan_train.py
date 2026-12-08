@@ -9,8 +9,9 @@ metric formatting to ``torchtitan_common``.
 from __future__ import annotations
 
 import dataclasses
+import importlib
 import time
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from typing import Any
 
@@ -37,7 +38,6 @@ from torchtitan.models.common.attention.cp_attention import (
     UlyssesVarlenInnerAttention,
 )
 from torchtitan.models.common.config_utils import decoder_vocab_size
-from torchtitan.models.llama3 import build_model_config
 from torchtitan.observability.metrics import MetricsProcessor
 from torchtitan.observability.profiler import Profiler
 from torchtitan.trainer import Trainer
@@ -120,104 +120,113 @@ def build_checkpointer_config(
     if not ckpt_write_path and not ckpt_load_path:
         return None
     return CheckpointManager.Config(
-        folder=(
-            f"{ckpt_write_path.rstrip('/')}/{run_id}"
-            if ckpt_write_path
-            else "checkpoint"
-        ),
-        interval=max(1, interval),
-        keep_latest_k=keep_latest_k,
-        last_save_model_only=False,
-        initial_load_path=ckpt_load_path or None,
-        initial_load_model_only=False,
-        load_only=not ckpt_write_path,
-    )
-
-
-def llama3_70b_gcsfs() -> Trainer.Config:
-    """Upstream ``llama3_70b()`` with gcsfs data/checkpoint paths from env vars."""
-    dataset_path = common.env_str("DATASET_PATH").rstrip("/")
-    if not dataset_path:
-        raise SystemExit("DATASET_PATH env var is required.")
-    run_id = common.env_str("RUN_ID")
-    if not run_id:
-        raise SystemExit("RUN_ID env var is required.")
-
-    flavor = common.env_str("TORCHTITAN_FLAVOR", "70B")
-    if flavor not in SUPPORTED_FLAVORS:
-        raise ValueError(
-            f"Unsupported TORCHTITAN_FLAVOR={flavor!r}. Supported flavors: {SUPPORTED_FLAVORS}"
+        **common.checkpointer_kwargs(
+            ckpt_write_path=ckpt_write_path,
+            run_id=run_id,
+            interval=interval,
+            keep_latest_k=keep_latest_k,
+            ckpt_load_path=ckpt_load_path,
         )
-    seq_len = common.env_int("SEQ_LEN", 2048)
-    max_steps = common.env_int("MAX_STEPS", 50)
-    if max_steps < 1:
-        raise ValueError(f"MAX_STEPS must be >= 1 (got {max_steps})")
-    per_device_batch = max(1, common.env_int("PER_DEVICE_TRAIN_BATCH_SIZE", 1))
-    grad_accum = max(1, common.env_int("GRADIENT_ACCUMULATION_STEPS", 1))
-    world_size = common.env_int("WORLD_SIZE", 1)
-    dp_size_env = common.env_str("DATA_PARALLEL_SIZE")
-
-    parallelism = resolve_parallelism(
-        world_size=world_size,
-        training_strategy=common.env_str("TRAINING_STRATEGY", "model_parallel_sharded"),
-        tp_size=common.env_int("TENSOR_PARALLEL_SIZE", 4),
-        dp_size=int(dp_size_env) if dp_size_env else None,
-        dp_replicate_size=common.env_int("DP_REPLICATE_SIZE", 1),
-        cp_size=common.env_int("CONTEXT_PARALLEL_SIZE", 1),
-        pp_size=common.env_int("PIPELINE_PARALLEL_SIZE", 1),
     )
-    model_config = build_model_config(
-        flavor,
-        seq_len=seq_len,
+
+
+def _build_model_config(
+    model_package: str,
+    flavor: str,
+    *,
+    seq_len: int,
+    parallelism: ParallelismConfig,
+    attn_backend: str,
+) -> Any:
+    """Call ``torchtitan.models.<model_package>.build_model_config`` lazily."""
+    module = importlib.import_module(f"torchtitan.models.{model_package}")
+    return module.build_model_config(
+        flavor, seq_len=seq_len, parallelism=parallelism, attn_backend=attn_backend
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _GpuModelSpec:
+    model_package: str
+    """``torchtitan.models`` package providing ``build_model_config``."""
+    supported_flavors: tuple[str, ...]
+    """The first flavor is the default."""
+    default_tp_size: int
+    build_base: Callable[[str, int], Trainer.Config]
+    cp_attention_map: Callable[[str], dict[type[Any], type[Any]]]
+
+
+_GPU_MODEL_SPECS: dict[str, _GpuModelSpec] = {
+    "llama3_70b": _GpuModelSpec(
+        model_package="llama3",
+        supported_flavors=SUPPORTED_FLAVORS,
+        default_tp_size=4,
+        build_base=lambda _flavor, seq_len: llama3_70b(seq_len=seq_len),
+        cp_attention_map=lambda _attn_backend: _CP_INNER_ATTENTION_MAP,
+    ),
+}
+
+
+def _build_gpu_trainer_config(spec: _GpuModelSpec) -> Trainer.Config:
+    params = common.load_run_params(
+        supported_flavors=spec.supported_flavors,
+        default_training_strategy="model_parallel_sharded",
+        default_attn_backend="flex",
+        default_tp_size=spec.default_tp_size,
+    )
+    base = spec.build_base(params.flavor, params.seq_len)
+    parallelism = resolve_parallelism(**params.parallelism_kwargs())
+    model_config = _build_model_config(
+        spec.model_package,
+        params.flavor,
+        seq_len=params.seq_len,
         parallelism=parallelism,
-        attn_backend=common.env_str("ATTN_BACKEND", "flex"),
+        attn_backend=params.attn_backend,
     )
     if parallelism.context_parallel_degree > 1:
         # Must happen before Trainer.Config is built: its __post_init__ validates CP.
         model_config = transform_model_config_(
             model_config,
-            [ContextParallelTransform(inner_attention_map=_CP_INNER_ATTENTION_MAP)],
+            [
+                ContextParallelTransform(
+                    inner_attention_map=spec.cp_attention_map(params.attn_backend)
+                )
+            ],
         )
 
-    base = llama3_70b(seq_len=seq_len)
-    tokens_per_microbatch = per_device_batch * model_config.max_context_length
     dp_degree = (
         parallelism.data_parallel_replicate_degree
         * parallelism.data_parallel_shard_degree
     )
+    tokens_per_microbatch, tokens_per_train_step = params.step_token_counts(
+        max_context_length=model_config.max_context_length,
+        num_pp_microbatches=parallelism.num_pp_microbatches,
+        dp_degree=dp_degree,
+    )
     training = dataclasses.replace(
         base.training,
-        steps=max_steps,
+        steps=params.max_steps,
         num_tokens_per_microbatch_per_dp_rank=tokens_per_microbatch,
-        num_tokens_per_train_step=(
-            grad_accum
-            * tokens_per_microbatch
-            * parallelism.num_pp_microbatches
-            * dp_degree
-        ),
+        num_tokens_per_train_step=tokens_per_train_step,
     )
     optim = base.optim
-    optim.lr_scheduler.warmup_steps = max(1, max_steps // 5)
+    optim.lr_scheduler.warmup_steps = max(1, params.max_steps // 5)
     loss = ChunkedLossWrapper.Config(
         loss_fn=CrossEntropyLoss.Config(
             global_vocab_size=decoder_vocab_size(model_config),
         ),
     )
-
     dataloader = GcsfsGrainDataLoader.Config(
-        dataset=build_parquet_dataset(dataset_path),
+        dataset=build_parquet_dataset(params.dataset_path),
         max_num_documents=c4_document_capacity(tokens_per_microbatch),
-        streaming_shuffle_buffer_size=max(
-            1, common.env_int("SHUFFLE_BUFFER_SIZE", 1000)
-        ),
-        dataset_path=dataset_path,
+        streaming_shuffle_buffer_size=params.shuffle_buffer_size,
+        dataset_path=params.dataset_path,
     )
     comm = dataclasses.replace(
         base.comm,
-        init_timeout_seconds=common.env_int("TORCH_DISTRIBUTED_TIMEOUT_SECONDS", 3600),
-        train_timeout_seconds=common.env_int("TORCH_DISTRIBUTED_TIMEOUT_SECONDS", 3600),
+        init_timeout_seconds=params.timeout_seconds,
+        train_timeout_seconds=params.timeout_seconds,
     )
-
     overrides: dict[str, Any] = {
         "model": model_config,
         "parallelism": parallelism,
@@ -227,23 +236,24 @@ def llama3_70b_gcsfs() -> Trainer.Config:
         "dataloader": dataloader,
         "comm": comm,
         "checkpointer": build_checkpointer_config(
-            ckpt_write_path=common.env_str("CKPT_WRITE_PATH").rstrip("/"),
-            run_id=run_id,
-            interval=min(common.env_int("CHECKPOINT_WRITE_INTERVAL", 15), max_steps),
-            keep_latest_k=common.env_int("CKPT_TO_KEEP", 2),
-            ckpt_load_path=common.env_str("CKPT_LOAD_PATH"),
+            ckpt_write_path=params.ckpt_write_path,
+            run_id=params.run_id,
+            interval=params.ckpt_interval,
+            keep_latest_k=params.ckpt_to_keep,
+            ckpt_load_path=params.ckpt_load_path,
         ),
-        "hf_assets_path": common.env_str("LOCAL_TOKENIZER_PATH") or base.hf_assets_path,
+        "hf_assets_path": params.local_tokenizer_path or base.hf_assets_path,
         "metrics": MetricsProcessor.Config(log_freq=1, loggers=[]),
         "profiler": Profiler.Config(),
         "validator": None,
-        "dump_folder": common.env_str(
-            "TORCHTITAN_DUMP_FOLDER", "/tmp/torchtitan_outputs"
-        ),
+        "dump_folder": params.dump_folder,
     }
-    kwargs = {f.name: getattr(base, f.name) for f in dataclasses.fields(base) if f.init}
-    kwargs.update(overrides)
-    return GcsfsBenchmarkTrainer.Config(**kwargs)
+    return GcsfsBenchmarkTrainer.Config(**common.config_init_kwargs(base, overrides))
+
+
+def llama3_70b_gcsfs() -> Trainer.Config:
+    """Upstream ``llama3_70b()`` with gcsfs data/checkpoint paths from env vars."""
+    return _build_gpu_trainer_config(_GPU_MODEL_SPECS["llama3_70b"])
 
 
 class GcsfsGrainDataLoader(GrainDataLoader):
