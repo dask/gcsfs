@@ -7,6 +7,12 @@ releasing in step with fsspec.
 Unreleased
 ----------
 
+* Replace optional ``crcmod`` dependency with direct ``google-crc32c>=1.6.0``
+  for ``consistency="crc32c"`` (keeping the ``crc`` extra empty for backwards
+  compatibility), and raise ``NotImplementedError`` instead of ``KeyError``
+  when JSON metadata omits ``md5Hash`` or ``crc32c``, and instead of
+  ``ChecksumError`` when JSON metadata or ``X-Goog-Hash`` returns an empty
+  ``md5`` or ``crc32c`` digest (#1218).
 * ``GCSFileSystem.sign()`` no longer falls back to Application Default
   Credentials when the effective signing credentials are anonymous or missing
   (unless explicit signing ``credentials``, an authenticated ``client``, or
