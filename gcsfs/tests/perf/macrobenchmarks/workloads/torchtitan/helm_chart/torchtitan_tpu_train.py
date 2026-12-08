@@ -89,6 +89,7 @@ def resolve_parallelism(
     dp_replicate_size: int = 1,
     cp_size: int = 1,
     pp_size: int = 1,
+    ep_size: int = 1,
     base: ParallelismConfig | None = None,
 ) -> ParallelismConfig:
     """Map benchmark strategy/degree env vars onto TPU ``ParallelismConfig``."""
@@ -100,6 +101,7 @@ def resolve_parallelism(
         dp_replicate_size=dp_replicate_size,
         cp_size=cp_size,
         pp_size=pp_size,
+        ep_size=ep_size,
     )
     template = base if base is not None else ParallelismConfig()
     updates: dict[str, Any] = {
@@ -109,6 +111,7 @@ def resolve_parallelism(
         "context_parallel_degree": degrees.cp,
         "pipeline_parallel_degree": degrees.pp,
         "num_pp_microbatches": degrees.pp,
+        "expert_parallel_degree": degrees.ep,
     }
     if (
         getattr(template, "enable_tpu_topo_mesh", False)
@@ -262,6 +265,11 @@ def _build_tpu_trainer_config(spec: _TpuModelSpec) -> Any:
         default_training_strategy=spec.default_training_strategy,
         default_attn_backend="sdpa",
     )
+    if params.optim_moment_dtype:
+        raise ValueError(
+            "OPTIM_MOMENT_DTYPE is only supported on GPU "
+            f"(got {params.optim_moment_dtype!r})."
+        )
 
     base = spec.build_base(params.flavor)
     parallelism = resolve_parallelism(
@@ -294,6 +302,9 @@ def _build_tpu_trainer_config(spec: _TpuModelSpec) -> Any:
         max_context_length=max_context_length,
         num_tokens_per_microbatch_per_dp_rank=tokens_per_microbatch,
         num_tokens_per_train_step=tokens_per_train_step,
+        dtype=params.precision_dtype,
+        mixed_precision_param="bfloat16",
+        mixed_precision_reduce=params.precision_dtype,
     )
     lr_scheduler = dataclasses.replace(
         base.lr_scheduler, warmup_steps=max(1, params.max_steps // 5)

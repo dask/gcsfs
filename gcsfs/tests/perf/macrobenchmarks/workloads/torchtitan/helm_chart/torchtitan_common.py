@@ -18,6 +18,8 @@ from dataclasses import dataclass
 from typing import Any
 
 VALID_TRAINING_STRATEGIES = ("fsdp_sharded", "model_parallel_sharded")
+VALID_PRECISION_DTYPES = ("float32", "bfloat16")
+VALID_OPTIM_MOMENT_DTYPES = ("parameter", "bfloat16")
 # "debugmodel" (vocab 2048) is for smoke/unit tests and needs a matching small
 # tokenizer via LOCAL_TOKENIZER_PATH, e.g. TorchTitan's tests/assets/tokenizer.
 SUPPORTED_FLAVORS = ("70B", "debugmodel")
@@ -100,6 +102,7 @@ class ParallelismDegrees:
     tp: int
     cp: int
     pp: int
+    ep: int = 1
 
     @property
     def dp_degree(self) -> int:
@@ -115,8 +118,9 @@ def compute_parallelism_degrees(
     dp_replicate_size: int = 1,
     cp_size: int = 1,
     pp_size: int = 1,
+    ep_size: int = 1,
 ) -> ParallelismDegrees:
-    """Validate and compute 5D parallelism degrees from benchmark env values."""
+    """Validate and compute 6D parallelism degrees from benchmark env values."""
     if training_strategy not in VALID_TRAINING_STRATEGIES:
         raise ValueError(
             f"TRAINING_STRATEGY must be one of {VALID_TRAINING_STRATEGIES} "
@@ -127,11 +131,17 @@ def compute_parallelism_degrees(
         ("DP_REPLICATE_SIZE", dp_replicate_size),
         ("CONTEXT_PARALLEL_SIZE", cp_size),
         ("PIPELINE_PARALLEL_SIZE", pp_size),
+        ("EXPERT_PARALLEL_SIZE", ep_size),
     ):
         if degree < 1:
             raise ValueError(f"{name} must be >= 1 (got {degree})")
     if dp_size is not None and dp_size < 1:
         raise ValueError(f"DATA_PARALLEL_SIZE must be >= 1 (got {dp_size})")
+    if ep_size > 1 and training_strategy == "fsdp_sharded":
+        raise ValueError(
+            "EXPERT_PARALLEL_SIZE > 1 requires TRAINING_STRATEGY="
+            f"'model_parallel_sharded' (got ep_size={ep_size} with 'fsdp_sharded')."
+        )
 
     use_mp = training_strategy == "model_parallel_sharded" and world_size > 1
     tp = tp_size if use_mp else 1
@@ -153,12 +163,19 @@ def compute_parallelism_degrees(
             f"DATA_PARALLEL_SIZE ({dp_size}) * CONTEXT_PARALLEL_SIZE ({cp}) * "
             f"TENSOR_PARALLEL_SIZE ({tp}) must equal WORLD_SIZE ({world_size})."
         )
+    dense_group = dp_shard * cp * tp
+    if dense_group % ep_size != 0:
+        raise ValueError(
+            f"dp_shard ({dp_shard}) * cp ({cp}) * tp ({tp}) = {dense_group} "
+            f"must be divisible by EXPERT_PARALLEL_SIZE ({ep_size})."
+        )
     return ParallelismDegrees(
         dp_replicate=dp_replicate,
         dp_shard=dp_shard,
         tp=tp,
         cp=cp,
         pp=pp,
+        ep=ep_size,
     )
 
 
@@ -180,6 +197,7 @@ class RunParams:
     dp_replicate_size: int
     cp_size: int
     pp_size: int
+    ep_size: int
     attn_backend: str
     shuffle_buffer_size: int
     timeout_seconds: int
@@ -189,6 +207,8 @@ class RunParams:
     ckpt_to_keep: int
     local_tokenizer_path: str
     dump_folder: str
+    precision_dtype: str
+    optim_moment_dtype: str
 
     def parallelism_kwargs(self) -> dict[str, Any]:
         """Keyword arguments for ``compute_parallelism_degrees``."""
@@ -200,6 +220,7 @@ class RunParams:
             "dp_replicate_size": self.dp_replicate_size,
             "cp_size": self.cp_size,
             "pp_size": self.pp_size,
+            "ep_size": self.ep_size,
         }
 
     def step_token_counts(
@@ -221,7 +242,8 @@ def load_run_params(
 ) -> RunParams:
     """Parse and validate common GPU/TPU benchmark settings from the environment.
 
-    The first supported flavor is the default.
+    The first supported flavor is the default. Precision defaults to FP32 weights
+    and optimizer state on every model and accelerator.
     """
     dataset_path = env_str("DATASET_PATH").rstrip("/")
     if not dataset_path:
@@ -245,6 +267,18 @@ def load_run_params(
     world_size = env_int("WORLD_SIZE", 1)
     if world_size < 1:
         raise ValueError(f"WORLD_SIZE must be >= 1 (got {world_size})")
+    precision_dtype = env_str("PRECISION_DTYPE") or "float32"
+    if precision_dtype not in VALID_PRECISION_DTYPES:
+        raise ValueError(
+            f"PRECISION_DTYPE must be one of {VALID_PRECISION_DTYPES} "
+            f"(got {precision_dtype!r})"
+        )
+    optim_moment_dtype = env_str("OPTIM_MOMENT_DTYPE")
+    if optim_moment_dtype and optim_moment_dtype not in VALID_OPTIM_MOMENT_DTYPES:
+        raise ValueError(
+            f"OPTIM_MOMENT_DTYPE must be one of {VALID_OPTIM_MOMENT_DTYPES} "
+            f"(got {optim_moment_dtype!r})"
+        )
     dp_size_env = env_str("DATA_PARALLEL_SIZE")
     return RunParams(
         dataset_path=dataset_path,
@@ -261,6 +295,7 @@ def load_run_params(
         dp_replicate_size=env_int("DP_REPLICATE_SIZE", 1),
         cp_size=env_int("CONTEXT_PARALLEL_SIZE", 1),
         pp_size=env_int("PIPELINE_PARALLEL_SIZE", 1),
+        ep_size=env_int("EXPERT_PARALLEL_SIZE", 1),
         attn_backend=env_str("ATTN_BACKEND") or default_attn_backend,
         shuffle_buffer_size=max(1, env_int("SHUFFLE_BUFFER_SIZE", 1000)),
         timeout_seconds=env_int("TORCH_DISTRIBUTED_TIMEOUT_SECONDS", 3600),
@@ -270,6 +305,8 @@ def load_run_params(
         ckpt_to_keep=env_int("CKPT_TO_KEEP", 2),
         local_tokenizer_path=env_str("LOCAL_TOKENIZER_PATH"),
         dump_folder=env_str("TORCHTITAN_DUMP_FOLDER") or "/tmp/torchtitan_outputs",
+        precision_dtype=precision_dtype,
+        optim_moment_dtype=optim_moment_dtype,
     )
 
 

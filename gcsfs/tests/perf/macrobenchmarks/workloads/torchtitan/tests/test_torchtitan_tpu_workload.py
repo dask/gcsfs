@@ -168,6 +168,13 @@ class TestTpuRecipe:
         ]
         assert tt_tpu._DELETED_MSG in inspect.getsource(ckpt_base.purge_thread)
 
+    def test_tpu_rejects_optim_moment_dtype(self, tpu_recipe_env):
+        tpu_recipe_env.setenv("OPTIM_MOMENT_DTYPE", "bfloat16")
+        with pytest.raises(
+            ValueError, match="OPTIM_MOMENT_DTYPE is only supported on GPU"
+        ):
+            tt_tpu.llama3_70b_tpu_gcsfs()
+
 
 def _tpu_trainer(folder: Path, *, initial_load_path: str | None = None):
     ckpt = object.__new__(ckpt_dcp.CheckpointManager)

@@ -3,6 +3,14 @@
 {{- if not (has $acc (list "gpu" "tpu")) -}}
   {{- fail (printf "accelerator must be 'gpu' or 'tpu', got %q" $acc) -}}
 {{- end -}}
+{{- $precisionDtype := .Values.workload.precisionDtype | default "" | toString -}}
+{{- if not (has $precisionDtype (list "" "float32" "bfloat16")) -}}
+  {{- fail (printf "workload.precisionDtype must be empty, 'float32', or 'bfloat16' (got %q)" $precisionDtype) -}}
+{{- end -}}
+{{- $optimMomentDtype := .Values.workload.optimMomentDtype | default "" | toString -}}
+{{- if not (has $optimMomentDtype (list "" "parameter" "bfloat16")) -}}
+  {{- fail (printf "workload.optimMomentDtype must be empty, 'parameter', or 'bfloat16' (got %q)" $optimMomentDtype) -}}
+{{- end -}}
 {{- if eq $acc "gpu" -}}
   {{- $useDra := not (empty .Values.gpu.rdmaClaimTemplate) -}}
   {{- if and $useDra (not (empty .Values.network.gibVersion)) -}}
@@ -25,6 +33,9 @@
   {{- end -}}
 {{- end -}}
 {{- if eq $acc "tpu" -}}
+  {{- if $optimMomentDtype -}}
+    {{- fail "workload.optimMomentDtype is only supported when accelerator=gpu" -}}
+  {{- end -}}
   {{- if gt (len .Release.Name) 20 -}}
     {{- fail (printf "TPU JobSet release name must be <= 20 characters (got %d: %q)" (len .Release.Name) .Release.Name) -}}
   {{- end -}}
