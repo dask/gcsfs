@@ -527,6 +527,57 @@ class TestInventoryReport:
         # Verify the mocked downloaded reports match (ordering does not matter).
         assert sorted(result) == sorted(expected_reports)
 
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "inventory_report_metadata, expected_reports",
+        [
+            # Manifest written on the same day or next UTC day is skipped.
+            (
+                [
+                    {
+                        "name": "cfg_2023-08-02T00:00_manifest.json",
+                        "timeCreated": "2023-08-03T00:00:05.000Z",
+                    },
+                    {
+                        "name": "cfg_2023-08-02T00:00_00001.csv",
+                        "timeCreated": "2023-08-02T23:59:55.000Z",
+                    },
+                    {
+                        "name": "cfg_2023-08-01T00:00_00001.csv",
+                        "timeCreated": "2023-08-01T12:00:00.000Z",
+                    },
+                ],
+                ["cfg_2023-08-02T00:00_00001.csv"],
+            ),
+            # Manifest-only listing returns empty content list.
+            (
+                [
+                    {
+                        "name": "cfg_2023-08-02T00:00_manifest.json",
+                        "timeCreated": "2023-08-02T12:00:00.000Z",
+                    },
+                ],
+                [],
+            ),
+        ],
+    )
+    async def test_download_inventory_report_content_skips_manifest(
+        self, inventory_report_metadata, expected_reports
+    ):
+        gcs_file_system = mock.MagicMock()
+        gcs_file_system._call = mock.AsyncMock(
+            side_effect=lambda *args, **kwargs: ("_header", args[3].encode())
+        )
+
+        result = await InventoryReport._download_inventory_report_content(
+            gcs_file_system=gcs_file_system,
+            inventory_report_metadata=inventory_report_metadata,
+            bucket="bucket",
+        )
+
+        assert result == expected_reports
+        assert gcs_file_system._call.call_count == len(expected_reports)
+
     @pytest.mark.parametrize(
         "inventory_report_line, use_snapshot_listing, \
         inventory_report_config_attrs, delimiter, bucket, expected",
@@ -610,8 +661,12 @@ class TestInventoryReport:
             "size": "123",
         }
 
-        for bad_line in ("a,b,c\nd,e,f", '"unclosed,b,c', "a,b"):
-            with pytest.raises(ValueError):
+        for bad_line, match in (
+            ("a,b,c\nd,e,f", "Expected 1 CSV record"),
+            ('"a"b,c,d', "Malformed CSV row"),
+            ("a,b", "Expected 3 CSV fields"),
+        ):
+            with pytest.raises(ValueError, match=match):
                 InventoryReport._parse_inventory_report_line(
                     inventory_report_line=bad_line,
                     use_snapshot_listing=True,
@@ -705,20 +760,42 @@ class TestInventoryReport:
         assert result == expected
 
     @pytest.mark.parametrize(
-        "content, csv_options",
+        "content, csv_options, match",
         [
             # Column count mismatch (extra column).
-            ("obj1,100,extra", {"recordSeparator": "\n", "delimiter": ","}),
-            # Unclosed/malformed quote (strict RFC 4180).
-            ('"obj1,100\nobj2,200', {"recordSeparator": "\n", "delimiter": ","}),
+            (
+                "obj1,100,extra",
+                {"recordSeparator": "\n", "delimiter": ","},
+                "Expected 2 CSV fields",
+            ),
+            # Strict RFC 4180 rejects stray text after a closing quote even with valid column count.
+            (
+                '"a"b,100',
+                {"recordSeparator": "\n", "delimiter": ","},
+                "Malformed CSV in inventory report",
+            ),
+            # Stray unquoted LF under CRLF recordSeparator is rejected.
+            (
+                "a,1\nb,2",
+                {"recordSeparator": "\r\n", "delimiter": ","},
+                "Malformed CSV in inventory report",
+            ),
             # Unsupported recordSeparator.
-            ("obj1,100|obj2,200", {"recordSeparator": "|", "delimiter": ","}),
+            (
+                "obj1,100|obj2,200",
+                {"recordSeparator": "|", "delimiter": ","},
+                "Unsupported CSV recordSeparator",
+            ),
             # Invalid delimiter equal to quotechar.
-            ('obj1"100', {"recordSeparator": "\n", "delimiter": '"'}),
+            (
+                'obj1"100',
+                {"recordSeparator": "\n", "delimiter": '"'},
+                "Unsupported CSV delimiter",
+            ),
         ],
     )
     def test_parse_inventory_report_content_rejects_malformed_csv(
-        self, content, csv_options
+        self, content, csv_options, match
     ):
         inventory_report_config = InventoryReportConfig(
             csv_options=csv_options,
@@ -730,7 +807,7 @@ class TestInventoryReport:
         gcs_file_system = mock.MagicMock(spec=GCSFileSystem)
         gcs_file_system._process_object = mock.Mock(side_effect=lambda bucket, obj: obj)
 
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match=match):
             InventoryReport._parse_inventory_report_content(
                 gcs_file_system=gcs_file_system,
                 inventory_report_content=[content],

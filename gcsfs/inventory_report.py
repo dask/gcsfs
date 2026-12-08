@@ -1,5 +1,4 @@
 import csv
-import io
 from datetime import datetime
 
 
@@ -393,8 +392,22 @@ class InventoryReport:
             list: A list containing the content of the most recent inventory
             report as strings.
         """
+        # Storage Insights writes a compact JSON manifest alongside the CSV
+        # shards in destinationPath; skip manifest files before selecting the
+        # most recent report date and downloading shards.
+        report_metadata = [
+            metadata
+            for metadata in inventory_report_metadata
+            if not (
+                isinstance(metadata.get("name"), str)
+                and metadata["name"].endswith("_manifest.json")
+            )
+        ]
+        if not report_metadata:
+            return []
+
         # Get the most recent inventory report date.
-        most_recent_inventory_report = inventory_report_metadata[0]
+        most_recent_inventory_report = report_metadata[0]
         most_recent_date = InventoryReport._convert_str_to_datetime(
             most_recent_inventory_report.get("timeCreated")
         ).date()
@@ -406,7 +419,7 @@ class InventoryReport:
         # split into only 2 inventory reports, so it is very rare that there
         # will be many inventory reports on the same day. But including this
         # logic for robustness.
-        for metadata in inventory_report_metadata:
+        for metadata in report_metadata:
             inventory_report_date = InventoryReport._convert_str_to_datetime(
                 metadata["timeCreated"]
             ).date()
@@ -427,7 +440,21 @@ class InventoryReport:
         return inventory_report_content
 
     @staticmethod
-    def _create_csv_reader(content, delimiter):
+    def _iter_csv_lines(content, record_separator):
+        sep_len = len(record_separator)
+        start = 0
+        length = len(content)
+        while start < length:
+            idx = content.find(record_separator, start)
+            if idx == -1:
+                yield content[start:]
+                return
+            end = idx + sep_len
+            yield content[start:end]
+            start = end
+
+    @staticmethod
+    def _create_csv_reader(content, delimiter, record_separator="\n"):
         if (
             not isinstance(delimiter, str)
             or len(delimiter) != 1
@@ -435,7 +462,7 @@ class InventoryReport:
         ):
             raise ValueError(f"Unsupported CSV delimiter: {delimiter!r}.")
         return csv.reader(
-            io.StringIO(content, newline=""),
+            InventoryReport._iter_csv_lines(content, record_separator),
             delimiter=delimiter,
             quotechar='"',
             doublequote=True,
@@ -470,6 +497,11 @@ class InventoryReport:
         Returns:
             list: A list of dictionaries representing object details parsed
             from the inventory report content.
+
+        Raises:
+            ValueError: If 'recordSeparator' or 'delimiter' is unsupported, the
+            CSV content is malformed, or a row's field count does not match
+            'metadata_fields'.
         """
         # Get the csv configuration for each inventory report.
         csv_options = inventory_report_config.csv_options
@@ -483,7 +515,9 @@ class InventoryReport:
         objects = []
 
         for content in inventory_report_content:
-            reader = InventoryReport._create_csv_reader(content, delimiter)
+            reader = InventoryReport._create_csv_reader(
+                content, delimiter, record_separator
+            )
 
             try:
                 # Remove the header, if present.
@@ -529,14 +563,20 @@ class InventoryReport:
             inventory_report_config (InventoryReportConfig): An instance of the
             InventoryReportConfig class representing the inventory report
             configuration.
-            delimiter (str): The delimiter used in the inventory report content
-            to separate fields.
+            delimiter (str): The delimiter used to parse 'inventory_report_line'
+            when it is passed as a 'str' (ignored when already a sequence of
+            fields).
             bucket (str): The name of the GCS bucket containing the inventory
             reports.
 
         Returns:
             dict: A dictionary representing object details parsed from the
             inventory report line.
+
+        Raises:
+            ValueError: If 'delimiter' is unsupported (for 'str' input), the
+            CSV record is malformed, 'str' input does not contain exactly one
+            CSV record, or the field count does not match 'metadata_fields'.
         """
         obj_name_idx = inventory_report_config.obj_name_idx
         metadata_fields = inventory_report_config.metadata_fields
