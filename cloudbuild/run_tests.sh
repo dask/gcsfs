@@ -245,13 +245,16 @@ case "$TEST_SUITE" in
     # replaces the one it resolved. ADK_REF picks the adk-python branch, tag or commit.
     GCSFS_DIR="$(pwd)"
     ADK_DIR="${HOME}/adk-python"
-    pip install --quiet "uv>=0.13.4"
-    UV="$(command -v uv)"
+    # uv gets its own venv so this suite never writes to the shared env while
+    # the other suites run from it.
     deactivate
+    python3 -m venv "${HOME}/adk-uv-env"
+    "${HOME}/adk-uv-env/bin/pip" install --quiet "uv>=0.13.4"
+    UV="${HOME}/adk-uv-env/bin/uv"
     if [[ "${INSTALL_GCSFS_FROM_PYPI:-false}" == "true" ]]; then
-      GCSFS_SPEC="gcsfs"
+      GCSFS_SPEC=("gcsfs")
     else
-      GCSFS_SPEC="-e ${GCSFS_DIR}"
+      GCSFS_SPEC=("-e" "${GCSFS_DIR}")
     fi
     {
       git init --quiet "${ADK_DIR}" &&
@@ -261,8 +264,7 @@ case "$TEST_SUITE" in
         cd "${ADK_DIR}" &&
         "${UV}" sync --quiet --extra test --no-install-package lancedb &&
         # --no-config skips ADK's 7-day exclude-newer, so new gcsfs dependencies install.
-        # shellcheck disable=SC2086 # GCSFS_SPEC may be "-e <dir>".
-        "${UV}" pip install --no-config --quiet --python .venv/bin/python ${GCSFS_SPEC} &&
+        "${UV}" pip install --no-config --quiet --python .venv/bin/python "${GCSFS_SPEC[@]}" &&
         if [[ "${INSTALL_FSSPEC_HEAD:-false}" == "true" ]]; then
           "${UV}" pip install --no-config --quiet --python .venv/bin/python --reinstall git+https://github.com/fsspec/filesystem_spec.git
         fi
