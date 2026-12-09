@@ -143,10 +143,7 @@ default_torchtitan_config() {
     gpu:llama3_70b) echo "llama3_70b_gcsfs" ;;
     gpu:qwen3_5_397b) echo "qwen3_5_397b_gcsfs" ;;
     tpu:llama3_70b) echo "llama3_70b_tpu_gcsfs" ;;
-    tpu:qwen3_5_397b)
-      echo "ERROR: TORCHTITAN_MODEL=qwen3_5_397b is only supported when ACCELERATOR=gpu." >&2
-      return 1
-      ;;
+    tpu:qwen3_5_397b) echo "qwen3_5_397b_tpu_gcsfs" ;;
     *)
       echo "ERROR: TORCHTITAN_MODEL must be one of llama3_70b, qwen3_5_397b (got '${model}')." >&2
       return 1

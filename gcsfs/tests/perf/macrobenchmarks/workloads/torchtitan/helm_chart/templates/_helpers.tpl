@@ -37,9 +37,6 @@
   {{- end -}}
 {{- end -}}
 {{- if eq $acc "tpu" -}}
-  {{- if eq $model "qwen3_5_397b" -}}
-    {{- fail "workload.model=qwen3_5_397b is only supported when accelerator=gpu" -}}
-  {{- end -}}
   {{- if $optimMomentDtype -}}
     {{- fail "workload.optimMomentDtype is only supported when accelerator=gpu" -}}
   {{- end -}}
@@ -82,6 +79,9 @@
   {{- end -}}
 {{- end -}}
 {{- $flavorsByModel := dict "llama3_70b" (list "70B" "debugmodel") "qwen3_5_397b" (list "397B-A17B_mm" "debugmodel_moe_mm") -}}
+{{- if eq $acc "tpu" -}}
+  {{- $_ := set $flavorsByModel "qwen3_5_397b" (list "397B-A17B" "debugmodel_moe") -}}
+{{- end -}}
 {{- $flavor := .Values.workload.modelFlavor | default "" | toString -}}
 {{- $flavors := index $flavorsByModel $model -}}
 {{- if and $flavor (not (has $flavor $flavors)) -}}
