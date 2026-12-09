@@ -19,6 +19,7 @@ import os
 import pickle
 import pickletools
 import queue
+import re
 import threading
 import time
 import traceback
@@ -261,9 +262,21 @@ def _run_spawned(env, payloads):
     proc = ctx.Process(target=_child_entry, args=(result_queue, env, payloads))
     proc.start()
     try:
-        status, result = result_queue.get(timeout=_CHILD_TIMEOUT_SECONDS)
-    except queue.Empty:
-        pytest.fail(f"spawned child did not report within {_CHILD_TIMEOUT_SECONDS}s")
+        # Poll so a child that dies before reporting fails fast, with its exit code.
+        deadline = time.monotonic() + _CHILD_TIMEOUT_SECONDS
+        while True:
+            try:
+                status, result = result_queue.get(timeout=0.5)
+                break
+            except queue.Empty:
+                if not proc.is_alive():
+                    pytest.fail(
+                        f"spawned child exited with code {proc.exitcode} before reporting"
+                    )
+                if time.monotonic() > deadline:
+                    pytest.fail(
+                        f"spawned child did not report within {_CHILD_TIMEOUT_SECONDS}s"
+                    )
     finally:
         proc.join(timeout=_CHILD_TIMEOUT_SECONDS)
         if proc.is_alive():
@@ -276,14 +289,22 @@ def _run_spawned(env, payloads):
 
 
 def _pickled_strings(payload: bytes) -> set[str]:
-    return {
-        arg for _, arg, _ in pickletools.genops(payload) if isinstance(arg, str) and arg
-    }
+    """Every text and byte-string argument in the pickle, as text."""
+    strings = set()
+    for _, arg, _ in pickletools.genops(payload):
+        if isinstance(arg, (bytes, bytearray)):
+            arg = bytes(arg).decode("utf-8", errors="ignore")
+        if isinstance(arg, str) and arg:
+            strings.add(arg)
+    return strings
 
 
 @pytest.fixture
 def parent_payloads(gcs, monkeypatch):
     """Pickle fs, file and mapper in a parent with framework, context and env state."""
+    # The parent must have telemetry on, even if the developer's shell opts out.
+    monkeypatch.delenv("DO_NOT_TRACK", raising=False)
+    monkeypatch.delenv("GCSFS_NO_TELEMETRY", raising=False)
     path = f"{TEST_BUCKET}/spawn-ser-{uuid.uuid4().hex}/obj.bin"
     gcs.pipe(path, _PAYLOAD)
 
@@ -333,9 +354,13 @@ def test_pickled_objects_carry_no_telemetry_state(parent_payloads):
     for name in ("fs", "file", "mapper"):
         strings = _pickled_strings(parent_payloads[name])
         assert strings, name
-        # Paths contain the configured bucket name, which could contain a forbidden word.
-        strings = {s for s in strings if TEST_BUCKET not in s}
-        assert not strings & forbidden_tokens, (name, strings & forbidden_tokens)
+        # Paths contain the configured bucket name, which could contain a forbidden
+        # word: remove just the name, so the rest of each path is still checked.
+        strings = {s.replace(TEST_BUCKET, "") for s in strings} - {""}
+        # Compare whole words, so a token is caught even inside a longer string
+        # (e.g. a path or query) without matching words like "cache".
+        words = {w for s in strings for w in re.split(r"[^a-z0-9_]+", s.lower()) if w}
+        assert not words & forbidden_tokens, (name, words & forbidden_tokens)
         leaked = [s for s in strings if any(p in s.lower() for p in forbidden_parts)]
         assert not leaked, (name, leaked)
 
@@ -410,3 +435,29 @@ def test_spawned_child_opt_out_is_its_own(parent_payloads, metadata_server):
     assert result["cached_env"] is None
     assert result["probe_in_flight"] is False
     assert metadata_server.hits == []
+
+
+def test_parent_opt_out_does_not_reach_child(
+    parent_payloads, metadata_server, gcs, monkeypatch
+):
+    """GCSFS_NO_TELEMETRY set only in the parent: the child still sends telemetry."""
+    monkeypatch.setenv("GCSFS_NO_TELEMETRY", "1")
+    path = parent_payloads["path"]
+    with gcs.open(path, "rb", cache_type="none") as f:
+        f.read(1)
+        parent_payloads["file"] = pickle.dumps(f)
+    parent_payloads["fs"] = pickle.dumps(gcs)
+    parent_payloads["mapper"] = pickle.dumps(gcs.get_mapper(path.rsplit("/", 1)[0]))
+
+    # The child clears GCSFS_NO_TELEMETRY before unpickling (see _CHILD_UNSET_ENV).
+    result = _run_spawned({"GCE_METADATA_HOST": metadata_server.host}, parent_payloads)
+
+    records = [(p, r, d) for p, r, d in result["records"] if p != "setup"]
+    assert records
+    missing = [(p, r) for p, r, d in records if d is None]
+    assert not missing, missing
+    assert all(d[2] == "GCSFS_ENVIRONMENT_GKE" for _, _, d in records), records
+    assert result["cached_env"] == "gke"
+    assert metadata_server.hits == [
+        ("/computeMetadata/v1/instance/attributes/cluster-name", "Google")
+    ]
