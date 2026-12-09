@@ -56,6 +56,8 @@ _CLUSTER_NAME = "spawn-test-cluster"
 _PARENT_FRAMEWORK_MODULE = "ray.sim"
 _CHILD_FRAMEWORK_MODULE = "dask.sim"
 _PAYLOAD = b"0123456789" * 10
+# Phases of the child scenario that must each send at least one request.
+_CHILD_PHASES = {"fs", "mapper", "file", "framework_file", "params", "after_params"}
 # Method params the child's "params" phase passes, by method.
 _PARAMS_PHASE_FLAGS = {"GCSFS_METHOD_FIND": ["withdirs"], "GCSFS_METHOD_LS": ["detail"]}
 
@@ -360,7 +362,7 @@ def parent_payloads(gcs, monkeypatch):
 
 def test_pickled_objects_carry_no_telemetry_state(parent_payloads):
     """Pickles of fs, "rb" file and mapper hold no framework, env or opt-out state."""
-    forbidden_tokens = {"ray", "pandas", "oth", "gce", "gke", "cat"}
+    forbidden_tokens = {"ray", "pandas", "oth", "gce", "gke", "cat", "recursive"}
     forbidden_parts = (
         "telemetry",
         "caller_",
@@ -397,7 +399,7 @@ def test_spawned_child_detects_its_own_telemetry(parent_payloads, metadata_serve
 
     records = result["records"]
     phases = {p for p, _, _ in records}
-    assert {"fs", "mapper", "file", "framework_file", "params"} <= phases, phases
+    assert _CHILD_PHASES <= phases, phases
     for phase, request, decoded in records:
         if phase == "setup":
             continue
@@ -443,7 +445,7 @@ def test_spawned_child_opt_out_is_its_own(parent_payloads, metadata_server):
 
     records = result["records"]
     phases = {p for p, _, _ in records}
-    assert {"fs", "mapper", "file", "framework_file", "params"} <= phases, phases
+    assert _CHILD_PHASES <= phases, phases
     leaked = [(p, r, d) for p, r, d in records if d is not None]
     assert not leaked, leaked
     assert result["cached_env"] is None
@@ -469,7 +471,7 @@ def test_parent_opt_out_does_not_reach_child(
 
     records = [(p, r, d) for p, r, d in result["records"] if p != "setup"]
     phases = {p for p, _, _ in records}
-    assert {"fs", "mapper", "file", "framework_file", "params"} <= phases, phases
+    assert _CHILD_PHASES <= phases, phases
     missing = [(p, r) for p, r, d in records if d is None]
     assert not missing, missing
     assert all(d[2] == "GCSFS_ENVIRONMENT_GKE" for _, _, d in records), records
