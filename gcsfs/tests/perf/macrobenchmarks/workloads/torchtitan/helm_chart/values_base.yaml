@@ -58,7 +58,8 @@ network:
 nodeSelector: {}
 
 gcsfs:
-  # Required: gs:// directory of *.parquet files with a `text` column.
+  # Required: gs:// directory of *.parquet files with a `text` column
+  # (or WebDataset *.tar shards with jpg + txt for GPU qwen3_5_397b).
   datasetPath: ""
   # Required unless ckptLoadPath is set. Each install writes to
   # <ckptWritePath>/<release>-<timestamp>/step-N.
@@ -80,12 +81,15 @@ workload:
   envs: []
 
   torchDistributedTimeoutSeconds: "3600"
-  # gs:// directory holding the Llama 3.1 tokenizer files (tokenizer*.json,
+  # Model recipe key: "llama3_70b" or "qwen3_5_397b" (qwen3_5_397b is GPU only).
+  model: "llama3_70b"
+  # gs:// directory holding the model tokenizer files (tokenizer*.json,
   # special_tokens*, config.json), staged once per node. Only gs:// is supported.
   modelId: "gs://huggingface-model-weights/Llama-3.1-8B"
 
-  # Llama 3.1 model flavor: "70B" (benchmark) or "debugmodel" (smoke/unit tests,
-  # needs a vocab-2048 tokenizer such as TorchTitan's tests/assets/tokenizer).
+  # Model flavor. Llama 3.1: "70B" or "debugmodel" (needs a vocab-2048 tokenizer
+  # such as TorchTitan's tests/assets/tokenizer). Qwen3.5 (GPU only):
+  # "397B-A17B_mm" or "debugmodel_moe_mm".
   modelFlavor: "70B"
   seqLen: "2048"
   # TorchTitan attention backend. Empty uses the recipe default: "flex" on GPU

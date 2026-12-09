@@ -1,9 +1,10 @@
-"""TorchTitan (upstream ``main``) Llama 3.1 70B GPU macrobenchmark recipe.
+"""TorchTitan (upstream ``main``) GPU macrobenchmark recipes for gcsfs.
 
 Runs upstream ``pytorch/torchtitan``'s ``Trainer`` (launched with
-``python -m torchtitan.train --module torchtitan_train --config llama3_70b_gcsfs``)
-and delegates shared validation, checkpoint-metadata inspection, and ``hf.py``
-metric formatting to ``torchtitan_common``.
+``python -m torchtitan.train --module torchtitan_train --config <recipe>``)
+for Llama 3.1 70B and Qwen3.5-397B-A17B (multimodal WebDataset), delegating
+shared validation, checkpoint-metadata inspection, and ``hf.py`` metric
+formatting to ``torchtitan_common``.
 """
 
 from __future__ import annotations
@@ -111,6 +112,22 @@ def build_parquet_dataset(dataset_path: str) -> ConcatThenSplitPackingConfig:
     )
 
 
+def build_webdataset_mm_dataset(dataset_path: str) -> SingleDatasetConfig:
+    """Grain dataset graph: streaming WebDataset ``.tar`` pairs over gcsfs."""
+    from torchtitan.components.data.multimodal.mm_datasets import MM_DATASETS
+
+    return dataclasses.replace(
+        MM_DATASETS["cc12m"],
+        source=HuggingFaceStreamingSource.Config(
+            path="webdataset",
+            split="train",
+            load_dataset_kwargs={
+                "data_files": f"{dataset_path.rstrip('/')}/*.tar",
+            },
+        ),
+    )
+
+
 def build_checkpointer_config(
     *,
     ckpt_write_path: str,
@@ -161,6 +178,84 @@ def _apply_optim_moment_dtype(optim: Any, moment_dtype: str) -> Any:
     )
 
 
+def _qwen3_5_build_base(flavor: str, seq_len: int) -> Trainer.Config:
+    from torchtitan.components.data.multimodal.vision_processor import VisionProcessor
+    from torchtitan.components.optim import (
+        AdamW,
+        LRSchedulersContainer,
+        Optim,
+        OptimizersContainer,
+    )
+    from torchtitan.components.tokenizer import MultiModalTokenizer
+    from torchtitan.config import TrainingConfig
+    from torchtitan.distributed.activation_remat import DefaultActivationRematConfig
+    from torchtitan.models.qwen3_5 import (
+        QWEN3_5_SPECIAL_TOKENS,
+        QWEN3_5_VISION_PROCESSOR_KWARGS,
+    )
+
+    parallelism = ParallelismConfig()
+    placeholder_model = _build_model_config(
+        "qwen3_5",
+        flavor,
+        seq_len=seq_len,
+        parallelism=parallelism,
+        attn_backend="flex",
+    )
+    return Trainer.Config(
+        loss=ChunkedLossWrapper.Config(
+            loss_fn=CrossEntropyLoss.Config(
+                global_vocab_size=decoder_vocab_size(placeholder_model),
+            ),
+        ),
+        hf_assets_path="./assets/hf/Qwen3.5-397B-A17B",
+        tokenizer=MultiModalTokenizer.Config(**QWEN3_5_SPECIAL_TOKENS),
+        vision_processor=VisionProcessor.Config(**QWEN3_5_VISION_PROCESSOR_KWARGS),
+        model=placeholder_model,
+        parallelism=parallelism,
+        optim=Optim.Config(
+            optimizer=OptimizersContainer.Config(
+                optimizers=[AdamW.Config(pattern=r".*", lr=3e-4)]
+            ),
+            lr_scheduler=LRSchedulersContainer.Config(
+                warmup_steps=200,
+                decay_ratio=0.8,
+                decay_type="cosine",
+                min_lr_factor=0.1,
+            ),
+        ),
+        training=TrainingConfig(
+            num_tokens_per_microbatch_per_dp_rank=placeholder_model.max_context_length,
+            disable_accelerator_graphs=True,
+        ),
+        checkpointer=None,
+        activation_remat=DefaultActivationRematConfig(),
+    )
+
+
+def _qwen3_5_cp_map(_attn_backend: str) -> dict[type[Any], type[Any]]:
+    from torchtitan.models.common.attention.cp_gdn import ContextParallelInnerGDN
+    from torchtitan.models.common.attention.gdn import InnerGDN
+
+    return {**_CP_INNER_ATTENTION_MAP, InnerGDN: ContextParallelInnerGDN}
+
+
+def _check_tp_divides_kv_heads(model_config: Any, tp: int) -> None:
+    """Fail fast where upstream validation lets a crashing TP degree through."""
+    attention = getattr(model_config, "first_full_attention", None)
+    # Upstream checks n_kv_heads only for fused QKV (qkv_linear). With separate
+    # K/V projections, TP above n_kv_heads splits a head across ranks and the
+    # first forward fails to reshape it (local_head_split).
+    if tp <= 1 or attention is None or hasattr(attention, "qkv_linear"):
+        return
+    n_kv_heads = getattr(attention, "n_kv_heads", None)
+    if n_kv_heads and n_kv_heads % tp:
+        raise ValueError(
+            f"TENSOR_PARALLEL_SIZE ({tp}) must divide the model's n_kv_heads "
+            f"({n_kv_heads})."
+        )
+
+
 @dataclass(frozen=True, slots=True)
 class _GpuModelSpec:
     model_package: str
@@ -170,6 +265,8 @@ class _GpuModelSpec:
     default_tp_size: int
     build_base: Callable[[str, int], Trainer.Config]
     cp_attention_map: Callable[[str], dict[type[Any], type[Any]]]
+    multimodal: bool = False
+    clamp_warmup_to_base: bool = False
 
 
 _GPU_MODEL_SPECS: dict[str, _GpuModelSpec] = {
@@ -179,6 +276,15 @@ _GPU_MODEL_SPECS: dict[str, _GpuModelSpec] = {
         default_tp_size=4,
         build_base=lambda _flavor, seq_len: llama3_70b(seq_len=seq_len),
         cp_attention_map=lambda _attn_backend: _CP_INNER_ATTENTION_MAP,
+    ),
+    "qwen3_5_397b": _GpuModelSpec(
+        model_package="qwen3_5",
+        supported_flavors=("397B-A17B_mm", "debugmodel_moe_mm"),
+        default_tp_size=1,
+        build_base=_qwen3_5_build_base,
+        cp_attention_map=_qwen3_5_cp_map,
+        multimodal=True,
+        clamp_warmup_to_base=True,
     ),
 }
 
@@ -190,6 +296,13 @@ def _build_gpu_trainer_config(spec: _GpuModelSpec) -> Trainer.Config:
         default_attn_backend="flex",
         default_tp_size=spec.default_tp_size,
     )
+    if spec.multimodal and params.per_device_batch > 1:
+        # MultiModalCollator reads one sample per microbatch and pads the rest,
+        # so a larger batch only adds padding and overstates samples/s.
+        raise ValueError(
+            "PER_DEVICE_TRAIN_BATCH_SIZE must be 1 for multimodal recipes "
+            f"(got {params.per_device_batch})"
+        )
     base = spec.build_base(params.flavor, params.seq_len)
     parallelism = resolve_parallelism(**params.parallelism_kwargs())
     model_config = _build_model_config(
@@ -199,6 +312,7 @@ def _build_gpu_trainer_config(spec: _GpuModelSpec) -> Trainer.Config:
         parallelism=parallelism,
         attn_backend=params.attn_backend,
     )
+    _check_tp_divides_kv_heads(model_config, parallelism.tensor_parallel_degree)
     if parallelism.context_parallel_degree > 1:
         # Must happen before Trainer.Config is built: its __post_init__ validates CP.
         model_config = transform_model_config_(
@@ -219,6 +333,8 @@ def _build_gpu_trainer_config(spec: _GpuModelSpec) -> Trainer.Config:
         num_pp_microbatches=parallelism.num_pp_microbatches,
         dp_degree=dp_degree,
     )
+    # MoE bases already set disable_accelerator_graphs=True (EP dispatch and
+    # multimodal inputs are not graph-capturable), so keep base.training's value.
     training = dataclasses.replace(
         base.training,
         steps=params.max_steps,
@@ -226,18 +342,33 @@ def _build_gpu_trainer_config(spec: _GpuModelSpec) -> Trainer.Config:
         num_tokens_per_train_step=tokens_per_train_step,
     )
     optim = _apply_optim_moment_dtype(base.optim, params.optim_moment_dtype)
-    optim.lr_scheduler.warmup_steps = max(1, params.max_steps // 5)
+    optim.lr_scheduler.warmup_steps = params.warmup_steps(
+        optim.lr_scheduler.warmup_steps, clamp_to_base=spec.clamp_warmup_to_base
+    )
     loss = ChunkedLossWrapper.Config(
         loss_fn=CrossEntropyLoss.Config(
             global_vocab_size=decoder_vocab_size(model_config),
         ),
     )
+
+    if spec.multimodal:
+        from torchtitan.components.data.multimodal.mm_collator import MultiModalCollator
+
+        dataset_kwargs: dict[str, Any] = {
+            "dataset": build_webdataset_mm_dataset(params.dataset_path),
+            "collator": MultiModalCollator.Config(),
+        }
+    else:
+        dataset_kwargs = {
+            "dataset": build_parquet_dataset(params.dataset_path),
+            "max_num_documents": c4_document_capacity(tokens_per_microbatch),
+        }
     dataloader = GcsfsGrainDataLoader.Config(
-        dataset=build_parquet_dataset(params.dataset_path),
-        max_num_documents=c4_document_capacity(tokens_per_microbatch),
+        **dataset_kwargs,
         streaming_shuffle_buffer_size=params.shuffle_buffer_size,
         dataset_path=params.dataset_path,
     )
+
     comm = dataclasses.replace(
         base.comm,
         init_timeout_seconds=params.timeout_seconds,
@@ -276,6 +407,11 @@ def _build_gpu_trainer_config(spec: _GpuModelSpec) -> Trainer.Config:
 def llama3_70b_gcsfs() -> Trainer.Config:
     """Upstream ``llama3_70b()`` with gcsfs data/checkpoint paths from env vars."""
     return _build_gpu_trainer_config(_GPU_MODEL_SPECS["llama3_70b"])
+
+
+def qwen3_5_397b_gcsfs() -> Trainer.Config:
+    """Multimodal ``qwen3_5`` (``397B-A17B_mm``) streaming WebDataset over gcsfs."""
+    return _build_gpu_trainer_config(_GPU_MODEL_SPECS["qwen3_5_397b"])
 
 
 class GcsfsGrainDataLoader(GrainDataLoader):

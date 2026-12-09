@@ -223,6 +223,8 @@ spec:
               - name: HOST_CACHE_PATH
                 value: "/workload/cache"
               {{- end }}
+              - name: TORCHTITAN_MODEL
+                value: {{ .Values.workload.model | default "llama3_70b" | quote }}
               - name: TORCHTITAN_FLAVOR
                 value: {{ .Values.workload.modelFlavor | quote }}
               - name: SEQ_LEN

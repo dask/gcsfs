@@ -3,6 +3,10 @@
 {{- if not (has $acc (list "gpu" "tpu")) -}}
   {{- fail (printf "accelerator must be 'gpu' or 'tpu', got %q" $acc) -}}
 {{- end -}}
+{{- $model := .Values.workload.model | default "llama3_70b" | toString -}}
+{{- if not (has $model (list "llama3_70b" "qwen3_5_397b")) -}}
+  {{- fail (printf "workload.model must be one of llama3_70b, qwen3_5_397b (got %q)" $model) -}}
+{{- end -}}
 {{- $precisionDtype := .Values.workload.precisionDtype | default "" | toString -}}
 {{- if not (has $precisionDtype (list "" "float32" "bfloat16")) -}}
   {{- fail (printf "workload.precisionDtype must be empty, 'float32', or 'bfloat16' (got %q)" $precisionDtype) -}}
@@ -33,6 +37,9 @@
   {{- end -}}
 {{- end -}}
 {{- if eq $acc "tpu" -}}
+  {{- if eq $model "qwen3_5_397b" -}}
+    {{- fail "workload.model=qwen3_5_397b is only supported when accelerator=gpu" -}}
+  {{- end -}}
   {{- if $optimMomentDtype -}}
     {{- fail "workload.optimMomentDtype is only supported when accelerator=gpu" -}}
   {{- end -}}
@@ -73,6 +80,12 @@
       {{- fail (printf "nodeSelector %s=%q conflicts with the chart's %q. Set it through the tpu.* values instead" $key (toString (index $nodeSelector $key)) $value) -}}
     {{- end -}}
   {{- end -}}
+{{- end -}}
+{{- $flavorsByModel := dict "llama3_70b" (list "70B" "debugmodel") "qwen3_5_397b" (list "397B-A17B_mm" "debugmodel_moe_mm") -}}
+{{- $flavor := .Values.workload.modelFlavor | default "" | toString -}}
+{{- $flavors := index $flavorsByModel $model -}}
+{{- if and $flavor (not (has $flavor $flavors)) -}}
+  {{- fail (printf "workload.modelFlavor=%q is not a %s flavor on accelerator=%s (supported: %s). Pass the model's values_<model>_<accelerator>.yaml preset" $flavor $model $acc (join ", " $flavors)) -}}
 {{- end -}}
 {{- end -}}
 
