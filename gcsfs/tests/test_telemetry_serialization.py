@@ -56,6 +56,8 @@ _CLUSTER_NAME = "spawn-test-cluster"
 _PARENT_FRAMEWORK_MODULE = "ray.sim"
 _CHILD_FRAMEWORK_MODULE = "dask.sim"
 _PAYLOAD = b"0123456789" * 10
+# Method params the child's "params" phase passes, by method.
+_PARAMS_PHASE_FLAGS = {"GCSFS_METHOD_FIND": ["withdirs"], "GCSFS_METHOD_LS": ["detail"]}
 
 # Variables the child must not inherit from the test process: conftest sets
 # NO_GCE_CHECK, and the others would change the environment verdict or opt out.
@@ -229,6 +231,11 @@ def _child_scenario(env, payloads):
     fs.invalidate_cache()
     fs.ls(directory, detail=True)
 
+    # Flags must not stick to later calls.
+    phase[0] = "after_params"
+    fs.invalidate_cache()
+    fs.ls(directory)
+
     def decode(value):
         if value is None:
             return None
@@ -270,10 +277,17 @@ def _run_spawned(env, payloads):
                 break
             except queue.Empty:
                 if not proc.is_alive():
-                    pytest.fail(
-                        f"spawned child exited with code {proc.exitcode} before reporting"
-                    )
+                    # The child may have reported just before exiting; drain once more.
+                    try:
+                        status, result = result_queue.get(timeout=1)
+                        break
+                    except queue.Empty:
+                        pytest.fail(
+                            f"spawned child exited with code {proc.exitcode} "
+                            "before reporting"
+                        )
                 if time.monotonic() > deadline:
+                    proc.kill()
                     pytest.fail(
                         f"spawned child did not report within {_CHILD_TIMEOUT_SECONDS}s"
                     )
@@ -321,7 +335,11 @@ def parent_payloads(gcs, monkeypatch):
     try:
         assert f.caller_framework == "ray"
         token = set_telemetry_context(
-            {Dimension.FRAMEWORK.value: "pandas", Dimension.METHOD.value: "cat"}
+            {
+                Dimension.FRAMEWORK.value: "pandas",
+                Dimension.METHOD.value: "cat",
+                Dimension.METHOD_PARAMS.value: "recursive",
+            }
         )
         try:
             payloads = {
@@ -359,7 +377,7 @@ def test_pickled_objects_carry_no_telemetry_state(parent_payloads):
         strings = {s.replace(TEST_BUCKET, "") for s in strings} - {""}
         # Compare whole words, so a token is caught even inside a longer string
         # (e.g. a path or query) without matching words like "cache".
-        words = {w for s in strings for w in re.split(r"[^a-z0-9_]+", s.lower()) if w}
+        words = {w for s in strings for w in re.split(r"[^a-z0-9]+", s.lower()) if w}
         assert not words & forbidden_tokens, (name, words & forbidden_tokens)
         leaked = [s for s in strings if any(p in s.lower() for p in forbidden_parts)]
         assert not leaked, (name, leaked)
@@ -400,11 +418,7 @@ def test_spawned_child_detects_its_own_telemetry(parent_payloads, metadata_serve
 
         # Only the child's own flags are reported: none outside the "params" phase,
         # so nothing the parent passed when it opened or pickled leaks in.
-        expected_params = {
-            "GCSFS_METHOD_FIND": ["withdirs"],
-            "GCSFS_METHOD_LS": ["detail"],
-        }
-        expected = expected_params.get(method, []) if phase == "params" else []
+        expected = _PARAMS_PHASE_FLAGS.get(method, []) if phase == "params" else []
         assert params == expected, (phase, request, decoded)
 
     file_methods = {d[0] for p, _, d in records if p == "file"}
@@ -429,7 +443,7 @@ def test_spawned_child_opt_out_is_its_own(parent_payloads, metadata_server):
 
     records = result["records"]
     phases = {p for p, _, _ in records}
-    assert {"fs", "mapper", "file", "framework_file"} <= phases, phases
+    assert {"fs", "mapper", "file", "framework_file", "params"} <= phases, phases
     leaked = [(p, r, d) for p, r, d in records if d is not None]
     assert not leaked, leaked
     assert result["cached_env"] is None
@@ -442,6 +456,7 @@ def test_parent_opt_out_does_not_reach_child(
 ):
     """GCSFS_NO_TELEMETRY set only in the parent: the child still sends telemetry."""
     monkeypatch.setenv("GCSFS_NO_TELEMETRY", "1")
+    assert not default_usage_tracker.is_enabled()
     path = parent_payloads["path"]
     with gcs.open(path, "rb", cache_type="none") as f:
         f.read(1)
@@ -453,7 +468,8 @@ def test_parent_opt_out_does_not_reach_child(
     result = _run_spawned({"GCE_METADATA_HOST": metadata_server.host}, parent_payloads)
 
     records = [(p, r, d) for p, r, d in result["records"] if p != "setup"]
-    assert records
+    phases = {p for p, _, _ in records}
+    assert {"fs", "mapper", "file", "framework_file", "params"} <= phases, phases
     missing = [(p, r) for p, r, d in records if d is None]
     assert not missing, missing
     assert all(d[2] == "GCSFS_ENVIRONMENT_GKE" for _, _, d in records), records
