@@ -12,6 +12,15 @@ WORKERS_HNS_RCU="${WORKERS_HNS_RCU:-1}"
 LEAKED_RCU_MAX_AGE_SECS="${LEAKED_RCU_MAX_AGE_SECS:-14400}"
 BACKGROUND_PIDS=()
 
+# Every gcloud call below gets this time limit in seconds, so a stuck call fails
+# with its name in the log instead of hanging the step until the build times out.
+CLEANUP_CALL_TIMEOUT="${CLEANUP_CALL_TIMEOUT:-600}"
+
+# gcloud with the time limit. Exit code 124 means the call timed out.
+gcloud_t() {
+    timeout "${CLEANUP_CALL_TIMEOUT}" gcloud "$@"
+}
+
 worker_count() {
     local workers="$1"
     if [[ "${workers}" =~ ^[0-9]+$ ]] && (( workers > 0 )); then
@@ -50,8 +59,12 @@ delete_bucket() {
     local bucket="$1"
     shift
     local err
+    local status=0
 
-    if err=$(gcloud storage rm --recursive "${bucket}" --project="${PROJECT_ID}" "$@" 2>&1); then
+    echo "Deleting ${bucket}"
+    err=$(gcloud_t storage rm --recursive "${bucket}" --project="${PROJECT_ID}" "$@" 2>&1) || status=$?
+    echo "Finished ${bucket} (exit ${status})"
+    if (( status == 0 )); then
         return 0
     fi
     # Never created (e.g. create-buckets failed partway): nothing leaked.
@@ -78,13 +91,15 @@ delete_rcu_bucket() {
     local bucket_name="$1"
     local cache_zone="$2"
 
-    if gcloud storage buckets describe "gs://${bucket_name}" --project="${PROJECT_ID}" &>/dev/null; then
-        gcloud storage rm --recursive "gs://${bucket_name}/*" --project="${PROJECT_ID}" --quiet 2>/dev/null || true
-        gcloud alpha storage buckets rapid-caches disable "${bucket_name}/${cache_zone}" --project="${PROJECT_ID}" --quiet || true
+    echo "Deleting RCU bucket gs://${bucket_name}"
+    if gcloud_t storage buckets describe "gs://${bucket_name}" --project="${PROJECT_ID}" &>/dev/null; then
+        gcloud_t storage rm --recursive "gs://${bucket_name}/*" --project="${PROJECT_ID}" --quiet 2>/dev/null || true
+        gcloud_t alpha storage buckets rapid-caches disable "${bucket_name}/${cache_zone}" --project="${PROJECT_ID}" --quiet || true
         # rapid-caches disable runs asynchronously; if disablement is still in progress
         # when buckets delete runs, cleanup_leaked_rcu_buckets reaps the bucket later.
-        gcloud storage buckets delete "gs://${bucket_name}" --project="${PROJECT_ID}" --quiet || true
+        gcloud_t storage buckets delete "gs://${bucket_name}" --project="${PROJECT_ID}" --quiet || true
     fi
+    echo "Finished RCU bucket gs://${bucket_name}"
 }
 
 delete_rcu_bucket_variants() {
@@ -102,7 +117,7 @@ cleanup_leaked_rcu_buckets() {
     local current_time
     current_time="$(date +%s)"
     local buckets
-    buckets="$(gcloud storage buckets list "gs://gcsfs-test-*rcu*" --project="${PROJECT_ID}" --format="value(name,creation_time)" --quiet 2>/dev/null || true)"
+    buckets="$(gcloud_t storage buckets list "gs://gcsfs-test-*rcu*" --project="${PROJECT_ID}" --format="value(name,creation_time)" --quiet 2>/dev/null || true)"
 
     while read -r name creation_time; do
         if [[ -z "${name}" ]]; then
@@ -126,24 +141,25 @@ cleanup_leaked_rcu_buckets() {
 
         echo "Deleting leaked RCU bucket: gs://${clean_name} (Age: ${age}s)"
         local caches
-        caches="$(gcloud alpha storage buckets rapid-caches list "gs://${clean_name}" --project="${PROJECT_ID}" --format="value(id,state)" --quiet < /dev/null 2>/dev/null || true)"
+        caches="$(gcloud_t alpha storage buckets rapid-caches list "gs://${clean_name}" --project="${PROJECT_ID}" --format="value(id,state)" --quiet < /dev/null 2>/dev/null || true)"
         while read -r cache_id cache_state; do
             if [[ -z "${cache_id}" ]]; then
                 continue
             fi
             if [[ "${cache_state,,}" != "disabled" ]]; then
-                gcloud alpha storage buckets rapid-caches disable "${cache_id}" --project="${PROJECT_ID}" --quiet < /dev/null || true
+                gcloud_t alpha storage buckets rapid-caches disable "${cache_id}" --project="${PROJECT_ID}" --quiet < /dev/null || true
             fi
         done <<< "${caches}"
-        gcloud storage rm --recursive "gs://${clean_name}" --project="${PROJECT_ID}" --quiet < /dev/null ||
-            gcloud storage buckets delete "gs://${clean_name}" --project="${PROJECT_ID}" --quiet < /dev/null || true
+        gcloud_t storage rm --recursive "gs://${clean_name}" --project="${PROJECT_ID}" --quiet < /dev/null ||
+            gcloud_t storage buckets delete "gs://${clean_name}" --project="${PROJECT_ID}" --quiet < /dev/null || true
+        echo "Finished leaked RCU bucket gs://${clean_name}"
     done <<< "${buckets}"
 }
 
 echo "--- Deleting VM ---"
 # The delete operation is run in the background so we don't block bucket cleanup on it.
 if gcloud compute instances describe "gcsfs-test-vm-${SHORT_BUILD_ID}" --project="${PROJECT_ID}" --zone="${ZONE}" &>/dev/null; then
-    gcloud compute instances delete "gcsfs-test-vm-${SHORT_BUILD_ID}" --project="${PROJECT_ID}" --zone="${ZONE}" --quiet &
+    gcloud_t compute instances delete "gcsfs-test-vm-${SHORT_BUILD_ID}" --project="${PROJECT_ID}" --zone="${ZONE}" --quiet &
     BACKGROUND_PIDS+=("$!")
 fi
 
@@ -172,8 +188,10 @@ if [[ -n "${RCU_CROSS_ZONE:-}" ]]; then
     BACKGROUND_PIDS+=("$!")
 fi
 
+echo "--- Deleting leaked RCU buckets ---"
 cleanup_leaked_rcu_buckets
 
+echo "--- Waiting for background deletes ---"
 if ! wait_for_background_jobs; then
     echo "ALERT: GCSFS E2E Cleanup Failed. Some testing resources may have leaked."
     exit 0
