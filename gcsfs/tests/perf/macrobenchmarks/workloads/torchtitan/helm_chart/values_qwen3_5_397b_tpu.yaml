@@ -1,0 +1,25 @@
+# Qwen3.5-397B-A17B text-only preset on 16x tpu7x-4x4x4 hosts (64 chips, WORLD_SIZE=128).
+# google-pytorch/torchtitan drops vision_encoder, so TPU runs Parquet text input.
+# Defaults to FP32 weights + FP32 AdamW (~4.76 TB checkpoint, ~46 GiB/rank static).
+# BF16 (~2.38 TB) fits on 8 hosts (tpu7x-2x4x4): override workload.nodes=8,
+# workload.dataParallelSize=64 and workload.precisionDtype=bfloat16.
+accelerator: tpu
+workload:
+  nodes: 16
+  ranksPerNode: 8
+  model: "qwen3_5_397b"
+  modelFlavor: "397B-A17B"
+  modelId: "gs://huggingface-model-weights/Qwen3.5-397B-A17B"
+  # 3 * 4096 = 12288 tokens/rank (divisible by 12 ep_token_chunks). Upstream's
+  # 3 * 8192 fits the seed run but runs out of HBM on the first step after a
+  # FP32 restore, when the restored AdamW state is already resident.
+  seqLen: "4096"
+  perDeviceBatch: 3
+  trainingStrategy: "model_parallel_sharded"
+  # dp_shard * cp * tp = 128 * 1 * 1 = 128 (divisible by ep=8, efsdp=16).
+  tensorParallelSize: 1
+  dataParallelSize: 128
+  dpReplicateSize: 1
+  contextParallelSize: 1
+  pipelineParallelSize: 1
+  expertParallelSize: 8

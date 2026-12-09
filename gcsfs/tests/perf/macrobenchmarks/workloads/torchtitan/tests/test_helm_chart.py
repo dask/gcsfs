@@ -268,6 +268,9 @@ class TestHelmChartRendering:
         [
             (("workload.nodes=2",), "2,2,2,2"),
             (("workload.nodes=4",), "2,2,4,2"),
+            (("workload.nodes=16",), "4,4,4,2"),
+            (("workload.nodes=32",), "4,4,8,2"),
+            (("workload.nodes=64",), "4,8,8,2"),
             (("workload.nodes=1", "workload.ranksPerNode=4"), "2,2,1"),
         ],
     )
@@ -310,6 +313,25 @@ class TestHelmChartRendering:
                     "MODEL_ID": "gs://huggingface-model-weights/Qwen3.5-397B-A17B",
                 },
                 None,
+            ),
+            (
+                "values_qwen3_5_397b_tpu.yaml",
+                ("serviceAccount=bench-ksa",),
+                {
+                    "ACCELERATOR": "tpu",
+                    "TORCHTITAN_MODEL": "qwen3_5_397b",
+                    "TORCHTITAN_FLAVOR": "397B-A17B",
+                    "WORLD_SIZE": "128",
+                    "SEQ_LEN": "4096",
+                    "PER_DEVICE_TRAIN_BATCH_SIZE": "3",
+                    "TENSOR_PARALLEL_SIZE": "1",
+                    "DATA_PARALLEL_SIZE": "128",
+                    "PIPELINE_PARALLEL_SIZE": "1",
+                    "EXPERT_PARALLEL_SIZE": "8",
+                    "TPU_TOPOLOGY_HINT": "4,4,4,2",
+                    "MODEL_ID": "gs://huggingface-model-weights/Qwen3.5-397B-A17B",
+                },
+                "4x4x4",
             ),
         ],
     )
@@ -492,11 +514,6 @@ class TestHelmChartRendering:
                 "workload.optimMomentDtype must be empty",
             ),
             (
-                "tt-tpu",
-                (*TPU_REQUIRED_SETS, "workload.model=qwen3_5_397b"),
-                "workload.model=qwen3_5_397b is only supported when accelerator=gpu",
-            ),
-            (
                 "tt-llama70b",
                 ("workload.model=qwen3_5_397b",),
                 'workload.modelFlavor="70B" is not a qwen3_5_397b flavor',
@@ -505,6 +522,15 @@ class TestHelmChartRendering:
                 "tt-llama70b",
                 ("workload.modelFlavor=397B-A17B_mm",),
                 "is not a llama3_70b flavor",
+            ),
+            (
+                "tt-tpu",
+                (
+                    *TPU_REQUIRED_SETS,
+                    "workload.model=qwen3_5_397b",
+                    "workload.modelFlavor=397B-A17B_mm",
+                ),
+                "is not a qwen3_5_397b flavor on accelerator=tpu",
             ),
             (
                 "tt-tpu",
@@ -584,10 +610,6 @@ class TestLauncherFailFast:
             (
                 {"TORCHTITAN_MODEL": "unknown_model"},
                 "TORCHTITAN_MODEL must be one of",
-            ),
-            (
-                {"ACCELERATOR": "tpu", "TORCHTITAN_MODEL": "qwen3_5_397b"},
-                "TORCHTITAN_MODEL=qwen3_5_397b is only supported when ACCELERATOR=gpu",
             ),
         ],
     )
@@ -678,6 +700,7 @@ class TestLauncherFailFast:
             ("gpu", "llama3_70b", "llama3_70b_gcsfs"),
             ("gpu", "qwen3_5_397b", "qwen3_5_397b_gcsfs"),
             ("tpu", "llama3_70b", "llama3_70b_tpu_gcsfs"),
+            ("tpu", "qwen3_5_397b", "qwen3_5_397b_tpu_gcsfs"),
         ],
     )
     def test_default_torchtitan_config_routing(

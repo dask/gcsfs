@@ -1,9 +1,11 @@
-"""TorchTitan (``google-pytorch/torchtitan`` ``main``) Llama 3.1 70B TPU recipe.
+"""TorchTitan (``google-pytorch/torchtitan`` ``main``) TPU macrobenchmark recipes.
 
-Runs Google's ``torchtitan.experiments.tpu`` ``TPUTrainer`` over TorchTPU
-(launched with ``python -m torchtitan_tpu_train --module torchtitan_tpu_train
---config llama3_70b_tpu_gcsfs``) and delegates shared validation, checkpoint
-metadata inspection, and ``hf.py`` metric formatting to ``torchtitan_common``.
+Runs Google's ``torchtitan.experiments.tpu`` ``TPUTrainer`` and
+``TpuGraphTrainer`` over TorchTPU (launched with
+``python -m torchtitan_tpu_train --module torchtitan_tpu_train --config <recipe>``)
+for Llama 3.1 70B and text-only Qwen3.5-397B-A17B, delegating shared validation,
+checkpoint metadata inspection, and ``hf.py`` metric formatting to
+``torchtitan_common``.
 """
 
 from __future__ import annotations
@@ -46,6 +48,7 @@ from torchtitan.tools.profiler import Profiler
 
 VALID_TRAINING_STRATEGIES = common.VALID_TRAINING_STRATEGIES
 SUPPORTED_FLAVORS = common.SUPPORTED_FLAVORS
+QWEN3_5_SUPPORTED_FLAVORS = ("397B-A17B", "debugmodel_moe")
 _CHECKPOINTER_LOGGER = common.CHECKPOINTER_LOGGER
 _DELETED_MSG = common.DELETED_MSG
 _install_delete_bridge = common.install_delete_bridge
@@ -222,7 +225,7 @@ def _select_loss(
     return CrossEntropyLoss.Config(), override
 
 
-def _llama3_build_base(flavor: str) -> TPUTrainerConfig:
+def _llama3_build_base(flavor: str, _ep_degree: int) -> TPUTrainerConfig:
     return tpu_llama3_70b() if flavor == "70B" else tpu_llama3_debugmodel()
 
 
@@ -236,16 +239,63 @@ def _llama3_prepare_model_spec(
     return model_spec, model_spec.max_context_length
 
 
+def _qwen3_5_build_base(flavor: str, ep_degree: int) -> Any:
+    from torchtitan.experiments.tpu.components import expert_parallel
+    from torchtitan.experiments.tpu.qwen3_5 import config_registry as qwen3_5_registry
+
+    if flavor == "397B-A17B":
+        base = qwen3_5_registry.qwen35_moe_397b_split_tokamax_ep_benchmark()
+    else:
+        # Same Pallas MoE kernels as the 397B recipe (EP needs them).
+        base = qwen3_5_registry.graph_trainer_qwen35_moe_debugmodel_tpu_moe_kernels()
+    if ep_degree > 1 and ep_degree != base.parallelism.expert_parallel_degree:
+        # Upstream's EP recipe pair: turn off the compiled grad norm, then set the
+        # EP transport, token chunks, graph split, and SparseCore libtpu flags.
+        expert_parallel.enable_expert_parallel(base, ep_degree=ep_degree)
+        expert_parallel.tune_expert_parallel(base)
+    return base
+
+
+def _qwen3_5_prepare_model_spec(base: Any, params: common.RunParams) -> tuple[Any, int]:
+    from torchtitan.models.common.rope import RoPE
+
+    if params.attn_backend != "sdpa":
+        raise ValueError(
+            "TPU Qwen3.5 only supports ATTN_BACKEND=sdpa "
+            f"(got {params.attn_backend!r})."
+        )
+    # Preserve base.model_spec instead of rebuilding via model_registry so Pallas
+    # paired grouped matmuls, K-tiled VMEM settings, and _TPU_MOE_CONVERTERS stay
+    # intact. tpu/train.py runs _fit_rope_to_context for training.max_context_length,
+    # but it only shrinks RoPE caches, and XLA clamps positions past the cache.
+    rope_max = min(
+        (
+            rope.max_context_length
+            for _, rope, _, _ in base.model_spec.model.traverse(RoPE.Config)
+        ),
+        default=params.seq_len,
+    )
+    if params.seq_len > rope_max:
+        raise ValueError(
+            f"SEQ_LEN={params.seq_len} exceeds the {params.flavor} RoPE cache "
+            f"({rope_max} positions)."
+        )
+    return base.model_spec, params.seq_len
+
+
 @dataclass(frozen=True, slots=True)
 class _TpuModelSpec:
     supported_flavors: tuple[str, ...]
     """The first flavor is the default."""
     default_training_strategy: str
-    build_base: Callable[[str], Any]
-    """``flavor`` to upstream base config."""
+    build_base: Callable[[str, int], Any]
+    """``(flavor, ep_degree)`` to upstream base config."""
     prepare_model_spec: Callable[[Any, common.RunParams], tuple[Any, int]]
     """``(base, params)`` to ``(model_spec, max_context_length)``."""
     extra_libtpu_flags: dict[str, Any] | None = None
+    clamp_warmup_to_base: bool = False
+    supports_tp_pp: bool = True
+    """False for ``TpuGraphTrainer`` recipes, which support neither TP nor PP."""
 
 
 _TPU_MODEL_SPECS: dict[str, _TpuModelSpec] = {
@@ -255,6 +305,14 @@ _TPU_MODEL_SPECS: dict[str, _TpuModelSpec] = {
         build_base=_llama3_build_base,
         prepare_model_spec=_llama3_prepare_model_spec,
         extra_libtpu_flags=_SCOPED_VMEM_FLAGS,
+    ),
+    "qwen3_5_397b": _TpuModelSpec(
+        supported_flavors=QWEN3_5_SUPPORTED_FLAVORS,
+        default_training_strategy="model_parallel_sharded",
+        build_base=_qwen3_5_build_base,
+        prepare_model_spec=_qwen3_5_prepare_model_spec,
+        clamp_warmup_to_base=True,
+        supports_tp_pp=False,
     ),
 }
 
@@ -271,7 +329,7 @@ def _build_tpu_trainer_config(spec: _TpuModelSpec) -> Any:
             f"(got {params.optim_moment_dtype!r})."
         )
 
-    base = spec.build_base(params.flavor)
+    base = spec.build_base(params.flavor, params.ep_size)
     parallelism = resolve_parallelism(
         **params.parallelism_kwargs(), base=base.parallelism
     )
@@ -279,6 +337,14 @@ def _build_tpu_trainer_config(spec: _TpuModelSpec) -> Any:
         raise ValueError(
             "CONTEXT_PARALLEL_SIZE > 1 is not supported by the TPU recipe: "
             "google-pytorch/torchtitan context-parallel attention is not wired up here."
+        )
+    if not spec.supports_tp_pp and (
+        parallelism.tensor_parallel_degree > 1
+        or parallelism.pipeline_parallel_degree > 1
+    ):
+        raise ValueError(
+            "TENSOR_PARALLEL_SIZE and PIPELINE_PARALLEL_SIZE must be 1 for this "
+            "TPU model: upstream TpuGraphTrainer supports neither TP nor PP."
         )
     model_spec, max_context_length = spec.prepare_model_spec(base, params)
 
@@ -306,9 +372,10 @@ def _build_tpu_trainer_config(spec: _TpuModelSpec) -> Any:
         mixed_precision_param="bfloat16",
         mixed_precision_reduce=params.precision_dtype,
     )
-    lr_scheduler = dataclasses.replace(
-        base.lr_scheduler, warmup_steps=max(1, params.max_steps // 5)
+    warmup_steps = params.warmup_steps(
+        base.lr_scheduler.warmup_steps, clamp_to_base=spec.clamp_warmup_to_base
     )
+    lr_scheduler = dataclasses.replace(base.lr_scheduler, warmup_steps=warmup_steps)
     dataloader = GcsfsTpuGrainDataLoader.Config(
         dataset=build_parquet_dataset(params.dataset_path),
         streaming_shuffle_buffer_size=params.shuffle_buffer_size,
@@ -360,6 +427,11 @@ def llama3_70b_tpu_gcsfs() -> TPUTrainerConfig:
     return _build_tpu_trainer_config(_TPU_MODEL_SPECS["llama3_70b"])
 
 
+def qwen3_5_397b_tpu_gcsfs() -> Any:
+    """Text-only TPU ``Qwen3.5-397B-A17B`` ``TpuGraphTrainer`` recipe over gcsfs."""
+    return _build_tpu_trainer_config(_TPU_MODEL_SPECS["qwen3_5_397b"])
+
+
 class GcsfsTpuGrainDataLoader(GrainDataLoader):
     """``GrainDataLoader`` that reports how long building the dataset graph took."""
 
@@ -382,10 +454,10 @@ def _resolve_load_target(checkpointer: Any, step: int = -1) -> tuple[str | None,
     return checkpointer.initial_load_path, -1
 
 
-class GcsfsTpuTrainer(common.BenchmarkMetricsMixin, tpu_train.TPUTrainer):
-    """``TPUTrainer`` subclass emitting the ``hf.py`` benchmark metric lines."""
+class _TpuTrainerHooksMixin(common.BenchmarkMetricsMixin):
+    """Shared checkpointer and dataloader metric hooks for TPU trainers."""
 
-    def __init__(self, job_config: TPUTrainerConfig) -> None:
+    def __init__(self, job_config: Any) -> None:
         common.install_delete_bridge()
         super().__init__(job_config)
         self._init_benchmark_metrics(
@@ -467,14 +539,29 @@ class GcsfsTpuTrainer(common.BenchmarkMetricsMixin, tpu_train.TPUTrainer):
         return super().batch_generator(self._timed_batches(data_iterable))
 
 
-def start_gcsfs_tpu_trainer(train_config: TPUTrainerConfig) -> None:
-    """Delegate to upstream ``start_trainer`` with ``GcsfsTpuTrainer`` active."""
+class GcsfsTpuTrainer(_TpuTrainerHooksMixin, tpu_train.TPUTrainer):
+    """``TPUTrainer`` subclass emitting the ``hf.py`` benchmark metric lines."""
+
+
+class GcsfsTpuGraphTrainer(_TpuTrainerHooksMixin, tpu_train.TpuGraphTrainer):
+    """``TpuGraphTrainer`` subclass emitting ``hf.py`` metric lines.
+
+    Do not declare a nested ``Config`` class here: ``tpu_train.start_trainer``
+    checks ``isinstance(train_config, TpuGraphTrainer.Config)`` after patching.
+    """
+
+
+def start_gcsfs_tpu_trainer(train_config: Any) -> None:
+    """Delegate to upstream ``start_trainer`` with instrumented TPU trainers."""
     orig_trainer_cls = tpu_train.TPUTrainer
+    orig_graph_trainer_cls = tpu_train.TpuGraphTrainer
     tpu_train.TPUTrainer = GcsfsTpuTrainer
+    tpu_train.TpuGraphTrainer = GcsfsTpuGraphTrainer
     try:
         tpu_train.start_trainer(train_config)
     finally:
         tpu_train.TPUTrainer = orig_trainer_cls
+        tpu_train.TpuGraphTrainer = orig_graph_trainer_cls
 
 
 if __name__ == "__main__":
