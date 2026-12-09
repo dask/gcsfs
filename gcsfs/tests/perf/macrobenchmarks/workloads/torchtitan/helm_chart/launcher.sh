@@ -142,10 +142,15 @@ default_torchtitan_config() {
   case "${accelerator}:${model}" in
     gpu:llama3_70b) echo "llama3_70b_gcsfs" ;;
     gpu:qwen3_5_397b) echo "qwen3_5_397b_gcsfs" ;;
+    gpu:deepseek_v3_671b) echo "deepseek_v3_671b_gcsfs" ;;
     tpu:llama3_70b) echo "llama3_70b_tpu_gcsfs" ;;
     tpu:qwen3_5_397b) echo "qwen3_5_397b_tpu_gcsfs" ;;
+    tpu:deepseek_v3_671b)
+      echo "ERROR: TORCHTITAN_MODEL=deepseek_v3_671b is only supported when ACCELERATOR=gpu." >&2
+      return 1
+      ;;
     *)
-      echo "ERROR: TORCHTITAN_MODEL must be one of llama3_70b, qwen3_5_397b (got '${model}')." >&2
+      echo "ERROR: TORCHTITAN_MODEL must be one of llama3_70b, qwen3_5_397b, deepseek_v3_671b (got '${model}')." >&2
       return 1
       ;;
   esac
@@ -186,7 +191,7 @@ case "${ACCELERATOR}" in
     exit 1
     ;;
 esac
-# Also validates TORCHTITAN_MODEL (exits on unknown models).
+# Also validates TORCHTITAN_MODEL (exits on unknown models or TPU DeepSeek-V3).
 DEFAULT_TORCHTITAN_CONFIG="$(default_torchtitan_config "${ACCELERATOR}" "${TORCHTITAN_MODEL}")"
 if [[ -z "${DATASET_PATH:-}" ]]; then
   echo "ERROR: gcsfs.datasetPath (DATASET_PATH) is required." >&2

@@ -1,0 +1,21 @@
+# DeepSeek-V3 671B preset on 16x 8-GPU nodes (WORLD_SIZE=128).
+# GPU only: this chart scopes DeepSeek-V3 to GPU.
+# Uses BF16 weights + BF16 AdamW (~4.03 TB checkpoint), verified on 16x B200
+# (a4-highgpu-8g) at ~130 GiB allocated per GPU. FP32 (~8.05 TB) runs out of
+# memory on 16 B200 nodes at both EP=32 and EP=8.
+accelerator: gpu
+workload:
+  nodes: 16
+  ranksPerNode: 8
+  model: "deepseek_v3_671b"
+  modelFlavor: "671B"
+  modelId: "gs://huggingface-model-weights/DeepSeek-V3.1-Base"
+  precisionDtype: "bfloat16"
+  trainingStrategy: "model_parallel_sharded"
+  # dp_shard * cp * tp = 32 * 1 * 1 = 32 (divisible by ep=8, edp_shard=4).
+  tensorParallelSize: 1
+  dataParallelSize: 32
+  dpReplicateSize: 1
+  contextParallelSize: 1
+  pipelineParallelSize: 4
+  expertParallelSize: 8
