@@ -221,14 +221,27 @@ def _child_scenario(env, payloads):
         payloads["file"], payloads["fs"], path
     )
 
+    phase[0] = "params"
+    directory = path.rsplit("/", 1)[0]
+    fs.invalidate_cache()
+    fs.find(directory, withdirs=True)
+    fs.invalidate_cache()
+    fs.ls(directory, detail=True)
+
     def decode(value):
         if value is None:
             return None
         features = GcsfsFeatures.deserialize(base64.urlsafe_b64decode(value))
+        params = features.method_params
         return (
             features.method.name,
             features.framework.name,
             features.environment.name,
+            sorted(
+                name
+                for name in GcsfsFeatures.MethodParams.meta.fields
+                if getattr(params, name)
+            ),
         )
 
     return {
@@ -341,12 +354,12 @@ def test_spawned_child_detects_its_own_telemetry(parent_payloads, metadata_serve
 
     records = result["records"]
     phases = {p for p, _, _ in records}
-    assert {"fs", "mapper", "file", "framework_file"} <= phases, phases
+    assert {"fs", "mapper", "file", "framework_file", "params"} <= phases, phases
     for phase, request, decoded in records:
         if phase == "setup":
             continue
         assert decoded is not None, f"{phase}: no {HTTP_HEADER_KEY} on {request}"
-        method, framework, environment = decoded
+        method, framework, environment, params = decoded
         assert method != "GCSFS_METHOD_UNSPECIFIED", (phase, request, decoded)
         assert environment == "GCSFS_ENVIRONMENT_GKE", (phase, request, decoded)
         assert framework not in (
@@ -360,8 +373,19 @@ def test_spawned_child_detects_its_own_telemetry(parent_payloads, metadata_serve
         )
         assert framework == expected_framework, (phase, request, decoded)
 
+        # Only the child's own flags are reported: none outside the "params" phase,
+        # so nothing the parent passed when it opened or pickled leaks in.
+        expected_params = {
+            "GCSFS_METHOD_FIND": ["withdirs"],
+            "GCSFS_METHOD_LS": ["detail"],
+        }
+        expected = expected_params.get(method, []) if phase == "params" else []
+        assert params == expected, (phase, request, decoded)
+
     file_methods = {d[0] for p, _, d in records if p == "file"}
     assert file_methods == {"GCSFS_METHOD_FILE_READ"}, file_methods
+    params_methods = {d[0] for p, _, d in records if p == "params"}
+    assert {"GCSFS_METHOD_FIND", "GCSFS_METHOD_LS"} <= params_methods, params_methods
 
     # Exactly one metadata server probe for the whole child process.
     assert metadata_server.hits == [
