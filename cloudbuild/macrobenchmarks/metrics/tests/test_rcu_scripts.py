@@ -896,13 +896,55 @@ def test_workload_releases_enable_rcu_rapid_write_only_for_rcu_z(
 
 
 @pytest.mark.parametrize(
-    ("listing", "failures"),
-    [("model.ckpt\tRAPID", []), ("model.ckpt\tSTANDARD", ["run-workload"])],
+    ("listing", "failures", "expected_stdout"),
+    [
+        pytest.param(
+            "model.ckpt\tRAPID\t2026-12-08T04:36:13+0000\t2026-12-08T04:36:13+0000",
+            [],
+            "1 RAPID, 0 transitioned to STANDARD",
+            id="rapid-object-passes",
+        ),
+        pytest.param(
+            (
+                "model.ckpt\tRAPID\t2026-12-08T04:36:13+0000\t2026-12-08T04:36:13+0000\n"
+                ".validate_storage_marker\tSTANDARD\t2026-12-08T03:32:58+0000\t2026-12-08T04:33:12+0000"
+            ),
+            [],
+            "1 RAPID, 1 transitioned to STANDARD",
+            id="rapid-and-transitioned-standard-pass",
+        ),
+        pytest.param(
+            "model.ckpt\tSTANDARD\t2026-12-08T04:36:13+0000\t2026-12-08T04:36:13+0000",
+            ["run-workload"],
+            None,
+            id="direct-standard-equal-timestamps-fails",
+        ),
+        pytest.param(
+            "model.ckpt\tSTANDARD",
+            ["run-workload"],
+            None,
+            id="standard-missing-timestamps-fails",
+        ),
+        pytest.param(
+            "model.ckpt\tSTANDARD\t\t2026-12-08T04:33:12+0000",
+            ["run-workload"],
+            None,
+            id="standard-missing-creation-time-fails",
+        ),
+        pytest.param(
+            "model.ckpt\tNEARLINE\t2026-12-08T03:32:58+0000\t2026-12-08T04:33:12+0000",
+            ["run-workload"],
+            None,
+            id="non-standard-class-later-update-fails",
+        ),
+    ],
 )
-def test_run_workload_checks_z_checkpoint_saves_are_rapid(env, listing, failures):
+def test_run_workload_checks_z_checkpoint_saves_were_written_as_rapid(
+    env, listing, failures, expected_stdout
+):
     _add_build_vars(env, RUN_DATASET_PATH="gs://dataset-bucket/")
 
-    _, calls = _run_step(
+    proc, calls = _run_step(
         "run-workload",
         env,
         _BUCKET_TYPE="standard_rcu_z",
@@ -911,12 +953,54 @@ def test_run_workload_checks_z_checkpoint_saves_are_rapid(env, listing, failures
     )
 
     assert _failures(env) == failures
-    listings = _calls(calls, "gcloud storage objects list")
-    assert listings
-    assert all(
-        c.startswith("gcloud storage objects list gs://ckpt-bucket/checkpoints/** ")
-        for c in listings
+    if expected_stdout is not None:
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        assert expected_stdout in proc.stdout
+    else:
+        assert proc.returncode != 0
+    (listing_call,) = _calls(calls, "gcloud storage objects list")
+    assert listing_call == (
+        "gcloud storage objects list gs://ckpt-bucket/checkpoints/** "
+        "--format=value(name,storage_class,creation_time,storage_class_update_time)"
     )
+
+
+def test_run_workload_skips_z_checkpoint_check_when_no_objects_exist(env):
+    _add_build_vars(env, RUN_DATASET_PATH="gs://dataset-bucket/")
+
+    proc, calls = _run_step(
+        "run-workload",
+        env,
+        _BUCKET_TYPE="standard_rcu_z",
+        _SEED_CHECKPOINT="false",
+        STUB_LIST="",
+    )
+
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert _failures(env) == []
+    assert "skipping RAPID save check" in proc.stdout
+    (listing_call,) = _calls(calls, "gcloud storage objects list")
+    assert listing_call == (
+        "gcloud storage objects list gs://ckpt-bucket/checkpoints/** "
+        "--format=value(name,storage_class,creation_time,storage_class_update_time)"
+    )
+
+
+def test_run_workload_fails_when_z_checkpoint_listing_errors(env):
+    _add_build_vars(env, RUN_DATASET_PATH="gs://dataset-bucket/")
+
+    proc, calls = _run_step(
+        "run-workload",
+        env,
+        _BUCKET_TYPE="standard_rcu_z",
+        _SEED_CHECKPOINT="false",
+        STUB_FAIL="storage objects list",
+    )
+
+    assert proc.returncode != 0
+    # The ERR trap also runs in the $(...) subshell; check-failure dedupes the ledger.
+    assert set(_failures(env)) == {"run-workload"}
+    assert len(_calls(calls, "gcloud storage objects list")) == 1
 
 
 @pytest.mark.parametrize("step", ["seed-checkpoint", "run-workload"])
