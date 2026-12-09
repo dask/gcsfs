@@ -998,9 +998,29 @@ def test_run_workload_fails_when_z_checkpoint_listing_errors(env):
     )
 
     assert proc.returncode != 0
-    # The ERR trap also runs in the $(...) subshell; check-failure dedupes the ledger.
-    assert set(_failures(env)) == {"run-workload"}
+    assert _failures(env) == ["run-workload"]
     assert len(_calls(calls, "gcloud storage objects list")) == 1
+
+
+def test_verify_written_as_rapid_fails_on_gcloud_error_without_errexit(env):
+    helper_env = {**env, "STUB_FAIL": "storage objects list"}
+    proc = subprocess.run(
+        [
+            "bash",
+            "-c",
+            (
+                "source cloudbuild/macrobenchmarks/scripts/lib.sh "
+                '&& verify_written_as_rapid "gs://ckpt-bucket/checkpoints/"'
+            ),
+        ],
+        cwd=REPO,
+        env=helper_env,
+        capture_output=True,
+        text=True,
+    )
+
+    assert proc.returncode != 0
+    assert "skipping RAPID save check" not in proc.stdout
 
 
 @pytest.mark.parametrize("step", ["seed-checkpoint", "run-workload"])

@@ -205,8 +205,10 @@ verify_storage_class() {
 # Direct STANDARD writes have equal timestamps and fail.
 verify_written_as_rapid() {
   local path="$1" listing
-  listing=$(gcloud storage objects list "${path}**" \
-    --format="value(name,storage_class,creation_time,storage_class_update_time)")
+  if ! listing=$(gcloud storage objects list "${path}**" \
+    --format="value(name,storage_class,creation_time,storage_class_update_time)"); then
+    return 1
+  fi
   if [ -z "$listing" ]; then
     echo "No objects at $path; skipping RAPID save check."
     return 0
