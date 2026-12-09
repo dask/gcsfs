@@ -1,5 +1,6 @@
 import asyncio
 import gc
+import inspect
 import os
 import signal
 import subprocess
@@ -411,6 +412,13 @@ def test_cached_filesystem_with_grpc_survives_popen_preexec_fn():
     assert proc.returncode == 0 and "SCENARIO_OK" in output, output
 
 
+def _closes_over(fn, obj):
+    """Whether `fn` is a plain function holding `obj` in its closure."""
+    return inspect.isfunction(fn) and any(
+        cell.cell_contents is obj for cell in fn.__closure__ or ()
+    )
+
+
 def test_bind_gcs_sync_methods_ignores_mocked_class_methods():
     """Mocks patched onto the class must not be bound to the instance.
 
@@ -424,20 +432,21 @@ def test_bind_gcs_sync_methods_ignores_mocked_class_methods():
         assert fs.ls("bucket/path") == ["x"]
         mocked.assert_called_once_with("bucket/path")
     # Real telemetry wrappers are still bound per instance.
-    assert fs.__dict__["walk"].__self__ is fs
+    assert _closes_over(fs.__dict__["walk"], fs)
 
 
 def test_cached_only_filesystem_is_freed_by_gc_not_cache_clear():
     """Sync methods are bound per instance, as fsspec's mirror_sync_methods does.
 
-    The bound methods keep the instance in a reference cycle, so clearing
-    ``cls._cache`` (as fsspec does in a forked child) does not tear it down
-    immediately; only the cyclic garbage collector frees it.
+    The per-instance functions close over the instance, which keeps it in a
+    reference cycle, so clearing ``cls._cache`` (as fsspec does in a forked
+    child) does not tear it down immediately; only the cyclic garbage
+    collector frees it.
     """
     core.GCSFileSystem.clear_instance_cache()
     fs = core.GCSFileSystem(token="anon")
-    assert fs.__dict__["ls"].__self__ is fs
-    assert fs.__dict__["walk"].__self__ is fs
+    assert _closes_over(fs.__dict__["ls"], fs)
+    assert _closes_over(fs.__dict__["walk"], fs)
     fs_ref = weakref.ref(fs)
     del fs
 
