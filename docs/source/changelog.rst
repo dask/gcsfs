@@ -115,10 +115,10 @@ Unreleased
   Storage Control RPCs / Rapid and Rapid Cache Ultra stream opens), recording
   only:
 
-  - the outermost recognized calling framework (19 libraries: ``pandas``,
+  - the outermost recognized calling framework (20 libraries: ``pandas``,
     ``polars``, ``dask``, ``ray``, ``spark``, ``pyarrow``, ``duckdb``,
-    ``xarray``, ``fastparquet``, ``torch``, ``torchdata``, ``lightning``,
-    ``datasets``, ``transformers``, ``orbax``, ``tensorstore``,
+    ``xarray``, ``zarr``, ``fastparquet``, ``torch``, ``torchdata``,
+    ``lightning``, ``datasets``, ``transformers``, ``orbax``, ``tensorstore``,
     ``tensorflow``, ``jax``, and the Agent Development Kit ``google.adk`` as
     ``adk``; other ``google`` packages such as ``google-auth`` and
     ``google-cloud-storage`` are not reported as a framework),
