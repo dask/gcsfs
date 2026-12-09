@@ -161,6 +161,10 @@ delete_bucket_variants "${WORKERS_ZONAL}" "gcsfs-test-standard-for-zonal-${SHORT
 delete_bucket_variants "${WORKERS_ZONAL_CORE}" "gcsfs-test-zonal-core-${SHORT_BUILD_ID}"
 delete_bucket_variants "${WORKERS_HNS}" "gcsfs-test-hns-req-pay-${SHORT_BUILD_ID}" --billing-project="${PROJECT_ID}"
 delete_bucket_variants "${WORKERS_STANDARD}" "gcsfs-test-standard-req-pay-${SHORT_BUILD_ID}" --billing-project="${PROJECT_ID}"
+for adk_bucket in standard hns zonal; do
+    delete_bucket "gs://gcsfs-test-adk-${adk_bucket}-${SHORT_BUILD_ID}" &
+    BACKGROUND_PIDS+=("$!")
+done
 delete_rcu_bucket_variants "${WORKERS_RCU}" "gcsfs-test-rcu-${SHORT_BUILD_ID}" "${ZONE}"
 delete_rcu_bucket_variants "${WORKERS_HNS_RCU}" "gcsfs-test-hns-rcu-${SHORT_BUILD_ID}" "${ZONE}"
 if [[ -n "${RCU_CROSS_ZONE:-}" ]]; then

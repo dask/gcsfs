@@ -238,6 +238,48 @@ case "$TEST_SUITE" in
       --deselect gcsfs/tests/test_hns.py::TestExtendedGcsFileSystemHnsRequesterPays::test_hns_mkdir_fails_without_quota_project \
       --deselect gcsfs/tests/test_hns.py::TestExtendedGcsFileSystemHnsRequesterPays::test_hns_bucket_type_detection_with_req_pays || STATUS=$?
     ;;
+
+  "adk")
+    # ADK's FsspecArtifactService end-to-end tests against this gcsfs. ADK's
+    # environment is built the way ADK's GitHub CI builds it, then this gcsfs
+    # replaces the one it resolved. ADK_REF picks the adk-python branch, tag or commit.
+    GCSFS_DIR="$(pwd)"
+    ADK_DIR="${HOME}/adk-python"
+    pip install --quiet "uv>=0.13.4"
+    UV="$(command -v uv)"
+    deactivate
+    if [[ "${INSTALL_GCSFS_FROM_PYPI:-false}" == "true" ]]; then
+      GCSFS_SPEC="gcsfs"
+    else
+      GCSFS_SPEC="-e ${GCSFS_DIR}"
+    fi
+    {
+      git init --quiet "${ADK_DIR}" &&
+        git -C "${ADK_DIR}" fetch --quiet --depth 1 https://github.com/google/adk-python.git "${ADK_REF:-main}" &&
+        git -C "${ADK_DIR}" checkout --quiet FETCH_HEAD &&
+        echo "adk-python commit: $(git -C "${ADK_DIR}" rev-parse HEAD)" &&
+        cd "${ADK_DIR}" &&
+        "${UV}" sync --quiet --extra test --no-install-package lancedb &&
+        # --no-config skips ADK's 7-day exclude-newer, so new gcsfs dependencies install.
+        # shellcheck disable=SC2086 # GCSFS_SPEC may be "-e <dir>".
+        "${UV}" pip install --no-config --quiet --python .venv/bin/python ${GCSFS_SPEC} &&
+        if [[ "${INSTALL_FSSPEC_HEAD:-false}" == "true" ]]; then
+          "${UV}" pip install --no-config --quiet --python .venv/bin/python --reinstall git+https://github.com/fsspec/filesystem_spec.git
+        fi
+    } || { echo "--- adk: environment setup failed ---"; exit 1; }
+    source .venv/bin/activate
+    python -c 'import fsspec, gcsfs; print("fsspec", fsspec.__version__, "gcsfs", gcsfs.__version__)'
+
+    # The emulator override above would point google-cloud-storage (used by
+    # GcsArtifactService) at anonymous credentials. These tests need real ones.
+    unset STORAGE_EMULATOR_HOST
+    export ADK_FSSPEC_GCS_REQUIRED=1
+    export ADK_FSSPEC_GCS_URI="gs://gcsfs-test-adk-standard-${SHORT_BUILD_ID}"
+    export ADK_FSSPEC_GCS_HNS_URI="gs://gcsfs-test-adk-hns-${SHORT_BUILD_ID}"
+    export ADK_FSSPEC_GCS_RAPID_URI="gs://gcsfs-test-adk-zonal-${SHORT_BUILD_ID}"
+    raise_fd_limit
+    run_pytest "${ARGS[@]}" tests/integration/integrations/fsspec_artifacts/ || STATUS=$?
+    ;;
 esac
 
 # Pytest's final "=== N passed, M skipped in Xs ===" line, so the step log still shows the counts.
