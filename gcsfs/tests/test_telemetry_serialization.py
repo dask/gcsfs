@@ -159,6 +159,7 @@ def _child_scenario(env, payloads):
     os.environ.update(env)
 
     import aiohttp
+    import multidict
 
     from gcsfs.telemetry.features_proto import GcsfsFeatures
 
@@ -176,8 +177,10 @@ def _child_scenario(env, payloads):
 
     async def recording_request(self, method, str_or_url, *args, **kwargs):
         if urlparse(str(str_or_url)).netloc == gcs_netloc:
-            headers = kwargs.get("headers") or {}
-            value = next((v for k, v in headers.items() if k.lower() == header_key), "")
+            # CIMultiDict accepts any header form aiohttp does (mapping or pairs)
+            # and looks names up case-insensitively.
+            headers = multidict.CIMultiDict(kwargs.get("headers") or {})
+            value = headers.get(header_key, "")
             records.append((phase[0], f"{method} {str_or_url}", value or None))
         return await original_request(self, method, str_or_url, *args, **kwargs)
 
@@ -317,6 +320,8 @@ def test_pickled_objects_carry_no_telemetry_state(parent_payloads):
     for name in ("fs", "file", "mapper"):
         strings = _pickled_strings(parent_payloads[name])
         assert strings, name
+        # Paths contain the configured bucket name, which could contain a forbidden word.
+        strings = {s for s in strings if TEST_BUCKET not in s}
         assert not strings & forbidden_tokens, (name, strings & forbidden_tokens)
         leaked = [s for s in strings if any(p in s.lower() for p in forbidden_parts)]
         assert not leaked, (name, leaked)
