@@ -645,6 +645,16 @@ def mirror_gcs_methods(obj: type) -> None:
             _name_as_attribute(wrapped_sync, obj, sync_name)
             setattr(obj, sync_name, wrapped_sync)
 
+    # Sync wrappers a class body creates explicitly (e.g. `_sync_x = _gcs_sync_wrapper(_x)`) still
+    # carry the coroutine's name, which resolves to the coroutine method when pickled.
+    for name, attr in list(obj.__dict__.items()):
+        if (
+            inspect.isfunction(attr)
+            and getattr(attr, "_is_gcs_sync_wrapped", False) is True
+            and getattr(obj, attr.__name__, None) is not attr
+        ):
+            _name_as_attribute(attr, obj, name)
+
 
 def _instance_sync_method(fs: Any, method: Callable) -> Callable:
     """Return `method` bound to `fs` as a plain function closing over `fs`.
@@ -658,18 +668,9 @@ def _instance_sync_method(fs: Any, method: Callable) -> Callable:
     def sync_method(*args, **kwargs):
         return method(fs, *args, **kwargs)
 
-    functools.update_wrapper(sync_method, method)
-    # Report the signature without `self`, as a bound method would; Ray binds arguments to it.
-    try:
-        sig = inspect.signature(method)
-    except (TypeError, ValueError):
-        return sync_method
-    params = list(sig.parameters.values())
-    if params and params[0].kind in (
-        params[0].POSITIONAL_ONLY,
-        params[0].POSITIONAL_OR_KEYWORD,
-    ):
-        sync_method.__signature__ = sig.replace(parameters=params[1:])
+    # Wrap the bound method: inspect.signature then reports the signature without `self`, as
+    # for a bound method (Ray binds arguments to it), and computes it only when asked.
+    functools.update_wrapper(sync_method, types.MethodType(method, fs))
     return sync_method
 
 

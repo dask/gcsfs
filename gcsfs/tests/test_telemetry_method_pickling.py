@@ -13,6 +13,7 @@ import base64
 import inspect
 import multiprocessing
 import pickle
+import types
 import uuid
 from urllib.parse import urlparse
 
@@ -33,14 +34,23 @@ def _path():
     return f"{TEST_BUCKET}/pickle-methods-{uuid.uuid4().hex}/obj.bin"
 
 
-def _wrapped_method_names(cls):
-    """Sync mirrors plus tracked (sync or async) methods, excluding properties."""
-    tracked = {
+def _function_names(cls):
+    """Names of all plain-function attributes of `cls` (own and inherited)."""
+    return [
         name
-        for name in _TRACKED_METHODS
+        for name in dir(cls)
         if inspect.isfunction(inspect.getattr_static(cls, name, None))
-    }
-    return sorted(set(cls._gcs_sync_method_names) | tracked)
+    ]
+
+
+def _class_bound_sync_wrappers(cls):
+    """Sync wrappers left as ordinary methods (not stored per instance), e.g. `open`."""
+    return [
+        name
+        for name in _function_names(cls)
+        if getattr(getattr(cls, name), "_is_gcs_sync_wrapped", False) is True
+        and name not in cls._gcs_sync_method_names
+    ]
 
 
 @pytest.fixture
@@ -70,11 +80,11 @@ def _methods(headers):
 
 @pytest.mark.parametrize("cls", CLASSES)
 def test_unbound_methods_pickle_by_reference(cls):
-    names = _wrapped_method_names(cls)
-    assert {"cat_file", "exists", "open", "open_async"} <= set(names)
+    names = _function_names(cls)
+    assert {"cat_file", "exists", "open", "open_async", "_cat"} <= set(names)
+    assert set(_TRACKED_METHODS) & set(names)
     for name in names:
         method = getattr(cls, name)
-        assert method.__name__ == name
         assert pickle.loads(pickle.dumps(method)) is method, name
 
 
@@ -90,6 +100,33 @@ def test_stdlib_pickle_of_bound_sync_method_fails_loudly(cls):
         # Never a silent swap to the coroutine method `_<name>`.
         with pytest.raises(pickle.PicklingError):
             pickle.dumps(method)
+
+
+@pytest.mark.parametrize("cls", CLASSES)
+def test_stdlib_pickle_of_class_bound_sync_wrapper_stays_sync(cls):
+    # Ordinary bound methods pickle as getattr(fs, __name__), so they come back as the
+    # same sync method rather than the coroutine they wrap.
+    fs = cls(token="anon", skip_instance_cache=True)
+    names = _class_bound_sync_wrappers(cls)
+    assert "open" in names
+    if cls is ExtendedGcsFileSystem:
+        assert {
+            "_sync_lookup_bucket_layout",
+            "sync_process_limits_to_offset_and_length",
+        } <= set(names)
+    for name in names:
+        method = pickle.loads(pickle.dumps(getattr(fs, name)))
+        assert method.__name__ == name
+        assert not inspect.iscoroutinefunction(method), name
+        assert method.__func__ is getattr(cls, name)
+
+
+@pytest.mark.parametrize("cls", CLASSES)
+def test_instance_sync_method_signatures_match_bound_methods(cls):
+    fs = cls(token="anon", skip_instance_cache=True)
+    for name in sorted(cls._gcs_sync_method_names):
+        bound = types.MethodType(getattr(cls, name), fs)
+        assert inspect.signature(getattr(fs, name)) == inspect.signature(bound), name
 
 
 def test_pickled_methods_do_io(gcs):
@@ -114,7 +151,7 @@ def test_spawn_process_target_bound_method_fails_at_start(gcs):
         with pytest.raises(pickle.PicklingError):
             proc.start()
     finally:
-        if proc._popen is not None:
+        if proc.pid is not None:
             proc.join(timeout=60)
             if proc.is_alive():
                 proc.kill()
