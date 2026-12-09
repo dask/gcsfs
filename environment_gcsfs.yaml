@@ -5,6 +5,7 @@ dependencies:
   - python
   - aiohttp
   - python-build
+  - cloudpickle
   - crcmod
   - decorator
   - google-api-core
