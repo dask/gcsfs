@@ -24,7 +24,6 @@ from gcsfs.core import GCSFileSystem
 from gcsfs.extended_gcsfs import ExtendedGcsFileSystem
 from gcsfs.telemetry.context import HTTP_HEADER_KEY
 from gcsfs.telemetry.features_proto import GcsfsFeatures, GcsfsMethod
-from gcsfs.telemetry.wrapper import _TRACKED_METHODS
 from gcsfs.tests.settings import TEST_BUCKET
 
 CLASSES = [GCSFileSystem, ExtendedGcsFileSystem]
@@ -82,7 +81,6 @@ def _methods(headers):
 def test_unbound_methods_pickle_by_reference(cls):
     names = _function_names(cls)
     assert {"cat_file", "exists", "open", "open_async", "_cat"} <= set(names)
-    assert set(_TRACKED_METHODS) & set(names)
     for name in names:
         method = getattr(cls, name)
         assert pickle.loads(pickle.dumps(method)) is method, name

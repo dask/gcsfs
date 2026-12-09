@@ -646,12 +646,12 @@ def mirror_gcs_methods(obj: type) -> None:
             setattr(obj, sync_name, wrapped_sync)
 
     # Sync wrappers a class body creates explicitly (e.g. `_sync_x = _gcs_sync_wrapper(_x)`) still
-    # carry the coroutine's name, which resolves to the coroutine method when pickled.
+    # carry the coroutine's name, which resolves to the coroutine method when pickled. Renaming is
+    # a no-op for wrappers named above.
     for name, attr in list(obj.__dict__.items()):
         if (
             inspect.isfunction(attr)
             and getattr(attr, "_is_gcs_sync_wrapped", False) is True
-            and getattr(obj, attr.__name__, None) is not attr
         ):
             _name_as_attribute(attr, obj, name)
 
