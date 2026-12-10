@@ -11,6 +11,7 @@ gcsfs before the telemetry wrappers.
 from __future__ import annotations
 
 import base64
+import functools
 import inspect
 import json
 import multiprocessing
@@ -34,9 +35,15 @@ from google.cloud.storage.asyncio.async_multi_range_downloader import (
 
 from gcsfs.core import GCSFile, GCSFileSystem
 from gcsfs.extended_gcsfs import ExtendedGcsFileSystem
-from gcsfs.telemetry.context import GRPC_METADATA_KEY
-from gcsfs.telemetry.features_proto import GcsfsFeatures, GcsfsMethod
+from gcsfs.telemetry.context import (
+    GRPC_METADATA_KEY,
+    Dimension,
+    reset_telemetry_context,
+    set_telemetry_context,
+)
+from gcsfs.telemetry.features_proto import GcsfsFeatures, GcsfsFramework, GcsfsMethod
 from gcsfs.telemetry.grpc import ControlPlaneTelemetryInterceptor
+from gcsfs.telemetry.wrapper import wrap_file_methods
 from gcsfs.tests.settings import TEST_BUCKET
 from gcsfs.zonal_file import ZonalFile
 
@@ -45,6 +52,24 @@ CLASSES = [GCSFileSystem, ExtendedGcsFileSystem]
 
 class _UserFile(GCSFile):
     """A user subclass that overrides nothing."""
+
+
+def _alias_init(self, *args, **kwargs):
+    GCSFile.__init__(self, *args, **kwargs)
+
+
+def _alias_path(self):
+    return self.path
+
+
+class _AliasFile(GCSFile):
+    """Methods assigned from functions defined elsewhere, then wrapped as ZonalFile is."""
+
+    __init__ = _alias_init
+    alias_path = _alias_path
+
+
+wrap_file_methods(_AliasFile)
 
 
 def _path():
@@ -198,7 +223,7 @@ def test_instance_sync_method_signatures_match_bound_methods(cls):
         assert inspect.signature(getattr(fs, name)) == inspect.signature(bound), name
 
 
-@pytest.mark.parametrize("cls", [GCSFile, ZonalFile, _UserFile])
+@pytest.mark.parametrize("cls", [GCSFile, ZonalFile, _UserFile, _AliasFile])
 def test_unbound_file_methods_pickle_by_reference(cls):
     names = _function_names(cls)
     assert {"__init__", "flush", "read", "_fetch_range"} <= set(names)
@@ -211,6 +236,7 @@ def test_unbound_file_methods_pickle_by_reference(cls):
 def test_instance_walk_is_a_generator_function(cls):
     fs = cls(token="anon", skip_instance_cache=True)
     assert inspect.isgeneratorfunction(fs.walk)
+    assert inspect.isgeneratorfunction(cls.walk)
     bound = types.MethodType(cls.walk, fs)
     assert inspect.signature(fs.walk) == inspect.signature(bound)
 
@@ -236,22 +262,25 @@ import gcsfs
 fs = gcsfs.GCSFileSystem(**json.loads(os.environ["GCSFS_TEST_STORAGE_OPTIONS"]))
 walk = fs.walk(os.environ["GCSFS_TEST_WALK_ROOT"])
 next(walk)
-if os.environ.get("GCSFS_TEST_KEEP_ON_HOLDER"):
-    walk_holder.keep = walk
+holder = {"early_module": walk_holder, "stdlib_module": os}.get(
+    os.environ.get("GCSFS_TEST_HOLDER")
+)
+if holder is not None:
+    holder.keep_walk = walk
     del walk
 """
 
 
-@pytest.mark.parametrize("form", ["script", "command", "early_module"])
+@pytest.mark.parametrize("form", ["script", "command", "early_module", "stdlib_module"])
 def test_partly_consumed_walk_does_not_hang_exit(gcs, tmp_path, form):
     # The generator is closed during interpreter finalization. A `__main__` without
-    # functions (or `python -c`), or a module imported before gcsfs, keeps it alive
-    # until then.
+    # functions (or `python -c`), a module imported before gcsfs, or a stdlib module
+    # keeps it alive until then. Exit must be prompt and quiet.
     try:
         options = json.dumps(gcs.storage_options)
     except TypeError:
         pytest.skip("storage options are not JSON serializable")
-    (tmp_path / "walk_holder.py").write_text("keep = None\n")
+    (tmp_path / "walk_holder.py").write_text("keep_walk = None\n")
     env = dict(
         os.environ,
         GCSFS_TEST_STORAGE_OPTIONS=options,
@@ -260,10 +289,10 @@ def test_partly_consumed_walk_does_not_hang_exit(gcs, tmp_path, form):
             p for p in (str(tmp_path), os.environ.get("PYTHONPATH")) if p
         ),
     )
-    if form == "early_module":
-        env["GCSFS_TEST_KEEP_ON_HOLDER"] = "1"
+    if form.endswith("_module"):
+        env["GCSFS_TEST_HOLDER"] = form
     code = textwrap.dedent(_WALK_AT_EXIT)
-    if form in ("script", "early_module"):
+    if form != "command":
         script = tmp_path / "walk_at_exit.py"
         script.write_text(code)
         cmd = [sys.executable, str(script)]
@@ -274,6 +303,91 @@ def test_partly_consumed_walk_does_not_hang_exit(gcs, tmp_path, form):
     except subprocess.TimeoutExpired:
         pytest.fail("process with a partly consumed fs.walk() did not exit")
     assert proc.returncode == 0, proc.stderr.decode()
+    assert b"Exception ignored" not in proc.stderr, proc.stderr.decode()
+
+
+def test_walk_close_during_finalization_does_not_use_the_loop(gcs, monkeypatch):
+    from gcsfs.telemetry import wrapper
+
+    calls = []
+    run_sync = wrapper._run_sync
+
+    def recording_run_sync(loop, func, *args, **kwargs):
+        calls.append(getattr(func, "__name__", ""))
+        return run_sync(loop, func, *args, **kwargs)
+
+    monkeypatch.setattr(wrapper, "_run_sync", recording_run_sync)
+    walk = gcs.walk(f"{TEST_BUCKET}/nested")
+    next(walk)
+    monkeypatch.setattr(sys, "is_finalizing", lambda: True)
+    walk.close()
+    monkeypatch.undo()
+    assert calls == ["__anext__"]
+
+
+def test_walk_close_ignores_aclose_errors(gcs, monkeypatch):
+    from gcsfs.telemetry import wrapper
+
+    run_sync = wrapper._run_sync
+    attempted = []
+
+    def failing_aclose(loop, func, *args, **kwargs):
+        if getattr(func, "__name__", "") == "aclose":
+            attempted.append(func)
+            raise RuntimeError("loop is gone")
+        return run_sync(loop, func, *args, **kwargs)
+
+    monkeypatch.setattr(wrapper, "_run_sync", failing_aclose)
+    walk = gcs.walk(f"{TEST_BUCKET}/nested")
+    next(walk)
+    walk.close()
+    assert len(attempted) == 1
+    # Close the inner generator for real, so it is not left for the GC.
+    run_sync(gcs.loop, attempted[0])
+
+
+@pytest.mark.parametrize("call", ["instance", "class"])
+def test_walk_captures_telemetry_when_iteration_starts(gcs, feature_records, call):
+    root = f"{TEST_BUCKET}/nested"
+    walk = gcs.walk if call == "instance" else functools.partial(type(gcs).walk, gcs)
+
+    def features():
+        decoded = [
+            GcsfsFeatures.deserialize(base64.urlsafe_b64decode(value))
+            for _, value in feature_records
+        ]
+        return {(d.method, d.framework) for d in decoded}
+
+    gcs.invalidate_cache()
+    token = set_telemetry_context(
+        {Dimension.FRAMEWORK.value: "jax", Dimension.METHOD.value: "find"}
+    )
+    try:
+        created = walk(root)
+        started = walk(root)
+        next(started)
+    finally:
+        reset_telemetry_context(token)
+
+    # Started inside the context: its first step reported FIND/JAX, and so do the rest.
+    started_records = list(feature_records)
+    feature_records.clear()
+    gcs.invalidate_cache()
+    list(started)
+    started_records += feature_records
+    assert started_records
+    feature_records[:] = started_records
+    assert features() == {
+        (GcsfsMethod.GCSFS_METHOD_FIND, GcsfsFramework.GCSFS_FRAMEWORK_JAX)
+    }
+
+    # Created inside the context but first iterated outside it: reports WALK.
+    gcs.invalidate_cache()
+    feature_records.clear()
+    list(created)
+    assert features() == {
+        (GcsfsMethod.GCSFS_METHOD_WALK, GcsfsFramework.GCSFS_FRAMEWORK_UNSPECIFIED)
+    }
 
 
 def test_walk_close_tolerates_cleared_module_globals(gcs, monkeypatch):

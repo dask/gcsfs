@@ -20,9 +20,9 @@ Overview of the 6 Execution Flows
 
 2. Synchronous FileSystem Generator (e.g. `for x in fs.walk(...)`):
    [Caller Thread]
-     fs.walk() -> _gcs_sync_wrapper (gen_wrapper)
+     fs.walk() -> _gcs_sync_wrapper (gen_wrapper, a generator function)
        -> collect_tokens_map(call_scoped_only=True): captures call-scoped tokens ONCE
-          when `fs.walk()` is called and returns an inner generator
+          when iteration starts (first `next()`), as for any Python generator
        -> per yielded step: _run_sync() advances the async generator on the loop thread
           with those captured tokens, resetting ContextVar before yielding so it never
           leaks into the caller's `for` loop body
@@ -366,6 +366,22 @@ def _snapshot_generator_tokens(
     }
 
 
+def _close_async_gen_without_loop(agen) -> None:
+    """Close `agen` without an event loop, as far as it runs without awaiting.
+
+    Used for generators collected during interpreter finalization, when the fsspec IO
+    loop can no longer run `aclose()`. Closing them here keeps asyncio's finalizer hook,
+    which fails at that point, from reporting them.
+    """
+    closer = agen.aclose()
+    try:
+        closer.send(None)
+    except Exception:
+        pass
+    finally:
+        closer.close()
+
+
 def _gcs_async_wrapper(
     func: Callable,
     super_cls: type | None = None,
@@ -385,6 +401,8 @@ def _gcs_async_wrapper(
     )
 
     if inspect.isasyncgenfunction(func):
+        # Module globals can be None when a generator is closed late in finalization.
+        close_without_loop = _close_async_gen_without_loop
 
         @functools.wraps(func)
         async def gen_wrapper(*args, **kwargs):
@@ -405,8 +423,14 @@ def _gcs_async_wrapper(
                             return
                     yield item
             finally:
-                with _telemetry_context(tokens_map):
-                    await gen.aclose()
+                # An unfinished generator collected during interpreter finalization
+                # cannot await `aclose()` on the loop.
+                sys_mod = sys
+                if sys_mod is not None and not sys_mod.is_finalizing():
+                    with _telemetry_context(tokens_map):
+                        await gen.aclose()
+                else:
+                    close_without_loop(gen)
 
         gen_wrapper._is_gcs_async_wrapped = True
         return gen_wrapper
@@ -453,6 +477,11 @@ def _gcs_sync_wrapper(
 
     if inspect.isasyncgenfunction(func):
 
+        # Module globals can be None when a generator is closed late in finalization.
+        close_without_loop = _close_async_gen_without_loop
+
+        # A generator function, like fsspec's `async_gen_wrapper`: telemetry is captured
+        # when iteration starts, not when the generator is created.
         @functools.wraps(func)
         def gen_wrapper(*args, **kwargs):
             self, actual_func, pass_args = _resolve_target_method(func, args)
@@ -462,32 +491,29 @@ def _gcs_sync_wrapper(
             tokens_map = _snapshot_generator_tokens(
                 call_spec, extract_args, kwargs, method_name
             )
-
-            def _iter():
-                gen = actual_func(*pass_args, **kwargs)
-                try:
-                    while True:
-                        try:
-                            yield _run_sync(
-                                self.loop, gen.__anext__, tokens_map=tokens_map
-                            )
-                        except StopAsyncIteration:
-                            break
-                finally:
-                    # A generator still alive at interpreter exit is closed during
-                    # finalization, when the fsspec IO loop thread can no longer run the
-                    # coroutine: waiting for it would hang the process. Late in
-                    # finalization this module's globals may already be None.
-                    sys_mod = sys
-                    if sys_mod is not None and not sys_mod.is_finalizing():
-                        try:
-                            _run_sync(self.loop, gen.aclose, tokens_map=tokens_map)
-                        except Exception:
-                            pass
-
-            return _iter()
+            gen = actual_func(*pass_args, **kwargs)
+            try:
+                while True:
+                    try:
+                        yield _run_sync(self.loop, gen.__anext__, tokens_map=tokens_map)
+                    except StopAsyncIteration:
+                        break
+            finally:
+                # A generator still alive at interpreter exit is closed during
+                # finalization, when the fsspec IO loop thread can no longer run the
+                # coroutine: waiting for it would hang the process. Late in
+                # finalization this module's globals may already be None.
+                sys_mod = sys
+                if sys_mod is not None and not sys_mod.is_finalizing():
+                    try:
+                        _run_sync(self.loop, gen.aclose, tokens_map=tokens_map)
+                    except Exception:
+                        pass
+                else:
+                    close_without_loop(gen)
 
         gen_wrapper._is_gcs_sync_wrapped = True
+        gen_wrapper._is_gcs_sync_gen = True
         return gen_wrapper
 
     if inspect.iscoroutinefunction(func):
@@ -673,11 +699,10 @@ def _instance_sync_method(fs: Any, method: Callable) -> Callable:
     raises `PicklingError` (it does not resolve to this per-instance function); cloudpickle saves
     it by value.
 
-    For async generator methods (`walk`) it is a generator function, as fsspec's
-    `async_gen_wrapper` is, so `inspect.isgeneratorfunction` and Ray generator tasks see a
-    generator. Telemetry is then captured when iteration starts.
+    For generator methods (`walk`) it is a generator function, like the class-level wrapper,
+    so `inspect.isgeneratorfunction` and Ray generator tasks see a generator.
     """
-    if inspect.isasyncgenfunction(inspect.unwrap(method)):
+    if getattr(method, "_is_gcs_sync_gen", False):
 
         def sync_method(*args, **kwargs):
             yield from method(fs, *args, **kwargs)
