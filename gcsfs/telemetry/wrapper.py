@@ -88,6 +88,7 @@ import contextlib
 import contextvars
 import functools
 import inspect
+import sys
 import types
 from collections.abc import Callable
 from typing import Any
@@ -473,8 +474,12 @@ def _gcs_sync_wrapper(
                         except StopAsyncIteration:
                             break
                 finally:
-                    with contextlib.suppress(Exception):
-                        _run_sync(self.loop, gen.aclose, tokens_map=tokens_map)
+                    # A generator still alive at interpreter exit is closed during
+                    # finalization, when the fsspec IO loop thread can no longer run the
+                    # coroutine: waiting for it would hang the process.
+                    if not sys.is_finalizing():
+                        with contextlib.suppress(Exception):
+                            _run_sync(self.loop, gen.aclose, tokens_map=tokens_map)
 
             return _iter()
 
@@ -663,10 +668,20 @@ def _instance_sync_method(fs: Any, method: Callable) -> Callable:
     a bound method, so `ray.remote(fs.cat_file)` accepts it. Stdlib pickle saves it by qualname and
     raises `PicklingError` (it does not resolve to this per-instance function); cloudpickle saves
     it by value.
-    """
 
-    def sync_method(*args, **kwargs):
-        return method(fs, *args, **kwargs)
+    For async generator methods (`walk`) it is a generator function, as fsspec's
+    `async_gen_wrapper` is, so `inspect.isgeneratorfunction` and Ray generator tasks see a
+    generator. Telemetry is then captured when iteration starts.
+    """
+    if inspect.isasyncgenfunction(inspect.unwrap(method)):
+
+        def sync_method(*args, **kwargs):
+            yield from method(fs, *args, **kwargs)
+
+    else:
+
+        def sync_method(*args, **kwargs):
+            return method(fs, *args, **kwargs)
 
     # Wrap the bound method: inspect.signature then reports the signature without `self`, as
     # for a bound method (Ray binds arguments to it), and computes it only when asked.
@@ -843,6 +858,7 @@ def wrap_file_methods(cls: type) -> None:
                 self.__dict__.pop("_initializing_telemetry", None)
 
         init_wrapper._is_telemetry_init_wrapped = True
+        _name_as_attribute(init_wrapper, cls, "__init__")
         setattr(cls, "__init__", init_wrapper)
     for name, attr in list(cls.__dict__.items()):
         if name.startswith("__") or isinstance(attr, (classmethod, staticmethod)):
@@ -852,6 +868,8 @@ def wrap_file_methods(cls: type) -> None:
         if func is not None and not getattr(func, "_is_telemetry_wrapped", False):
             wrapped = _file_telemetry_wrapper(func, _FILE_METHOD_TOKENS.get(name, ""))
             wrapped._is_telemetry_wrapped = True
+            if not is_prop:
+                _name_as_attribute(wrapped, cls, name)
             setattr(cls, name, attr.getter(wrapped) if is_prop else wrapped)
     if cls is GCSFile and "flush" not in cls.__dict__:
         base_flush = cls.flush
@@ -864,4 +882,5 @@ def wrap_file_methods(cls: type) -> None:
             return base_flush(self, force=force, *args, **kwargs)
 
         _gcs_file_flush._is_telemetry_wrapped = True
+        _name_as_attribute(_gcs_file_flush, cls, "flush")
         cls.flush = _gcs_file_flush

@@ -1,18 +1,24 @@
-"""Pickling the sync methods that the telemetry wrappers put on the filesystem class.
+"""Pickling the methods that the telemetry wrappers put on filesystem and file classes.
 
 The class-level wrappers are named after the attribute they are stored under, so
 unbound methods pickle by reference. Each instance holds plain functions closing
 over the instance (as fsspec's ``mirror_sync_methods`` does): stdlib pickle
 rejects them loudly, cloudpickle pickles them by value, and ``ray.remote``
-accepts them. This is the behaviour of gcsfs before the telemetry wrappers.
+accepts them; ``walk`` stays a generator function. This is the behaviour of
+gcsfs before the telemetry wrappers.
 """
 
 from __future__ import annotations
 
 import base64
 import inspect
+import json
 import multiprocessing
+import os
 import pickle
+import subprocess
+import sys
+import textwrap
 import types
 import uuid
 from urllib.parse import urlparse
@@ -26,14 +32,19 @@ from google.cloud.storage.asyncio.async_multi_range_downloader import (
     AsyncMultiRangeDownloader,
 )
 
-from gcsfs.core import GCSFileSystem
+from gcsfs.core import GCSFile, GCSFileSystem
 from gcsfs.extended_gcsfs import ExtendedGcsFileSystem
 from gcsfs.telemetry.context import GRPC_METADATA_KEY
 from gcsfs.telemetry.features_proto import GcsfsFeatures, GcsfsMethod
 from gcsfs.telemetry.grpc import ControlPlaneTelemetryInterceptor
 from gcsfs.tests.settings import TEST_BUCKET
+from gcsfs.zonal_file import ZonalFile
 
 CLASSES = [GCSFileSystem, ExtendedGcsFileSystem]
+
+
+class _UserFile(GCSFile):
+    """A user subclass that overrides nothing."""
 
 
 def _path():
@@ -187,6 +198,73 @@ def test_instance_sync_method_signatures_match_bound_methods(cls):
         assert inspect.signature(getattr(fs, name)) == inspect.signature(bound), name
 
 
+@pytest.mark.parametrize("cls", [GCSFile, ZonalFile, _UserFile])
+def test_unbound_file_methods_pickle_by_reference(cls):
+    names = _function_names(cls)
+    assert {"__init__", "flush", "read", "_fetch_range"} <= set(names)
+    for name in names:
+        method = getattr(cls, name)
+        assert pickle.loads(pickle.dumps(method)) is method, name
+
+
+@pytest.mark.parametrize("cls", CLASSES)
+def test_instance_walk_is_a_generator_function(cls):
+    fs = cls(token="anon", skip_instance_cache=True)
+    assert inspect.isgeneratorfunction(fs.walk)
+    bound = types.MethodType(cls.walk, fs)
+    assert inspect.signature(fs.walk) == inspect.signature(bound)
+
+
+def test_cloudpickled_walk_returns_every_level(gcs, feature_records):
+    cloudpickle = pytest.importorskip("cloudpickle")
+    root = f"{TEST_BUCKET}/nested"
+    expected = list(gcs.walk(root))
+    assert len(expected) > 1
+
+    walk = cloudpickle.loads(cloudpickle.dumps(gcs.walk))
+    assert inspect.isgeneratorfunction(walk)
+    gcs.invalidate_cache()
+    feature_records.clear()
+    assert list(walk(root)) == expected
+    assert _methods(feature_records) == {GcsfsMethod.GCSFS_METHOD_WALK}
+
+
+_WALK_AT_EXIT = """
+import json, os
+import gcsfs
+fs = gcsfs.GCSFileSystem(**json.loads(os.environ["GCSFS_TEST_STORAGE_OPTIONS"]))
+walk = fs.walk(os.environ["GCSFS_TEST_WALK_ROOT"])
+next(walk)
+"""
+
+
+@pytest.mark.parametrize("form", ["script", "command"])
+def test_partly_consumed_walk_does_not_hang_exit(gcs, tmp_path, form):
+    # The generator is closed during interpreter finalization. A `__main__` without
+    # functions (or `python -c`) keeps it alive until then.
+    try:
+        options = json.dumps(gcs.storage_options)
+    except TypeError:
+        pytest.skip("storage options are not JSON serializable")
+    env = dict(
+        os.environ,
+        GCSFS_TEST_STORAGE_OPTIONS=options,
+        GCSFS_TEST_WALK_ROOT=f"{TEST_BUCKET}/nested",
+    )
+    code = textwrap.dedent(_WALK_AT_EXIT)
+    if form == "script":
+        script = tmp_path / "walk_at_exit.py"
+        script.write_text(code)
+        cmd = [sys.executable, str(script)]
+    else:
+        cmd = [sys.executable, "-c", code]
+    try:
+        proc = subprocess.run(cmd, env=env, capture_output=True, timeout=60)
+    except subprocess.TimeoutExpired:
+        pytest.fail("process with a partly consumed fs.walk() did not exit")
+    assert proc.returncode == 0, proc.stderr.decode()
+
+
 def test_pickled_methods_do_io(gcs):
     path = _path()
     gcs.pipe(path, b"hello")
@@ -247,9 +325,16 @@ def test_ray_remote_bound_method(gcs):
     path = _path()
     gcs.pipe(path, b"ray")
 
+    root = f"{TEST_BUCKET}/nested"
+    expected_walk = list(gcs.walk(root))
+
     remote_cat_file = ray.remote(gcs.cat_file)
+    remote_walk = ray.remote(gcs.walk)
     ray.init(num_cpus=1, include_dashboard=False, log_to_driver=False)
     try:
         assert ray.get(remote_cat_file.remote(path), timeout=120) == b"ray"
+        # A generator task yields every walk level, not just the first one.
+        refs = remote_walk.remote(root)
+        assert [ray.get(ref, timeout=120) for ref in refs] == expected_walk
     finally:
         ray.shutdown()
