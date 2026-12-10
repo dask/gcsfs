@@ -137,14 +137,14 @@ def _child_init(gcs_netloc):
     aiohttp.ClientSession._request = recording_request
 
     try:
+        import grpc
+        from google.cloud import storage_control_v2
         from google.cloud.storage.asyncio.async_appendable_object_writer import (
             AsyncAppendableObjectWriter,
         )
         from google.cloud.storage.asyncio.async_multi_range_downloader import (
             AsyncMultiRangeDownloader,
         )
-
-        from gcsfs.telemetry.grpc import ControlPlaneTelemetryInterceptor
     except ImportError:
         return
 
@@ -176,25 +176,34 @@ def _child_init(gcs_netloc):
 
     AsyncAppendableObjectWriter.open = writer_open
 
-    orig_intercept = ControlPlaneTelemetryInterceptor.intercept_unary_unary
-
-    async def intercept(self, continuation, client_call_details, request):
-        async def recording_continuation(details, req):
-            method = details.method
+    class _RecordingControlPlaneInterceptor(grpc.aio.UnaryUnaryClientInterceptor):
+        async def intercept_unary_unary(
+            self, continuation, client_call_details, request
+        ):
+            method = client_call_details.method
             _records.append(
                 {
                     "via": "grpc",
                     "call": method.decode() if isinstance(method, bytes) else method,
-                    "header": _feature_value(details.metadata, GRPC_METADATA_KEY),
+                    "header": _feature_value(
+                        client_call_details.metadata, GRPC_METADATA_KEY
+                    ),
                 }
             )
-            return await continuation(details, req)
+            return await continuation(client_call_details, request)
 
-        return await orig_intercept(
-            self, recording_continuation, client_call_details, request
-        )
+    transport_cls = storage_control_v2.StorageControlAsyncClient.get_transport_class(
+        "grpc_asyncio"
+    )
+    orig_create_channel = transport_cls.create_channel
 
-    ControlPlaneTelemetryInterceptor.intercept_unary_unary = intercept
+    def recording_create_channel(*args, **kwargs):
+        interceptors = list(kwargs.get("interceptors") or [])
+        interceptors.append(_RecordingControlPlaneInterceptor())
+        kwargs["interceptors"] = interceptors
+        return orig_create_channel(*args, **kwargs)
+
+    transport_cls.create_channel = staticmethod(recording_create_channel)
 
 
 def _loads(serializer, blob):
@@ -229,17 +238,23 @@ def _close_child_fs(fs):
 
 def _child_use_fs(serializer, blob, prefix, new_path, finalize):
     fs = _loads(serializer, blob)
-    info = fs.info(f"{prefix}/data.bin")
-    out = dict(
-        cls=f"{type(fs).__module__}.{type(fs).__name__}",
-        cat=fs.cat(f"{prefix}/data.bin"),
-        ls=sorted(fs.ls(prefix, detail=False)),
-        size=info["size"],
-        generation=str(info.get("generation")),
-    )
-    kwargs = {"finalize_on_close": True} if finalize else {}
-    fs.pipe(new_path, b"written-by-child-" + bytes(str(os.getpid()), "ascii"), **kwargs)
-    _close_child_fs(fs)
+    try:
+        info = fs.info(f"{prefix}/data.bin")
+        out = dict(
+            cls=f"{type(fs).__module__}.{type(fs).__name__}",
+            cat=fs.cat(f"{prefix}/data.bin"),
+            ls=sorted(fs.ls(prefix, detail=False)),
+            size=info["size"],
+            generation=str(info.get("generation")),
+        )
+        kwargs = {"finalize_on_close": True} if finalize else {}
+        fs.pipe(
+            new_path,
+            b"written-by-child-" + bytes(str(os.getpid()), "ascii"),
+            **kwargs,
+        )
+    finally:
+        _close_child_fs(fs)
     return _result(**out)
 
 
@@ -268,29 +283,33 @@ def _child_use_mapper(serializer, blob, new_key):
     # A mapper write takes no options, so on a Zonal bucket it uses gcsfs's
     # default and leaves the object unfinalized (still readable and removable).
     m = _loads(serializer, blob)
-    out = dict(
-        root=m.root,
-        value=m["data.bin"],
-        keys=sorted(m),
-    )
-    m[new_key] = b"mapper-written-by-child"
-    _close_child_fs(m.fs)
+    try:
+        out = dict(
+            root=m.root,
+            value=m["data.bin"],
+            keys=sorted(m),
+        )
+        m[new_key] = b"mapper-written-by-child"
+    finally:
+        _close_child_fs(m.fs)
     return _result(**out)
 
 
 def _child_use_hns(serializer, blob, prefix, folder, finalize):
     fs = _loads(serializer, blob)
-    fs.mkdir(folder, create_parents=False)
-    kwargs = {"finalize_on_close": True} if finalize else {}
-    fs.pipe(f"{folder}/inner.bin", b"inner", **kwargs)
-    out = dict(
-        cls=f"{type(fs).__module__}.{type(fs).__name__}",
-        cat=fs.cat(f"{prefix}/data.bin"),
-        inner=fs.cat(f"{folder}/inner.bin"),
-        ls=sorted(fs.ls(prefix, detail=False)),
-        folder_type=fs.info(folder)["type"],
-    )
-    _close_child_fs(fs)
+    try:
+        fs.mkdir(folder, create_parents=False)
+        kwargs = {"finalize_on_close": True} if finalize else {}
+        fs.pipe(f"{folder}/inner.bin", b"inner", **kwargs)
+        out = dict(
+            cls=f"{type(fs).__module__}.{type(fs).__name__}",
+            cat=fs.cat(f"{prefix}/data.bin"),
+            inner=fs.cat(f"{folder}/inner.bin"),
+            ls=sorted(fs.ls(prefix, detail=False)),
+            folder_type=fs.info(folder)["type"],
+        )
+    finally:
+        _close_child_fs(fs)
     return _result(**out)
 
 
@@ -307,11 +326,9 @@ class _Child:
     (and teardown) gets a fresh process instead of queueing behind it.
     """
 
-    def __init__(self, start_method):
-        from gcsfs.core import _location
-
+    def __init__(self, start_method, netloc):
         self.start_method = start_method
-        self._netloc = urlparse(_location()).netloc
+        self._netloc = netloc
         self._executor = None
 
     def _pool(self):
@@ -343,8 +360,11 @@ class _Child:
         future = self._pool().submit(fn, *args)
         try:
             res = future.result(timeout=CHILD_TIMEOUT)
-        except (FutureTimeoutError, BrokenProcessPool):
-            self.discard()
+        except BaseException as exc:
+            if not future.done() or isinstance(
+                exc, (FutureTimeoutError, BrokenProcessPool)
+            ):
+                self.discard()
             raise
         assert res["pid"] != os.getpid()
         return res
@@ -352,13 +372,14 @@ class _Child:
 
 @pytest.fixture(scope="module")
 def _workers():
-    """One reusable worker process per start method."""
+    """One reusable worker process per (start method, endpoint netloc)."""
     children = {}
 
-    def get(start_method):
-        if start_method not in children:
-            children[start_method] = _Child(start_method)
-        return children[start_method]
+    def get(start_method, netloc):
+        key = (start_method, netloc)
+        if key not in children:
+            children[key] = _Child(start_method, netloc)
+        return children[key]
 
     try:
         yield get
@@ -368,8 +389,16 @@ def _workers():
 
 
 @pytest.fixture
-def child(_workers, start_method):
-    return _workers(start_method)
+def child(_workers, start_method, request):
+    for name in ("gcs", "gcs_hns", "extended_gcsfs"):
+        if name in request.fixturenames:
+            netloc = urlparse(request.getfixturevalue(name)._location).netloc
+            break
+    else:
+        from gcsfs.core import _location
+
+        netloc = urlparse(_location()).netloc
+    return _workers(start_method, netloc)
 
 
 def _dumps(serializer, obj):
@@ -489,16 +518,12 @@ def _http_calls(records, method, marker):
     ]
 
 
-def _assert_data_paths(
-    record_property, label, records, layout, grpc_read, grpc_write=None
-):
-    """Check which data path the child used, and report it.
+def _assert_data_paths(label, records, layout, grpc_read, grpc_write=None):
+    """Check which data path the child used, and print a summary line.
 
     gRPC reads open a ``BidiReadObject`` stream; HTTP reads are media downloads
     (``GET .../download/...``). gRPC writes open a ``BidiWriteObject`` stream;
-    HTTP writes are uploads (``POST .../upload/...``). The report is printed and
-    added to the test's JUnit properties, so it is visible in CI even when
-    pytest-xdist swallows stdout.
+    HTTP writes are uploads (``POST .../upload/...``).
     """
     calls = [r["call"] for r in records]
     grpc_calls = sorted({r["call"] for r in records if r["via"] == "grpc"})
@@ -520,7 +545,6 @@ def _assert_data_paths(
         f"grpc={grpc_calls}"
     )
     print(f"[pickle-e2e] {label}: {report}")
-    record_property(f"pickle-e2e {label}", report)
     assert ("BidiReadObject" in calls) == grpc_read, calls
     if not grpc_read:
         assert http_reads, f"expected an HTTP media download: {calls}"
@@ -532,9 +556,7 @@ def _assert_data_paths(
 
 @pytest.mark.parametrize("start_method,serializer", CASES)
 @pytest.mark.parametrize("fs_kind", ["core", "default"])
-def test_filesystem_pickled_to_child(
-    gcs, seeded, child, fs_kind, serializer, record_property
-):
+def test_filesystem_pickled_to_child(gcs, seeded, child, fs_kind, serializer):
     from gcsfs.core import GCSFileSystem
 
     # gcsfs.GCSFileSystem: ExtendedGcsFileSystem unless the experimental support
@@ -561,9 +583,7 @@ def test_filesystem_pickled_to_child(
     assert res["generation"] == str(generation)
     assert _wait_for_cat(gcs, new_path) == f"written-by-child-{res['pid']}".encode()
     _assert_requests_tagged(res["records"])
-    _assert_data_paths(
-        record_property, fs_kind, res["records"], layout, grpc_read, grpc_write
-    )
+    _assert_data_paths(fs_kind, res["records"], layout, grpc_read, grpc_write)
 
 
 @pytest.mark.parametrize("start_method,serializer", CASES)
@@ -571,7 +591,7 @@ def test_filesystem_pickled_to_child(
     "cache_type,cache_source", [(None, "default"), ("readahead", "explicit")]
 )
 def test_read_file_pickled_to_child(
-    gcs, seeded, child, cache_type, cache_source, serializer, record_property
+    gcs, seeded, child, cache_type, cache_source, serializer
 ):
     layout, grpc_read, _ = _data_paths(gcs, TEST_BUCKET)
     path = f"{seeded}/data.bin"
@@ -599,11 +619,11 @@ def test_read_file_pickled_to_child(
     assert res["rest"] == DATA[MID:]
     assert res["head"] == DATA[:MID]
     _assert_requests_tagged(res["records"])
-    _assert_data_paths(record_property, expected_cls, res["records"], layout, grpc_read)
+    _assert_data_paths(expected_cls, res["records"], layout, grpc_read)
 
 
 @pytest.mark.parametrize("start_method,serializer", CASES)
-def test_mapper_pickled_to_child(gcs, seeded, child, serializer, record_property):
+def test_mapper_pickled_to_child(gcs, seeded, child, serializer):
     layout, grpc_read, grpc_write = _data_paths(gcs, TEST_BUCKET)
     m = gcs.get_mapper(seeded)
     blob = _dumps(serializer, m)
@@ -615,15 +635,13 @@ def test_mapper_pickled_to_child(gcs, seeded, child, serializer, record_property
     assert res["keys"] == ["data.bin"]
     assert _wait_for_cat(gcs, f"{seeded}/from-child") == b"mapper-written-by-child"
     _assert_requests_tagged(res["records"])
-    _assert_data_paths(
-        record_property, "mapper", res["records"], layout, grpc_read, grpc_write
-    )
+    _assert_data_paths("mapper", res["records"], layout, grpc_read, grpc_write)
 
 
 @requires_real_gcs
 @requires_hns
 @pytest.mark.parametrize("start_method,serializer", CASES)
-def test_hns_filesystem_pickled_to_child(gcs_hns, child, serializer, record_property):
+def test_hns_filesystem_pickled_to_child(gcs_hns, child, serializer):
     from gcsfs.extended_gcsfs import ExtendedGcsFileSystem
 
     fs = ExtendedGcsFileSystem(**gcs_hns.storage_options, skip_instance_cache=True)
@@ -647,15 +665,13 @@ def test_hns_filesystem_pickled_to_child(gcs_hns, child, serializer, record_prop
         # mkdir on an HNS bucket is a Storage Control CreateFolder RPC.
         assert any("CreateFolder" in r["call"] for r in res["records"]), res["records"]
         _assert_requests_tagged(res["records"], expect_grpc=True)
-        _assert_data_paths(
-            record_property, "hns", res["records"], layout, grpc_read, grpc_write
-        )
+        _assert_data_paths("hns", res["records"], layout, grpc_read, grpc_write)
     finally:
         _cleanup_prefix(fs, prefix)
         _close_parent_fs(fs)
 
 
-def _zonal_round_trip(fs, bucket, child, serializer, label, record_property):
+def _zonal_round_trip(fs, bucket, child, serializer, label):
     """Pickle a ZonalFile and ``fs``; read and write from the child on ``bucket``."""
     from gcsfs.zonal_file import ZonalFile
 
@@ -681,9 +697,7 @@ def _zonal_round_trip(fs, bucket, child, serializer, label, record_property):
         assert res["rest"] == DATA[MID:]
         assert res["head"] == DATA[:MID]
         _assert_requests_tagged(res["records"], expect_grpc=True)
-        _assert_data_paths(
-            record_property, f"{label} file", res["records"], layout, True
-        )
+        _assert_data_paths(f"{label} file", res["records"], layout, True)
 
         new_path = f"{prefix}/from-child.bin"
         res = child.run(
@@ -695,9 +709,7 @@ def _zonal_round_trip(fs, bucket, child, serializer, label, record_property):
         assert res["generation"] == str(generation)
         assert _wait_for_cat(fs, new_path) == f"written-by-child-{res['pid']}".encode()
         _assert_requests_tagged(res["records"], expect_grpc=True)
-        _assert_data_paths(
-            record_property, f"{label} fs", res["records"], layout, True, grpc_write
-        )
+        _assert_data_paths(f"{label} fs", res["records"], layout, True, grpc_write)
     finally:
         _cleanup_prefix(fs, prefix)
 
@@ -705,17 +717,13 @@ def _zonal_round_trip(fs, bucket, child, serializer, label, record_property):
 @requires_real_gcs
 @requires_rapid
 @pytest.mark.parametrize("start_method,serializer", CASES)
-def test_zonal_file_and_filesystem_pickled_to_child(
-    extended_gcsfs, child, serializer, record_property
-):
+def test_zonal_file_and_filesystem_pickled_to_child(extended_gcsfs, child, serializer):
     """ZonalFile and ExtendedGcsFileSystem on the Zonal (or RCU) test bucket.
 
     On an RCU bucket this also pickles a filesystem with ``rcu_rapid_write=True``,
     which must keep writing over gRPC in the child.
     """
-    _zonal_round_trip(
-        extended_gcsfs, TEST_ZONAL_BUCKET, child, serializer, "rapid", record_property
-    )
+    _zonal_round_trip(extended_gcsfs, TEST_ZONAL_BUCKET, child, serializer, "rapid")
     if _data_paths(extended_gcsfs, TEST_ZONAL_BUCKET)[0].is_rcu:
         from gcsfs.extended_gcsfs import ExtendedGcsFileSystem
 
@@ -732,7 +740,6 @@ def test_zonal_file_and_filesystem_pickled_to_child(
                 child,
                 serializer,
                 "rcu_rapid_write",
-                record_property,
             )
         finally:
             _close_parent_fs(rapid_fs)
@@ -745,9 +752,7 @@ def test_zonal_file_and_filesystem_pickled_to_child(
     reason="GCSFS_CROSS_ZONE_RCU_TEST_BUCKET is not configured",
 )
 @pytest.mark.parametrize("start_method,serializer", CASES)
-def test_cross_zone_rcu_pickled_to_child(
-    extended_gcsfs, child, serializer, record_property
-):
+def test_cross_zone_rcu_pickled_to_child(extended_gcsfs, child, serializer):
     """ZonalFile and ExtendedGcsFileSystem on an RCU bucket cached in another zone."""
     _zonal_round_trip(
         extended_gcsfs,
@@ -755,5 +760,4 @@ def test_cross_zone_rcu_pickled_to_child(
         child,
         serializer,
         "cross-zone rcu",
-        record_property,
     )
