@@ -240,9 +240,9 @@ case "$TEST_SUITE" in
     ;;
 
   "adk")
-    # ADK's FsspecArtifactService end-to-end tests against this gcsfs. ADK's
-    # environment is built the way ADK's GitHub CI builds it, then this gcsfs
-    # replaces the one it resolved. ADK_REF picks the adk-python branch, tag or commit.
+    # ADK's FsspecArtifactService end-to-end tests against this gcsfs. ADK is
+    # installed with only its fsspec extra next to this gcsfs. ADK_REF picks
+    # the adk-python branch, tag or commit.
     GCSFS_DIR="$(pwd)"
     ADK_DIR="${HOME}/adk-python"
     # uv gets its own venv so this suite never writes to the shared env while
@@ -262,9 +262,11 @@ case "$TEST_SUITE" in
         git -C "${ADK_DIR}" checkout --quiet FETCH_HEAD &&
         echo "adk-python commit: $(git -C "${ADK_DIR}" rev-parse HEAD)" &&
         cd "${ADK_DIR}" &&
-        "${UV}" sync --quiet --extra test --no-install-package lancedb &&
-        # --no-config skips ADK's 7-day exclude-newer, so new gcsfs dependencies install.
-        "${UV}" pip install --no-config --quiet --python .venv/bin/python "${GCSFS_SPEC[@]}" &&
+        "${UV}" venv --quiet --no-config .venv &&
+        # Only ADK's fsspec extra, this gcsfs and pytest plugins: the suite
+        # needs nothing else. --no-config skips ADK's 7-day exclude-newer, so
+        # new gcsfs dependencies install.
+        "${UV}" pip install --no-config --quiet --python .venv/bin/python -e ".[fsspec]" "${GCSFS_SPEC[@]}" pytest pytest-asyncio pytest-xdist pytest-timeout &&
         if [[ "${INSTALL_FSSPEC_HEAD:-false}" == "true" ]]; then
           "${UV}" pip install --no-config --quiet --python .venv/bin/python --reinstall git+https://github.com/fsspec/filesystem_spec.git
         fi
@@ -280,7 +282,8 @@ case "$TEST_SUITE" in
     export ADK_FSSPEC_GCS_HNS_URI="gs://gcsfs-test-adk-hns-${SHORT_BUILD_ID}"
     export ADK_FSSPEC_GCS_RAPID_URI="gs://gcsfs-test-adk-zonal-${SHORT_BUILD_ID}"
     raise_fd_limit
-    run_pytest "${ARGS[@]}" tests/integration/integrations/fsspec_artifacts/ || STATUS=$?
+    # Same per-test limit as gcsfs's own suites (pyproject.toml addopts).
+    run_pytest "${ARGS[@]}" --timeout=1800 tests/integration/integrations/fsspec_artifacts/ || STATUS=$?
     ;;
 esac
 
