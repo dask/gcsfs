@@ -2,9 +2,9 @@
 
 Runs upstream ``pytorch/torchtitan``'s ``Trainer`` (launched with
 ``python -m torchtitan.train --module torchtitan_train --config <recipe>``)
-for Llama 3.1 70B and Qwen3.5-397B-A17B (multimodal WebDataset), delegating
-shared validation, checkpoint-metadata inspection, and ``hf.py`` metric
-formatting to ``torchtitan_common``.
+for Llama 3.1 70B, Qwen3.5-397B-A17B (multimodal WebDataset), and DeepSeek-V3
+671B, delegating shared validation, checkpoint-metadata inspection, and
+``hf.py`` metric formatting to ``torchtitan_common``.
 """
 
 from __future__ import annotations
@@ -71,6 +71,7 @@ def resolve_parallelism(
     cp_size: int = 1,
     pp_size: int = 1,
     ep_size: int = 1,
+    base: ParallelismConfig | None = None,
 ) -> ParallelismConfig:
     """Map the benchmark's strategy/degree env vars onto ``ParallelismConfig``."""
     degrees = common.compute_parallelism_degrees(
@@ -83,7 +84,9 @@ def resolve_parallelism(
         pp_size=pp_size,
         ep_size=ep_size,
     )
-    return ParallelismConfig(
+    template = base if base is not None else ParallelismConfig()
+    return dataclasses.replace(
+        template,
         data_parallel_replicate_degree=degrees.dp_replicate,
         data_parallel_shard_degree=degrees.dp_shard,
         tensor_parallel_degree=degrees.tp,
@@ -240,6 +243,28 @@ def _qwen3_5_cp_map(_attn_backend: str) -> dict[type[Any], type[Any]]:
     return {**_CP_INNER_ATTENTION_MAP, InnerGDN: ContextParallelInnerGDN}
 
 
+def _deepseek_v3_build_base(_flavor: str, seq_len: int) -> Trainer.Config:
+    from torchtitan_recipes.models.deepseek_v3 import deepseek_v3_671b
+
+    return deepseek_v3_671b(seq_len=seq_len)
+
+
+def _deepseek_v3_cp_map(attn_backend: str) -> dict[type[Any], type[Any]]:
+    from torchtitan.models.common.attention import MLAAttention
+    from torchtitan.models.common.attention.cp_mla import (
+        AllGatherKVMLAFlexAttention,
+        UlyssesMLAAttention,
+    )
+
+    # Flex-family backends (flex, flex_flash) build FlexInnerAttention configs.
+    target = (
+        AllGatherKVMLAFlexAttention
+        if attn_backend.startswith("flex")
+        else UlyssesMLAAttention
+    )
+    return {MLAAttention: target}
+
+
 def _check_tp_divides_kv_heads(model_config: Any, tp: int) -> None:
     """Fail fast where upstream validation lets a crashing TP degree through."""
     attention = getattr(model_config, "first_full_attention", None)
@@ -286,6 +311,13 @@ _GPU_MODEL_SPECS: dict[str, _GpuModelSpec] = {
         multimodal=True,
         clamp_warmup_to_base=True,
     ),
+    "deepseek_v3_671b": _GpuModelSpec(
+        model_package="deepseek_v3",
+        supported_flavors=("671B", "debugmodel"),
+        default_tp_size=1,
+        build_base=_deepseek_v3_build_base,
+        cp_attention_map=_deepseek_v3_cp_map,
+    ),
 }
 
 
@@ -304,7 +336,9 @@ def _build_gpu_trainer_config(spec: _GpuModelSpec) -> Trainer.Config:
             f"(got {params.per_device_batch})"
         )
     base = spec.build_base(params.flavor, params.seq_len)
-    parallelism = resolve_parallelism(**params.parallelism_kwargs())
+    parallelism = resolve_parallelism(
+        **params.parallelism_kwargs(), base=base.parallelism
+    )
     model_config = _build_model_config(
         spec.model_package,
         params.flavor,
@@ -412,6 +446,11 @@ def llama3_70b_gcsfs() -> Trainer.Config:
 def qwen3_5_397b_gcsfs() -> Trainer.Config:
     """Multimodal ``qwen3_5`` (``397B-A17B_mm``) streaming WebDataset over gcsfs."""
     return _build_gpu_trainer_config(_GPU_MODEL_SPECS["qwen3_5_397b"])
+
+
+def deepseek_v3_671b_gcsfs() -> Trainer.Config:
+    """Upstream ``deepseek_v3_671b()`` with gcsfs data/checkpoint paths from env vars."""
+    return _build_gpu_trainer_config(_GPU_MODEL_SPECS["deepseek_v3_671b"])
 
 
 class GcsfsGrainDataLoader(GrainDataLoader):

@@ -137,7 +137,8 @@ class TestResolveParallelism:
                 world_size=8, training_strategy="model_parallel_sharded", cp_size=0
             )
 
-    def test_6d_ep(self):
+    def test_6d_ep_preserves_base_pipeline_schedule(self):
+        base = tt.ParallelismConfig(pipeline_parallel_schedule="Interleaved1F1B")
         p = tt.resolve_parallelism(
             world_size=128,
             training_strategy="model_parallel_sharded",
@@ -145,9 +146,11 @@ class TestResolveParallelism:
             dp_size=32,
             pp_size=4,
             ep_size=32,
+            base=base,
         )
         assert p.expert_parallel_degree == 32
         assert p.pipeline_parallel_degree == 4
+        assert p.pipeline_parallel_schedule == "Interleaved1F1B"
 
 
 class TestRecipe:
@@ -383,6 +386,69 @@ class TestMoeRecipes:
             and hasattr(layer.attention, "inner_attention")
         ]
         assert ContextParallelInnerGDN in gdn_owners
+
+    def test_deepseek_v3_debugmodel_recipe_and_cp(self, recipe_env):
+        from torchtitan.models.common.attention.cp_mla import (
+            AllGatherKVMLAFlexAttention,
+        )
+
+        for key, value in {
+            "WORLD_SIZE": "8",
+            "TORCHTITAN_FLAVOR": "debugmodel",
+            "TENSOR_PARALLEL_SIZE": "1",
+            "CONTEXT_PARALLEL_SIZE": "2",
+            "PIPELINE_PARALLEL_SIZE": "2",
+            "DATA_PARALLEL_SIZE": "2",
+            "EXPERT_PARALLEL_SIZE": "2",
+            "PRECISION_DTYPE": "float32",
+        }.items():
+            recipe_env.setenv(key, value)
+
+        cfg = tt.deepseek_v3_671b_gcsfs()
+        assert isinstance(cfg, tt.GcsfsBenchmarkTrainer.Config)
+        assert cfg.parallelism.expert_parallel_degree == 2
+        assert cfg.parallelism.pipeline_parallel_schedule == "Interleaved1F1B"
+        assert cfg.training.disable_accelerator_graphs is True
+        assert cfg.precision.dtype == "float32"
+        assert cfg.precision.reduce_dtype == "float32"
+        source = cfg.dataloader.dataset.dataset.source
+        assert source.path == "parquet"
+        assert any(
+            layer.attention.inner_attention._owner is AllGatherKVMLAFlexAttention
+            for layer in cfg.model.layers
+        )
+
+    def test_deepseek_v3_cp2_varlen_uses_ulysses(self, recipe_env):
+        from torchtitan.models.common.attention.cp_mla import UlyssesMLAAttention
+
+        for key, value in {
+            "WORLD_SIZE": "8",
+            "TORCHTITAN_FLAVOR": "debugmodel",
+            "TENSOR_PARALLEL_SIZE": "1",
+            "CONTEXT_PARALLEL_SIZE": "2",
+            "DATA_PARALLEL_SIZE": "4",
+            "EXPERT_PARALLEL_SIZE": "2",
+            "ATTN_BACKEND": "varlen",
+        }.items():
+            recipe_env.setenv(key, value)
+
+        cfg = tt.deepseek_v3_671b_gcsfs()
+        assert any(
+            layer.attention.inner_attention._owner is UlyssesMLAAttention
+            for layer in cfg.model.layers
+        )
+
+    def test_deepseek_v3_cp_map_routes_flex_family(self):
+        # Checks the map directly: building a flex_flash config needs SM90+.
+        from torchtitan.models.common.attention import MLAAttention
+        from torchtitan.models.common.attention.cp_mla import (
+            AllGatherKVMLAFlexAttention,
+        )
+
+        for attn_backend in ("flex", "flex_flash"):
+            assert tt._deepseek_v3_cp_map(attn_backend) == {
+                MLAAttention: AllGatherKVMLAFlexAttention
+            }
 
 
 class TestUpstreamHookShape:
