@@ -193,11 +193,15 @@ def _child_scenario(env, payloads):
 
     path = payloads["path"]
     fs = pickle.loads(payloads["fs"])
+    # Unpickling runs GCSFileSystem.__init__, which must start the probe itself.
+    probe_started_by_unpickle = (
+        env_detector._probe_in_flight or env_detector._cached_env is not None
+    )
 
     if payloads["wait_for_env"]:
-        # Wait for the background probe started by GCSFileSystem.__init__.
+        # Wait for that probe without calling detect(), which would start one itself.
         deadline = time.monotonic() + _ENV_WAIT_SECONDS
-        while env_detector.detect() is None and time.monotonic() < deadline:
+        while env_detector._cached_env is None and time.monotonic() < deadline:
             time.sleep(0.01)
     # Let any probe that was started finish, so the parent sees all its requests.
     future = env_detector._probe_future
@@ -261,6 +265,7 @@ def _child_scenario(env, payloads):
         "framework_file_framework": framework_file_framework,
         "framework_file_data": framework_file_data,
         "cached_env": env_detector._cached_env,
+        "probe_started_by_unpickle": probe_started_by_unpickle,
         "probe_in_flight": env_detector._probe_in_flight,
     }
 
@@ -360,8 +365,8 @@ def parent_payloads(gcs, monkeypatch):
     return payloads
 
 
-def test_pickled_objects_carry_no_telemetry_state(parent_payloads):
-    """Pickles of fs, "rb" file and mapper hold no framework, env or opt-out state."""
+def _assert_no_telemetry_state(payloads):
+    """The fs, file and mapper pickles hold no framework, env, params or opt-out state."""
     forbidden_tokens = {"ray", "pandas", "oth", "gce", "gke", "cat", "recursive"}
     forbidden_parts = (
         "telemetry",
@@ -372,7 +377,7 @@ def test_pickled_objects_carry_no_telemetry_state(parent_payloads):
         "no_telemetry",
     )
     for name in ("fs", "file", "mapper"):
-        strings = _pickled_strings(parent_payloads[name])
+        strings = _pickled_strings(payloads[name])
         assert strings, name
         # Paths contain the configured bucket name, which could contain a forbidden
         # word: remove just the name, so the rest of each path is still checked.
@@ -385,6 +390,11 @@ def test_pickled_objects_carry_no_telemetry_state(parent_payloads):
         assert not leaked, (name, leaked)
 
 
+def test_pickled_objects_carry_no_telemetry_state(parent_payloads):
+    """Pickles of fs, "rb" file and mapper hold no framework, env or opt-out state."""
+    _assert_no_telemetry_state(parent_payloads)
+
+
 def test_spawned_child_detects_its_own_telemetry(parent_payloads, metadata_server):
     """A spawn child re-detects framework and environment instead of inheriting the parent's."""
     result = _run_spawned({"GCE_METADATA_HOST": metadata_server.host}, parent_payloads)
@@ -394,6 +404,7 @@ def test_spawned_child_detects_its_own_telemetry(parent_payloads, metadata_serve
     assert result["framework_file_data"] == _PAYLOAD[1:]
     assert result["file_framework"] == ""
     assert result["framework_file_framework"] == "dask"
+    assert result["probe_started_by_unpickle"] is True
     assert result["cached_env"] == "gke"
     assert result["probe_in_flight"] is False
 
@@ -460,11 +471,14 @@ def test_parent_opt_out_does_not_reach_child(
     monkeypatch.setenv("GCSFS_NO_TELEMETRY", "1")
     assert not default_usage_tracker.is_enabled()
     path = parent_payloads["path"]
-    with gcs.open(path, "rb", cache_type="none") as f:
+    # Build the filesystem while opted out, so state captured at construction counts.
+    fs = type(gcs)(**{**gcs.storage_options, "skip_instance_cache": True})
+    with fs.open(path, "rb", cache_type="none") as f:
         f.read(1)
         parent_payloads["file"] = pickle.dumps(f)
-    parent_payloads["fs"] = pickle.dumps(gcs)
-    parent_payloads["mapper"] = pickle.dumps(gcs.get_mapper(path.rsplit("/", 1)[0]))
+    parent_payloads["fs"] = pickle.dumps(fs)
+    parent_payloads["mapper"] = pickle.dumps(fs.get_mapper(path.rsplit("/", 1)[0]))
+    _assert_no_telemetry_state(parent_payloads)
 
     # The child clears GCSFS_NO_TELEMETRY before unpickling (see _CHILD_UNSET_ENV).
     result = _run_spawned({"GCE_METADATA_HOST": metadata_server.host}, parent_payloads)
