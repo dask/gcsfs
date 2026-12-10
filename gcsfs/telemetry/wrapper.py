@@ -476,10 +476,14 @@ def _gcs_sync_wrapper(
                 finally:
                     # A generator still alive at interpreter exit is closed during
                     # finalization, when the fsspec IO loop thread can no longer run the
-                    # coroutine: waiting for it would hang the process.
-                    if not sys.is_finalizing():
-                        with contextlib.suppress(Exception):
+                    # coroutine: waiting for it would hang the process. Late in
+                    # finalization this module's globals may already be None.
+                    sys_mod = sys
+                    if sys_mod is not None and not sys_mod.is_finalizing():
+                        try:
                             _run_sync(self.loop, gen.aclose, tokens_map=tokens_map)
+                        except Exception:
+                            pass
 
             return _iter()
 

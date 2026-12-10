@@ -231,28 +231,39 @@ def test_cloudpickled_walk_returns_every_level(gcs, feature_records):
 
 _WALK_AT_EXIT = """
 import json, os
+import walk_holder  # imported before gcsfs, so its globals are cleared later
 import gcsfs
 fs = gcsfs.GCSFileSystem(**json.loads(os.environ["GCSFS_TEST_STORAGE_OPTIONS"]))
 walk = fs.walk(os.environ["GCSFS_TEST_WALK_ROOT"])
 next(walk)
+if os.environ.get("GCSFS_TEST_KEEP_ON_HOLDER"):
+    walk_holder.keep = walk
+    del walk
 """
 
 
-@pytest.mark.parametrize("form", ["script", "command"])
+@pytest.mark.parametrize("form", ["script", "command", "early_module"])
 def test_partly_consumed_walk_does_not_hang_exit(gcs, tmp_path, form):
     # The generator is closed during interpreter finalization. A `__main__` without
-    # functions (or `python -c`) keeps it alive until then.
+    # functions (or `python -c`), or a module imported before gcsfs, keeps it alive
+    # until then.
     try:
         options = json.dumps(gcs.storage_options)
     except TypeError:
         pytest.skip("storage options are not JSON serializable")
+    (tmp_path / "walk_holder.py").write_text("keep = None\n")
     env = dict(
         os.environ,
         GCSFS_TEST_STORAGE_OPTIONS=options,
         GCSFS_TEST_WALK_ROOT=f"{TEST_BUCKET}/nested",
+        PYTHONPATH=os.pathsep.join(
+            p for p in (str(tmp_path), os.environ.get("PYTHONPATH")) if p
+        ),
     )
+    if form == "early_module":
+        env["GCSFS_TEST_KEEP_ON_HOLDER"] = "1"
     code = textwrap.dedent(_WALK_AT_EXIT)
-    if form == "script":
+    if form in ("script", "early_module"):
         script = tmp_path / "walk_at_exit.py"
         script.write_text(code)
         cmd = [sys.executable, str(script)]
@@ -263,6 +274,17 @@ def test_partly_consumed_walk_does_not_hang_exit(gcs, tmp_path, form):
     except subprocess.TimeoutExpired:
         pytest.fail("process with a partly consumed fs.walk() did not exit")
     assert proc.returncode == 0, proc.stderr.decode()
+
+
+def test_walk_close_tolerates_cleared_module_globals(gcs, monkeypatch):
+    # Late in interpreter finalization, module globals are set to None before
+    # remaining generators are closed; closing must not raise then.
+    from gcsfs.telemetry import wrapper
+
+    walk = gcs.walk(f"{TEST_BUCKET}/nested")
+    next(walk)
+    monkeypatch.setattr(wrapper, "sys", None)
+    walk.close()
 
 
 def test_pickled_methods_do_io(gcs):
