@@ -84,15 +84,18 @@ workload:
   envs: []
 
   torchDistributedTimeoutSeconds: "3600"
-  # Model recipe key: "llama3_70b" or "qwen3_5_397b".
+  # Model recipe key: "llama3_70b", "qwen3_5_397b", or "deepseek_v3_671b"
+  # (deepseek_v3_671b is GPU only).
   model: "llama3_70b"
   # gs:// directory holding the model tokenizer files (tokenizer*.json,
   # special_tokens*, config.json), staged once per node. Only gs:// is supported.
   modelId: "gs://huggingface-model-weights/Llama-3.1-8B"
 
-  # Model flavor. Llama 3.1: "70B" or "debugmodel" (needs a vocab-2048 tokenizer
-  # such as TorchTitan's tests/assets/tokenizer). Qwen3.5: "397B-A17B_mm" /
+  # Model flavor. Llama 3.1: "70B" or "debugmodel". Qwen3.5: "397B-A17B_mm" /
   # "debugmodel_moe_mm" (GPU) or "397B-A17B" / "debugmodel_moe" (TPU).
+  # DeepSeek-V3 (GPU): "671B" or "debugmodel". The Llama and DeepSeek-V3
+  # "debugmodel" flavors need a vocab-2048 tokenizer such as TorchTitan's
+  # tests/assets/tokenizer, so also point modelId at a gs:// copy of it.
   modelFlavor: "70B"
   seqLen: "2048"
   # TorchTitan attention backend. Empty uses the recipe default: "flex" on GPU

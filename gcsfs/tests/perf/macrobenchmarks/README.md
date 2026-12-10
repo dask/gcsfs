@@ -22,7 +22,7 @@ Choose a workload with the Cloud Build substitution `_WORKLOAD`.
 | :-- | :-- | :-- |
 | `hf-datasets-pytorch-lightning` (Cloud Build `_WORKLOAD` default) | Hugging Face Datasets streaming → PyTorch Lightning, launched with `torchrun` | CPU only. See below. |
 | `ray-data-ray-train-pytorch` (Cloud Build `_WORKLOAD`) | Ray Data → Ray Train `TorchTrainer` | CPU by default. GPU with `workload.gpu=true`. |
-| `torchtitan` (Helm deployment on GPU or TPU cluster) | TorchTitan `Trainer` / `TpuGraphTrainer` (up to 6D parallelism on GPU: `PP` + `HSDP` + `CP` + `TP` + `EP`. TPU has no `CP`, and TPU Qwen3.5 has no `TP` or `PP`) with a Grain dataloader streaming Parquet (or WebDataset `.tar` shards for GPU Qwen3.5) over `gcsfs` and TorchTitan's DCP checkpointer writing to `gs://` | Multi-node GPU (`pytorch/torchtitan@main`) and TPU (`google-pytorch/torchtitan@main` over TorchTPU) training and checkpointing benchmarks for **Llama 3.1 70B** and **Qwen3.5-397B-A17B** (multimodal VL on GPU, text-only on TPU). |
+| `torchtitan` (Helm deployment on GPU or TPU cluster) | TorchTitan `Trainer` / `TpuGraphTrainer` (up to 6D parallelism on GPU: `PP` + `HSDP` + `CP` + `TP` + `EP`. TPU has no `CP`, and TPU Qwen3.5 has no `TP` or `PP`) with a Grain dataloader streaming Parquet (or WebDataset `.tar` shards for GPU Qwen3.5) over `gcsfs` and TorchTitan's DCP checkpointer writing to `gs://` | Multi-node GPU (`pytorch/torchtitan@main`) and TPU (`google-pytorch/torchtitan@main` over TorchTPU) training and checkpointing benchmarks for **Llama 3.1 70B**, **Qwen3.5-397B-A17B** (multimodal VL on GPU, text-only on TPU), and **DeepSeek-V3 671B** (GPU only). |
 | `adk-agent` (Cloud Build `_WORKLOAD`, with `_SCENARIO`) | ADK `FsspecArtifactService` over `gcsfs`, driven by `adk_bench.py` | CPU only, one pod. See below. |
 
 **Lightning workload**
@@ -56,8 +56,9 @@ Choose a workload with the Cloud Build substitution `_WORKLOAD`.
   `metrics/parsers/hf.py`.
 - **GPU (`accelerator=gpu`):** runs the latest upstream `pytorch/torchtitan`
   `main` via `python -m torchtitan.train`. `workload.model` selects the recipe:
-  `llama3_70b` (`llama3_70b_gcsfs`, default) or `qwen3_5_397b`
-  (`qwen3_5_397b_gcsfs`, multimodal VL). Replaces the image's `torch`/`torchao` with
+  `llama3_70b` (`llama3_70b_gcsfs`, default), `qwen3_5_397b`
+  (`qwen3_5_397b_gcsfs`, multimodal VL), or `deepseek_v3_671b`
+  (`deepseek_v3_671b_gcsfs`). Replaces the image's `torch`/`torchao` with
   PyTorch nightlies from `workload.torchNightlyIndex` (plus nightly
   `torchvision`, `av`, and the FlashAttention build for the GPU (FA4 on B200,
   FA3 on H200) only for `qwen3_5_397b`), defaults to `flex` attention
@@ -66,7 +67,8 @@ Choose a workload with the Cloud Build substitution `_WORKLOAD`.
   `main` (`torchtitan/experiments/tpu`) via `python -m torchtitan_tpu_train`.
   `workload.model` selects `llama3_70b` (`llama3_70b_tpu_gcsfs`, default) or
   `qwen3_5_397b` (`qwen3_5_397b_tpu_gcsfs`, text-only via `TpuGraphTrainer`).
-  Keeps the container's pre-installed `torch`,
+  `deepseek_v3_671b` is rejected by Helm on TPU because this chart scopes
+  DeepSeek-V3 to GPU. Keeps the container's pre-installed `torch`,
   `torch_tpu`, and `libtpu` constrained in a `--system-site-packages` venv,
   installs `jax` and `jaxlib` from `google-pytorch/torchtitan`'s TPU
   requirements (auto-skips cloning if the image already bundles
@@ -83,9 +85,10 @@ Choose a workload with the Cloud Build substitution `_WORKLOAD`.
   `MultiModalCollator` for GPU `qwen3_5_397b`. Each rank reads through one
   Grain iterator thread (no `DataLoader` worker processes).
 - The recipes default to FP32 parameter weights and FP32 AdamW states (12 B/param
-  checkpoint) with BF16 compute. For smaller clusters, override
-  `workload.precisionDtype=bfloat16` (6 B/param) or, on GPU only,
-  `workload.optimMomentDtype=bfloat16` (8 B/param).
+  checkpoint) with BF16 compute. The DeepSeek-V3 preset uses BF16 weights, gradients and AdamW states (6 B/param,
+  about 4.03 TB). For
+  smaller clusters, override `workload.precisionDtype=bfloat16` (6 B/param) or,
+  on GPU only, `workload.optimMomentDtype=bfloat16` (8 B/param).
 
 CPU results measure I/O behavior, not model compute speed.
 
@@ -255,7 +258,8 @@ and never sets `workload.gpu`, so default Cloud Build runs are CPU only.
   adds a `nvidia.com/gpu` `NoSchedule` toleration.
 - **TorchTitan (`torchtitan`)**: supports both GPU (`accelerator=gpu`, default)
   and single-slice TPU (`accelerator=tpu`) for **Llama 3.1 70B** and
-  **Qwen3.5-397B-A17B** (multimodal on GPU, text-only on TPU).
+  **Qwen3.5-397B-A17B** (multimodal on GPU, text-only on TPU), plus GPU-only
+  **DeepSeek-V3 671B**.
   - **GPU:** unprivileged pod networking (preserving Workload Identity) with
     `ranksPerNode` GPUs per pod (default 8 on `a3-ultragpu-8g`) and a DRA RDMA
     claim (`gpu.rdmaClaimTemplate=default-rdma`). For older clusters without
@@ -312,6 +316,7 @@ workloads/
 │   │   ├── values_base.yaml
 │   │   ├── values_qwen3_5_397b_gpu.yaml
 │   │   ├── values_qwen3_5_397b_tpu.yaml
+│   │   ├── values_deepseek_v3_671b_gpu.yaml
 │   │   ├── torchtitan_common.py      # shared validation and metric emitters
 │   │   ├── torchtitan_train.py       # GPU recipes (pytorch/torchtitan main)
 │   │   ├── torchtitan_tpu_train.py   # TPU recipes (google-pytorch/torchtitan main)
@@ -364,9 +369,10 @@ helm install tt-llama70b-tpu \
   --set workload.ranksPerNode=8
 ```
 
-MoE presets layer on top of `values_base.yaml` and use FP32 weights and FP32
-AdamW. Pass `--set workload.precisionDtype=bfloat16` (or GPU-only
-`--set workload.optimMomentDtype=bfloat16`) for smaller clusters:
+MoE presets layer on top of `values_base.yaml`. The Qwen3.5 presets use FP32
+weights and FP32 AdamW. The DeepSeek-V3 preset uses BF16 because FP32 runs out
+of memory on 16 B200 nodes. Pass `--set workload.precisionDtype=bfloat16` (or
+GPU-only `--set workload.optimMomentDtype=bfloat16`) for smaller clusters:
 
 ```bash
 # Qwen3.5-397B-A17B multimodal VL on 12x 8-B200 GPUs (WebDataset *.tar input)
@@ -383,6 +389,14 @@ helm install tt-qwen397b-tpu \
   -f gcsfs/tests/perf/macrobenchmarks/workloads/torchtitan/helm_chart/values_base.yaml \
   -f gcsfs/tests/perf/macrobenchmarks/workloads/torchtitan/helm_chart/values_qwen3_5_397b_tpu.yaml \
   --set serviceAccount=<kubernetes-service-account> \
+  --set gcsfs.datasetPath=gs://<bucket>/<parquet-dataset-dir> \
+  --set gcsfs.ckptWritePath=gs://<bucket>/checkpoints
+
+# DeepSeek-V3 671B on 16x 8-B200 GPUs (Parquet input, GPU only, BF16)
+helm install tt-ds671b-gpu \
+  gcsfs/tests/perf/macrobenchmarks/workloads/torchtitan/helm_chart \
+  -f gcsfs/tests/perf/macrobenchmarks/workloads/torchtitan/helm_chart/values_base.yaml \
+  -f gcsfs/tests/perf/macrobenchmarks/workloads/torchtitan/helm_chart/values_deepseek_v3_671b_gpu.yaml \
   --set gcsfs.datasetPath=gs://<bucket>/<parquet-dataset-dir> \
   --set gcsfs.ckptWritePath=gs://<bucket>/checkpoints
 ```

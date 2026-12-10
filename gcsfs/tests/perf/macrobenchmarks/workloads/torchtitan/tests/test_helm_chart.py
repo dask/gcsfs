@@ -333,6 +333,23 @@ class TestHelmChartRendering:
                 },
                 "4x4x4",
             ),
+            (
+                "values_deepseek_v3_671b_gpu.yaml",
+                (),
+                {
+                    "ACCELERATOR": "gpu",
+                    "TORCHTITAN_MODEL": "deepseek_v3_671b",
+                    "TORCHTITAN_FLAVOR": "671B",
+                    "WORLD_SIZE": "128",
+                    "TENSOR_PARALLEL_SIZE": "1",
+                    "DATA_PARALLEL_SIZE": "32",
+                    "PIPELINE_PARALLEL_SIZE": "4",
+                    "EXPERT_PARALLEL_SIZE": "8",
+                    "PRECISION_DTYPE": "bfloat16",
+                    "MODEL_ID": "gs://huggingface-model-weights/DeepSeek-V3.1-Base",
+                },
+                None,
+            ),
         ],
     )
     def test_model_presets_render_valid_parallelism(
@@ -349,6 +366,7 @@ class TestHelmChartRendering:
         assert env["DATASET_PATH"] == ""
         assert env["CKPT_WRITE_PATH"] == ""
         # Presets that keep the recipes' FP32 default leave PRECISION_DTYPE unset.
+        # DeepSeek-V3 sets bfloat16 because FP32 runs out of memory on 16 nodes.
         assert env.get("PRECISION_DTYPE") == expected_env.get("PRECISION_DTYPE")
         # Every shipped preset must pass shared 6D parallelism validation.
         degrees = common.compute_parallelism_degrees(
@@ -534,6 +552,16 @@ class TestHelmChartRendering:
             ),
             (
                 "tt-tpu",
+                (*TPU_REQUIRED_SETS, "workload.model=deepseek_v3_671b"),
+                "workload.model=deepseek_v3_671b is only supported when accelerator=gpu",
+            ),
+            (
+                "tt-llama70b",
+                ("workload.model=deepseek_v3_671b",),
+                'workload.modelFlavor="70B" is not a deepseek_v3_671b flavor',
+            ),
+            (
+                "tt-tpu",
                 (*TPU_REQUIRED_SETS, "workload.optimMomentDtype=bfloat16"),
                 "workload.optimMomentDtype is only supported when accelerator=gpu",
             ),
@@ -610,6 +638,10 @@ class TestLauncherFailFast:
             (
                 {"TORCHTITAN_MODEL": "unknown_model"},
                 "TORCHTITAN_MODEL must be one of",
+            ),
+            (
+                {"ACCELERATOR": "tpu", "TORCHTITAN_MODEL": "deepseek_v3_671b"},
+                "TORCHTITAN_MODEL=deepseek_v3_671b is only supported when ACCELERATOR=gpu",
             ),
         ],
     )
@@ -699,6 +731,7 @@ class TestLauncherFailFast:
         [
             ("gpu", "llama3_70b", "llama3_70b_gcsfs"),
             ("gpu", "qwen3_5_397b", "qwen3_5_397b_gcsfs"),
+            ("gpu", "deepseek_v3_671b", "deepseek_v3_671b_gcsfs"),
             ("tpu", "llama3_70b", "llama3_70b_tpu_gcsfs"),
             ("tpu", "qwen3_5_397b", "qwen3_5_397b_tpu_gcsfs"),
         ],
