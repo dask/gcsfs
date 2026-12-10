@@ -3107,7 +3107,13 @@ class GCSFile(fsspec.spec.AbstractBufferedFile):
         # explicit.
         if self.mode != "rb":
             raise RuntimeError("Pickling a writeable file is not supported")
-        cache_type = None if self.cache_source == "default" else self.cache_type
+        cache_name = getattr(self.cache, "name", None)
+        if cache_name and cache_name != self.cache_type:
+            # The cache was replaced after open, e.g. blockcache:: opens with
+            # cache_type="none" and then installs an MMapCache: replay that cache.
+            cache_type = cache_name
+        else:
+            cache_type = None if self.cache_source == "default" else self.cache_type
         return fsspec.spec.reopen, (
             self.fs,
             self.path,
