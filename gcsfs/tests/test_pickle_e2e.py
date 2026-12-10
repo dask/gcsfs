@@ -38,6 +38,7 @@ DataLoader, Dask and multiprocessing default to on most platforms.
 from __future__ import annotations
 
 import base64
+import logging
 import multiprocessing
 import os
 import pickle
@@ -343,6 +344,18 @@ def _prefix(bucket):
     return f"{bucket}/pickle-e2e-{uuid.uuid4().hex}"
 
 
+def _cleanup_prefix(fs, prefix):
+    """Best-effort removal of a test prefix, like conftest's ``_cleanup_gcs``.
+
+    A cleanup error is logged instead of raised, so it never replaces the test
+    result; the tests check their data before cleanup runs.
+    """
+    try:
+        fs.rm(prefix, recursive=True)
+    except Exception as e:
+        logging.warning(f"Failed to clean up {prefix}: {e}")
+
+
 @pytest.fixture
 def populate_bucket():
     """Overrides the conftest fixture: these tests only use their own prefix.
@@ -360,7 +373,7 @@ def seeded(gcs):
     try:
         yield prefix
     finally:
-        gcs.rm(prefix, recursive=True)
+        _cleanup_prefix(gcs, prefix)
 
 
 def _filesystems(gcs):
@@ -524,7 +537,7 @@ def test_hns_filesystem_pickled_to_child(gcs_hns, child, serializer):
         _assert_requests_tagged(res["records"], expect_grpc=True)
         _assert_data_paths("hns", res["records"], layout, grpc_read, grpc_write)
     finally:
-        fs.rm(prefix, recursive=True)
+        _cleanup_prefix(fs, prefix)
 
 
 def _zonal_round_trip(fs, bucket, child, serializer, label):
@@ -566,7 +579,7 @@ def _zonal_round_trip(fs, bucket, child, serializer, label):
         _assert_requests_tagged(res["records"], expect_grpc=True)
         _assert_data_paths(f"{label} fs", res["records"], layout, True, grpc_write)
     finally:
-        fs.rm(prefix, recursive=True)
+        _cleanup_prefix(fs, prefix)
 
 
 @requires_real_gcs
