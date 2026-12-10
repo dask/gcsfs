@@ -2414,6 +2414,38 @@ def test_merge_source_generations_forwarded():
     mock_cache_update.assert_awaited_once_with(TEST_BUCKET + "/joined")
 
 
+def test_bucket_only_calls_quote_bucket_name_in_request_url():
+    """Bucket-only rmdir/info/PATCH must not interpolate the raw bucket into the URL.
+
+    A bucket name like ``a#b`` must travel through ``_format_path``'s quoting
+    (the variadic-args path) like every other call site, so it cannot truncate
+    the request path as a URL fragment (#1263).
+    """
+    fs = CoreGCSFileSystem(token="anon", skip_instance_cache=True)
+    calls = []
+
+    async def fake_call(*args, **kwargs):
+        calls.append((args, kwargs))
+        if args[0] == "GET":
+            return {"name": "a#b"}
+        return {}, b""
+
+    with mock.patch.object(fs, "_call", side_effect=fake_call):
+        fs.rmdir("a#b")
+        fs.info("a#b")
+        fs.make_bucket_requester_pays("a#b", state=False)
+
+    assert [c[0] for c in calls] == [
+        ("DELETE", "b/{}", "a#b"),
+        ("GET", "b/{}", "a#b"),
+        ("PATCH", "b/{}", "a#b"),
+    ]
+    assert calls[0][1]["json_out"] is False
+    # _format_path percent-encodes the interpolated bucket, so the '#' cannot
+    # truncate the request path as a URL fragment.
+    assert fs._format_path("b/{}", ["a#b"]) == f"{fs.base}b/a%23b"
+
+
 def test_bigger_than_block_read(gcs):
     with gcs.open(TEST_BUCKET + "/2014-01-01.csv", "rb", block_size=3) as f:
         out = []

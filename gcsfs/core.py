@@ -817,7 +817,7 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
         # this is really some form of setACL/chmod
         # perhaps should be automatic if gcs.requester_pays
         json = {"billing": {"requesterPays": state}}
-        await self._call("PATCH", f"b/{path}", json=json)
+        await self._call("PATCH", "b/{}", path, json=json)
 
     make_bucket_requester_pays = asyn.sync_wrapper(_make_bucket_requester_pays)
 
@@ -1305,7 +1305,7 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
         bucket = bucket.rstrip("/")
         if "/" in bucket:
             return
-        await self._call("DELETE", "b/" + bucket, json_out=False)
+        await self._call("DELETE", "b/{}", bucket, json_out=False)
         self.invalidate_cache(bucket)
         self.invalidate_cache("")
         self.invalidate_storage_layout_cache(bucket)
@@ -1329,7 +1329,7 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
         path = self._strip_protocol(path).rstrip("/")
         if "/" not in path:
             try:
-                out = await self._call("GET", f"b/{path}", json_out=True)
+                out = await self._call("GET", "b/{}", path, json_out=True)
                 out.update(size=0, type="directory")
             except OSError:
                 # GET bucket failed, try ls; will have no metadata
