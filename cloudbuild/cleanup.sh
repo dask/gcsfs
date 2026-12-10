@@ -12,6 +12,11 @@ WORKERS_HNS_RCU="${WORKERS_HNS_RCU:-1}"
 LEAKED_RCU_MAX_AGE_SECS="${LEAKED_RCU_MAX_AGE_SECS:-14400}"
 BACKGROUND_PIDS=()
 
+# Background deletes run at most this many at a time. Starting all ~45 at once
+# runs the e2-medium Cloud Build worker (4 GB) out of memory.
+MAX_PARALLEL_JOBS="${MAX_PARALLEL_JOBS:-8}"
+BACKGROUND_FAILED=0
+
 worker_count() {
     local workers="$1"
     if [[ "${workers}" =~ ^[0-9]+$ ]] && (( workers > 0 )); then
@@ -46,6 +51,28 @@ wait_for_background_jobs() {
     return "${status}"
 }
 
+# Blocks until fewer than MAX_PARALLEL_JOBS background jobs are running. Jobs
+# reaped here leave BACKGROUND_PIDS, and a failure sets BACKGROUND_FAILED.
+wait_for_free_slot() {
+    local pid
+    local p
+    local remaining
+    while (( ${#BACKGROUND_PIDS[@]} >= MAX_PARALLEL_JOBS )); do
+        pid=""
+        if ! wait -n -p pid "${BACKGROUND_PIDS[@]}"; then
+            echo "A background job failed!"
+            BACKGROUND_FAILED=1
+        fi
+        remaining=()
+        for p in "${BACKGROUND_PIDS[@]}"; do
+            if [[ "${p}" != "${pid}" ]]; then
+                remaining+=("${p}")
+            fi
+        done
+        BACKGROUND_PIDS=("${remaining[@]}")
+    done
+}
+
 delete_bucket() {
     local bucket="$1"
     shift
@@ -69,6 +96,7 @@ delete_bucket_variants() {
     shift 2
 
     while IFS= read -r suffix; do
+        wait_for_free_slot
         delete_bucket "gs://${bucket_base}${suffix}" "$@" &
         BACKGROUND_PIDS+=("$!")
     done < <(worker_suffixes "${workers}")
@@ -93,6 +121,7 @@ delete_rcu_bucket_variants() {
     local cache_zone="$3"
 
     while IFS= read -r suffix; do
+        wait_for_free_slot
         delete_rcu_bucket "${bucket_base}${suffix}" "${cache_zone}" &
         BACKGROUND_PIDS+=("$!")
     done < <(worker_suffixes "${workers}")
@@ -162,19 +191,21 @@ delete_bucket_variants "${WORKERS_ZONAL_CORE}" "gcsfs-test-zonal-core-${SHORT_BU
 delete_bucket_variants "${WORKERS_HNS}" "gcsfs-test-hns-req-pay-${SHORT_BUILD_ID}" --billing-project="${PROJECT_ID}"
 delete_bucket_variants "${WORKERS_STANDARD}" "gcsfs-test-standard-req-pay-${SHORT_BUILD_ID}" --billing-project="${PROJECT_ID}"
 for adk_bucket in standard hns zonal; do
+    wait_for_free_slot
     delete_bucket "gs://gcsfs-test-adk-${adk_bucket}-${SHORT_BUILD_ID}" &
     BACKGROUND_PIDS+=("$!")
 done
 delete_rcu_bucket_variants "${WORKERS_RCU}" "gcsfs-test-rcu-${SHORT_BUILD_ID}" "${ZONE}"
 delete_rcu_bucket_variants "${WORKERS_HNS_RCU}" "gcsfs-test-hns-rcu-${SHORT_BUILD_ID}" "${ZONE}"
 if [[ -n "${RCU_CROSS_ZONE:-}" ]]; then
+    wait_for_free_slot
     delete_rcu_bucket "gcsfs-test-rcu-cross-zone-${SHORT_BUILD_ID}" "${RCU_CROSS_ZONE}" &
     BACKGROUND_PIDS+=("$!")
 fi
 
 cleanup_leaked_rcu_buckets
 
-if ! wait_for_background_jobs; then
+if ! wait_for_background_jobs || (( BACKGROUND_FAILED )); then
     echo "ALERT: GCSFS E2E Cleanup Failed. Some testing resources may have leaked."
     exit 0
 fi
