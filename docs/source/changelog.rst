@@ -4,150 +4,151 @@ Changelog
 Note: in some releases, there are no changes, because we always guarantee
 releasing in step with fsspec.
 
-Unreleased
-----------
+2026.12.0
+---------
 
-* ``GCSFileSystem.sign()`` no longer falls back to Application Default
-  Credentials when the effective signing credentials are anonymous or missing
-  (unless explicit signing ``credentials``, an authenticated ``client``, or
-  both ``service_account_email`` and ``access_token`` are provided); it raises
-  ``ValueError`` instead, including when explicit
-  ``credentials=AnonymousCredentials()`` or only one ``signBlob`` parameter is
-  passed. Explicit ``None`` values for ``credentials``,
-  ``service_account_email``, ``access_token``, or ``client`` are now ignored so
-  credentials without a private key (such as Compute Engine or Workload
-  Identity) still auto-populate IAM ``signBlob`` parameters (#1192).
-* ``get()`` / ``get_file()`` on Zonal and RCU buckets now honours ``consistency``
-  (``"size"``, ``"md5"`` or ``"crc32c"``, from the call or the filesystem default)
-  on single-stream gRPC downloads. A hash mismatch raises ``ChecksumError`` and
-  the local file is removed. If the object metadata has no such hash,
-  ``NotImplementedError`` is raised instead of skipping the check; this is always
-  the case for ``"md5"`` on Zonal buckets, whose objects have no MD5.
-* Fix generation parsing for object names containing literal ``#``, ``?``,
-  or URL-like text (#1129).
-* Reject generation-qualified overwrites instead of silently using live
-  objects. Zonal append is unchanged (#1129).
-* **gcsfs now requires** ``requests>=2.33.0`` (released 2026-03-25). Older
-  releases have known security advisories (CVE-2024-35195, CVE-2024-47081 and
-  CVE-2026-25645), and ``google-api-core>=2.31.0`` already requires this
-  version, so most installs are unaffected. If your environment pins an older
-  ``requests``, or ``urllib3<1.26`` or ``certifi<2023.5.7`` (which
-  ``requests`` 2.33.0 no longer accepts), upgrade them with
-  ``pip install -U "requests>=2.33.0"`` (the ``requests`` API is unchanged
-  across 2.x), or stay on gcsfs 2026.10.x until you can.
-* **The storage control gRPC channel (bucket-layout lookup and HNS folder
-  operations) now sends keepalive pings** (every 30 s while a call is open,
-  20 s to answer). A connection that dies silently in the middle of a call is
-  now replaced within that call, instead of every later call on it (the
-  bucket-layout lookup on the first operation on each bucket, and HNS ``mv``,
-  ``makedirs``, ``rm``, ``info``) timing out after its 60 s retry budget until
-  the operating system gives up on the socket, which can take about 15 minutes.
-* **HTTP requests no longer wait forever for a response.** ``requests_timeout``
-  now defaults to a 30 s connect and 60 s read timeout with no total limit, so
-  a request whose response never arrives fails and is retried instead of
-  hanging the call, while long uploads and downloads that keep receiving data
-  are unaffected. A ``timeout`` in ``session_kwargs`` is now honored when
-  ``requests_timeout`` is not given (#633). Pass
-  ``requests_timeout=aiohttp.ClientTimeout()`` to restore the old unbounded
-  behavior.
-* **Bucket layout lookup failures no longer change HNS results or slow down
-  emulators.** Previously any failed ``get_storage_layout`` lookup silently
-  fell back to flat-bucket behavior and was repeated on every operation:
-  against fake-gcs-server and other ``http://`` endpoints each operation
-  spent 30-100 s retrying a lookup that can never succeed there, and on HNS
-  buckets a transient failure made ``mv`` of a folder move nothing,
-  ``makedirs`` and ``rmdir`` do nothing, and ``rm -r`` leave folders behind.
-  Now ``http://`` endpoints skip the lookup; other non-default endpoints try
-  once until a lookup succeeds on that instance (after which they follow the
-  default endpoint's rules); on an endpoint known to serve Storage Control,
-  only an explicit list of non-retryable errors (``PermissionDenied``,
-  anonymous ``Unauthenticated``, ``InvalidArgument``, ``FailedPrecondition``,
-  and ``MethodNotImplemented``) falls back, plus ``Unauthenticated`` for a
-  caller with a client certificate (mTLS) until a lookup succeeds on the
-  instance, since the gRPC lookup presents no certificate and certificate-bound
-  tokens are accepted only over mTLS. Fallbacks are stored separately
-  from real answers and re-checked after 5 minutes (or immediately on
-  ``invalidate_storage_layout_cache()``); missing buckets are never remembered.
-  Any other error — transient failures after retries, rejected credentials for
-  a non-anonymous caller, or unexpected statuses such as ``Cancelled`` and
-  ``Aborted`` — raises instead of falling back: during a Storage Control
-  outage, the first operation on a bucket fails after about 60 s instead of
-  silently using flat semantics (#1110).
-* With ``token=None`` and no default credentials, the gRPC clients of
-  ``ExtendedGcsFileSystem`` now use anonymous credentials, as they already
-  did for ``token="anon"``, instead of looking for default credentials
-  themselves on every bucket-layout lookup (#1109).
-* An empty ``GOOGLE_CLOUD_UNIVERSE_DOMAIN`` is treated as unset
-  (``googleapis.com``), as in google-cloud-storage. Before, requests went to
-  ``https://storage.``, and the gRPC clients of ``ExtendedGcsFileSystem``
-  failed to start.
-* Creating or deleting a bucket through ``ExtendedGcsFileSystem`` now forgets
-  its cached layout. Before, a bucket deleted and created again with another
-  layout kept the old one on the same filesystem instance; for example, a
-  bucket recreated as HNS stayed cached as flat and ``makedirs`` created no
-  folder.
-* Continue credential discovery when cached tokens belong to a different project
-  or access level; explicit ``token="cache"`` now reports a missing match.
-* ``sign()`` now works with credentials that have no private key, such as
-  Compute Engine and GKE Workload Identity credentials. When the credentials
-  cannot sign, the URL is signed through the IAM Credentials ``signBlob`` API
-  using the service account's email and access token; the service account
-  needs the ``roles/iam.serviceAccountTokenCreator`` role on itself.
-  ``service_account_email`` and ``access_token`` can also be passed explicitly,
-  and explicitly passed ``credentials`` are used as given (#653).
-* **Recursive** ``rm()`` **now limits how many batch delete requests are in
-  flight**: at most 4 by default on standard buckets and 15 on HNS (including
-  zonal) buckets (new ``concurrency`` argument, e.g.
-  ``fs.rm(path, recursive=True, concurrency=10)``). Deletes count as writes,
-  so these defaults stay well below the initial write rate of each bucket type
-  (see the
-  `request rate guidelines <https://cloud.google.com/storage/docs/request-rate>`_
-  and the `HNS overview <https://cloud.google.com/storage/docs/hns-overview>`_),
-  leaving headroom for other writes to the same bucket. Pass a higher
-  ``concurrency`` for buckets that have already scaled up.
-* Restored the ``USE_EXPERIMENTAL_ADAPTIVE_PREFETCHING`` environment variable and the
-  ``use_experimental_adaptive_prefetching`` ``open()`` argument. Setting either to false
-  when ``cache_type`` is not set turns off the default ``adaptive`` cache and falls back
-  to ``readahead``, as in 2026.8.x (#1172).
-* **Automatic usage telemetry for HTTP and gRPC requests.** ``gcsfs`` now
-  attaches a web-safe base64-encoded ``GcsfsFeatures`` protobuf payload in the
-  ``x-goog-storage-gcsfs-features`` header (for both HTTP requests and gRPC
-  Storage Control RPCs / Rapid and Rapid Cache Ultra stream opens), recording
-  only:
+**Breaking Changes & Packaging**
 
-  - the outermost recognized calling framework (19 libraries: ``pandas``,
-    ``polars``, ``dask``, ``ray``, ``spark``, ``pyarrow``, ``duckdb``,
-    ``xarray``, ``fastparquet``, ``torch``, ``torchdata``, ``lightning``,
-    ``datasets``, ``transformers``, ``orbax``, ``tensorstore``,
-    ``tensorflow``, ``jax``, and the Agent Development Kit ``google.adk`` as
-    ``adk``; other ``google`` packages such as ``google-auth`` and
-    ``google-cloud-storage`` are not reported as a framework),
+* **Python 3.11 or newer is now required.** Support for Python 3.10 has been
+  dropped. Supported versions are Python 3.11 through 3.14 (#1147).
+* **Updated dependency minimums.** GCSFS now requires requests 2.33.0+
+  (resolving CVE-2024-35195, CVE-2024-47081, and CVE-2026-25645, which
+  google-api-core 2.31.0+ already requires), google-cloud-storage 3.15.0+,
+  google-cloud-storage-control 1.14.0+, and proto-plus 1.26.1+. Environments
+  pinning older requests, urllib3 below 1.26, or certifi below 2023.5.7 should
+  upgrade them or stay on 2026.10.x. The fsspec 2026.9.0 minimum is unchanged
+  (#1134, #1135, #1160, #1222).
+* **Improved stall protection:** HTTP requests now use default connect and read
+  timeouts. The ``requests_timeout`` setting defaults to a 30s connect timeout
+  and a 60s read timeout with no total limit, so stalled responses fail and
+  retry instead of hanging. Active transfers that keep receiving data are
+  unaffected. Any timeout set in ``session_kwargs`` now applies when
+  ``requests_timeout`` is unset. Pass ``requests_timeout=aiohttp.ClientTimeout()``
+  to restore unbounded waits (#1202, fixes #633).
+* **Bucket layout lookup failures now fail closed.** Previously, any failed
+  Storage Control lookup silently fell back to flat-bucket behavior on every
+  call, breaking HNS folder operations during transient outages and adding 30 to
+  100 s of retry delay against local emulators. Now HTTP endpoints skip the
+  lookup, other custom endpoints probe once until a lookup succeeds, and only
+  explicit non-retryable errors (permission, invalid argument, unimplemented, or
+  initial mTLS auth errors) fall back for 5 minutes or until
+  ``invalidate_storage_layout_cache()`` is called. Transient failures and
+  rejected credentials now raise an error after retries (#1203, fixes #1110,
+  #1109).
+* **URL signing no longer falls back to Application Default Credentials for
+  anonymous callers.** Calling ``sign()`` with anonymous or missing credentials
+  now raises ValueError unless you pass explicit signing credentials, an
+  authenticated client, or both ``service_account_email`` and ``access_token``.
+  Explicit None values for those parameters are ignored so keyless credentials
+  still auto-populate IAM signing fields (#1192).
+* **Write paths reject generation-qualified destinations.** Passing a
+  generation suffix on a destination in pipe_file, write-mode open, or merge now
+  raises an error instead of modifying the live object. Zonal append is
+  unchanged (#1129, #1190).
+* **Size consistency mismatches now raise ChecksumError.** Previously they
+  relied on assert statements, which raised AssertionError and were skipped
+  under ``python -O`` (#1107).
+
+**New Features**
+
+* **Automatic usage telemetry for HTTP and gRPC requests.** GCSFS attaches a
+  base64-encoded protobuf payload in the ``x-goog-storage-gcsfs-features``
+  header on HTTP requests, Storage Control calls, and zonal stream opens.
+  It records only:
+
+  - the outermost recognized calling framework across 19 libraries (pandas,
+    polars, dask, ray, spark, pyarrow, duckdb, xarray, fastparquet, torch,
+    torchdata, lightning, datasets, transformers, orbax, tensorstore,
+    tensorflow, jax, and google.adk),
   - the top-level public filesystem method name or post-open file operation
-    (``file_read``, ``file_write``, etc.),
-  - whether five allowlisted method flags (``recursive``, ``detail``,
-    ``withdirs``, ``prefix``, ``cache_options``) are enabled (truthy,
-    including defaults) on the outermost call, never raw argument values, and
-  - the compute environment category (``gce``, ``gke``, or ``oth``), detected
-    once per process without blocking storage calls (GCP hardware is recognized
-    on Linux and Windows; other operating systems report ``oth``).
+    (such as read or write),
+  - whether five allowlisted flags (recursive, detail, withdirs, prefix, and
+    cache_options) are enabled on the outermost call, never their values, and
+  - the compute environment category (GCE, GKE, or other), detected once per
+    process on Linux and Windows without blocking storage calls.
 
-  The ``User-Agent`` header carries no usage-attribution tokens (only
-  ``python-gcsfs/<version>`` and, on HTTP reads, the existing
-  ``cache_type/<type>[:e|:d]`` token). No user data, paths, argument values,
-  credentials, or cluster/instance names are ever collected. Telemetry can be
-  disabled immediately at any time by setting ``DO_NOT_TRACK=1`` or
-  ``GCSFS_NO_TELEMETRY=true``. See :doc:`telemetry` for details (#1097, #1098,
-  #1054, #1128, #1140, #1145, #1148, #1155, #1160, #1161, #1162, #1164, #1165,
-  #1176, #1193, #1220).
-* **Zero-copy gRPC reads for Rapid and Rapid Cache Ultra buckets.** When opening
-  a gRPC read stream (``init_mrd``), ``gcsfs`` sets
-  ``GCS_PYTHON_CLIENT_ZERO_COPY_BIDI_READ=1`` if unset (set ``=0`` to keep the
-  SDK's generated parser) and passes ``accepts_memoryview=True`` to
-  ``AsyncMultiRangeDownloader.download_ranges`` when the installed
-  ``google-cloud-storage`` supports that keyword, while the read sinks
-  (``PartialView`` and ``DirectMemmoveBuffer``) copy directly from any
-  contiguous bytes-like object (raising ``ValueError`` for non-contiguous
-  views) (#1195).
+  User-Agent stays free of usage-attribution tokens (keeping only python-gcsfs
+  version and the existing read cache token). No user data, paths, argument
+  values, credentials, or cluster and instance names are collected. Set
+  ``DO_NOT_TRACK=1`` or ``GCSFS_NO_TELEMETRY=true`` to disable telemetry at any
+  time. See :doc:`telemetry` for details (#1097, #1098, #1054, #1128, #1140,
+  #1145, #1148, #1155, #1160, #1161, #1162, #1164, #1165, #1176, #1193, #1220,
+  #1226, #1254).
+* **Compare-and-swap writes** via ``if_generation_match`` (use 0 for exclusive
+  create), including Zonal gRPC preconditions when supported (#1102, #1131).
+* **Keyless URL signing via IAM signBlob** on Compute Engine and GKE Workload
+  Identity, plus explicit credential and token overrides (#1100, fixes #653).
+* **Zonal gRPC writes** now preserve ``content_type``, ``metadata``, and
+  ``fixed_key_metadata``, and support ``kms_key_name`` (#1237, #1187).
+* **Filesystem-level** ``cache_type`` **defaults** for ``open()``, and restored
+  ``USE_EXPERIMENTAL_ADAPTIVE_PREFETCHING=false`` opt-out to readahead (#1173,
+  #1172).
+
+**Performance Improvements**
+
+* **Faster zonal cat_ranges and parallel reader stream opens.** Zonal
+  cat_ranges groups ranges per object and splits them across pooled Multi-Range
+  Downloader streams in batched calls, and the pool opens new streams outside
+  its lock. Across the 19-case zonal cat_ranges microbenchmark suite, geomean
+  median latency dropped from 1.683 s to 0.745 s (2.26x faster) (#1077, #1078).
+* **Faster HNS folder renames.** Folder renames poll long-running operations
+  starting at 0.2 s and scaling at 20% of elapsed time (capped at 30 s), bounded
+  by ``poll_timeout=300`` s by default (disable with ``fast_lro_polling=False``
+  or ``FSSPEC_GCS_FAST_LRO_POLLING=false``). Cancelling a rename cancels the
+  server-side operation, and post-submit errors invalidate cached listings
+  instead of falling back to object copy and delete. In real-GCS benchmarks,
+  median post-completion wait dropped from 3.63 s to 0.53 s at 1,024 folders and
+  from 11.57 s to 2.14 s at 4,096 folders (#1096).
+* **Faster HNS recursive deletes.** Raised the default delete batch size on HNS
+  and zonal filesystems from 20 to 100 to match standard buckets, and skipped
+  redundant per-folder placeholder HTTP delete requests during unbounded
+  recursive deletes (#1116, #1117).
+
+**Bug Fixes & Improvements**
+
+*Reliability*
+
+* Added HTTP/2 keepalive pings on Storage Control connections to recover faster
+  from dead sockets (#1205).
+* Capped recursive delete concurrency by default (4 standard, 15 HNS/zonal;
+  configurable via ``concurrency``) (#1169, #1197).
+
+*Security and auth*
+
+* Used TLS instead of unencrypted channels for anonymous gRPC on HTTPS
+  endpoints (#1230).
+* Randomized simple multipart upload boundaries and rejected newlines in
+  ``content_type`` (#1186, #1188).
+* Sent raw OAuth token checks via POST body and scrubbed tokens from error
+  messages (#1189).
+* Fixed credential fallback past mismatched cached tokens, anonymous gRPC
+  fallback, and empty ``GOOGLE_CLOUD_UNIVERSE_DOMAIN`` (#1136, #1203).
+
+*Zonal and HNS*
+
+* Fixed Zonal checksum validation, ``generation`` reads, persisted object sizes,
+  and final-chunk short-read warnings (#1125, #1156, #1194, #1198, #1221).
+* Fixed HNS cache trailing slashes, recursive folder cache updates, layout
+  resets on bucket create/delete, and coexisting file/folder deletes (#1119,
+  #1120, #1143, #1203).
+
+*Files, versioning, and inventory*
+
+* Cleaned up failed opens and aborted partial Zonal writes when a ``with`` block
+  raises (#1139, #1199, #1200).
+* Added Zonal read-handle pickling, ``size``, no-op ``flush()``, and bytes-like
+  buffer writes (NumPy, memoryview) (#1139, #1167, #1171).
+* Fixed versioned reads on ``#``/``?``/URL-like names and preserved source
+  generations in ``merge`` (#1129, #1190).
+* Escaped Storage Insights URL path segments and fixed quoted CSV parsing in
+  inventory reports (#1185, #1246).
+
+**Contributor Tooling: Agent Skills**
+
+* **Security guardrails and audit skill.** Added repository security rules
+  (``_agents/rules/security.md``) and an on-demand security audit skill
+  (``_agents/skills/security-audit/``) for coding agents working in GCSFS
+  (#1209).
 
 2026.10.0
 ---------
