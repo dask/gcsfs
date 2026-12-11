@@ -258,7 +258,7 @@ case "$TEST_SUITE" in
     fi
     {
       git init --quiet "${ADK_DIR}" &&
-        git -C "${ADK_DIR}" fetch --quiet --depth 1 https://github.com/google/adk-python.git "${ADK_REF:-main}" &&
+        git -C "${ADK_DIR}" fetch --quiet --depth 1 -- https://github.com/google/adk-python.git "${ADK_REF:-main}" &&
         git -C "${ADK_DIR}" checkout --quiet FETCH_HEAD &&
         echo "adk-python commit: $(git -C "${ADK_DIR}" rev-parse HEAD)" &&
         cd "${ADK_DIR}" &&
@@ -282,8 +282,9 @@ case "$TEST_SUITE" in
     export ADK_FSSPEC_GCS_HNS_URI="gs://gcsfs-test-adk-hns-${SHORT_BUILD_ID}"
     export ADK_FSSPEC_GCS_RAPID_URI="gs://gcsfs-test-adk-zonal-${SHORT_BUILD_ID}"
     raise_fd_limit
-    # Same per-test limit as gcsfs's own suites (pyproject.toml addopts).
-    run_pytest "${ARGS[@]}" --timeout=1800 tests/integration/integrations/fsspec_artifacts/ || STATUS=$?
+    # Same per-test limit as gcsfs's own suites (pyproject.toml addopts). The thread
+    # method still fires when a test hangs inside asyncio.to_thread.
+    run_pytest "${ARGS[@]}" --timeout=1800 --timeout-method=thread tests/integration/integrations/fsspec_artifacts/ || STATUS=$?
     ;;
 esac
 

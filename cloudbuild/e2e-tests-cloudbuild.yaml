@@ -21,9 +21,9 @@ substitutions:
   _TEST_ENV_VARS: "SHORT_BUILD_ID='${_SHORT_BUILD_ID}' PROJECT_ID='${PROJECT_ID}' REGION='${_REGION}' KEY_RING='${_GCSFS_KEY_RING_NAME}' KEY_NAME='${_GCSFS_KEY_NAME}'"
   _INSTALL_FSSPEC_HEAD: "false"
   _INSTALL_GCSFS_FROM_PYPI: "false"
-  # adk-python branch, tag or commit for the adk suite. Pin a known-good commit
-  # here if ADK main breaks.
-  _ADK_REF: "main"
+  # adk-python commit for the adk suite. Use a full 40-character SHA, because
+  # git fetch --depth 1 can't fetch a short one. Bump it to test newer ADK.
+  _ADK_REF: "3a5027d8d5265a4600507834b09a46135b810e51"
   _MACHINE_TYPE: "n2-standard-16"
   # Per-suite pytest-xdist worker counts. The heavy suites (standard, hns) run nearly
   # all of gcsfs/ and are the wall-clock long poles, so they get more workers; zonal
