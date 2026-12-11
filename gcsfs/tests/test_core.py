@@ -2434,10 +2434,12 @@ def test_bucket_only_calls_quote_bucket_name_in_request_url():
         fs.rmdir("a#b")
         fs.info("a#b")
         fs.make_bucket_requester_pays("a#b", state=False)
+        fs.make_bucket_requester_pays("a#b/", state=False)
 
     assert [c[0] for c in calls] == [
         ("DELETE", "b/{}", "a#b"),
         ("GET", "b/{}", "a#b"),
+        ("PATCH", "b/{}", "a#b"),
         ("PATCH", "b/{}", "a#b"),
     ]
     assert calls[0][1]["json_out"] is False

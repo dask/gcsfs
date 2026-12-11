@@ -816,6 +816,7 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
     async def _make_bucket_requester_pays(self, path, state=True):
         # this is really some form of setACL/chmod
         # perhaps should be automatic if gcs.requester_pays
+        path = path.rstrip("/")
         json = {"billing": {"requesterPays": state}}
         await self._call("PATCH", "b/{}", path, json=json)
 
