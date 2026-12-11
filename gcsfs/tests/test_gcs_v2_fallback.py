@@ -89,9 +89,7 @@ async def test_initiate_upload_falls_back_to_http_without_extended_gcsfs(monkeyp
     _block_extended_imports(monkeypatch)
     fs = mock.MagicMock(spec=GCSFileSystem)
     fs._location = "https://storage.googleapis.com"
-    session_url = (
-        "https://storage.googleapis.com/upload/storage/v1/b/bkt/o?upload_id=abc123456789"
-    )
+    session_url = "https://storage.googleapis.com/upload/storage/v1/b/bkt/o?upload_id=abc123456789"
     fs._call = mock.AsyncMock(return_value=({"Location": session_url}, b""))
 
     loc = await initiate_upload(fs, "bkt", "dir/file.bin")
