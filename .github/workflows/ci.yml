@@ -106,18 +106,27 @@ jobs:
   subsystembenchmark-unit-tests:
     name: Subsystem benchmark unit tests (${{ matrix.shard }})
     runs-on: ubuntu-latest
-    # Sharded across four parallel runners; the slowest shard runs in ~8 min.
+    # Sharded across four parallel runners; slowest shard finishes in ~10 min.
     timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
-        shard:
-          - pytorch-torchrun
-          - pytorch-other
-          - checkpointing-other
-          - dataloading-and-common
+        include:
+          - shard: pytorch-torchrun
+            targets: gcsfs/tests/perf/subsystembenchmarks/checkpointing/pytorch/tests
+            marker: torchrun
+          - shard: pytorch-other
+            targets: gcsfs/tests/perf/subsystembenchmarks/checkpointing/pytorch/tests
+            marker: not torchrun
+          - shard: checkpointing-other
+            targets: gcsfs/tests/perf/subsystembenchmarks/checkpointing
+            ignore: gcsfs/tests/perf/subsystembenchmarks/checkpointing/pytorch/tests
+          - shard: dataloading-and-common
+            targets: gcsfs/tests/perf/_common gcsfs/tests/perf/subsystembenchmarks
+            ignore: gcsfs/tests/perf/subsystembenchmarks/checkpointing
     env:
       STORAGE_EMULATOR_HOST: http://localhost:4443
+      PYTHON_VERSION: "3.12"
     steps:
       - name: Checkout source
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -126,19 +135,20 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
-          python-version: "3.12"
-          cache: pip
-          cache-dependency-path: |
-            .github/workflows/ci.yml
-            gcsfs/tests/perf/subsystembenchmarks/requirements-cpu.txt
-            gcsfs/tests/perf/subsystembenchmarks/checkpointing/pytorch/requirements-common.txt
-            gcsfs/tests/perf/subsystembenchmarks/*/*/requirements.txt
+          python-version: ${{ env.PYTHON_VERSION }}
+      - name: Cache pip downloads (CPU wheels)
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/pip
+          key: subsystem-pip-cpu-v1-${{ runner.os }}-py${{ env.PYTHON_VERSION }}-${{ hashFiles('gcsfs/tests/perf/subsystembenchmarks/requirements-cpu.txt', 'gcsfs/tests/perf/subsystembenchmarks/checkpointing/pytorch/requirements-common.txt', 'gcsfs/tests/perf/subsystembenchmarks/*/*/requirements.txt') }}
+          restore-keys: |
+            subsystem-pip-cpu-v1-${{ runner.os }}-py${{ env.PYTHON_VERSION }}-
       - name: Install subsystem benchmark dependencies
-        # Pre-install CPU-only torch before resolving group requirements against
-        # PyPI so non-torch packages never pull from PyTorch's index, then
-        # install local editable gcsfs last so its floors win over framework caps.
+        # Pre-install CPU-only torch without transitive deps from PyTorch's CPU
+        # index so every non-torch package resolves from PyPI, then install local
+        # editable gcsfs last so its floors win over framework caps.
         run: |
-          python -m pip install --index-url https://download.pytorch.org/whl/cpu \
+          python -m pip install --no-deps --index-url https://download.pytorch.org/whl/cpu \
             -r gcsfs/tests/perf/subsystembenchmarks/requirements-cpu.txt
           req_args=(-r gcsfs/tests/perf/subsystembenchmarks/requirements-cpu.txt)
           if [ -f gcsfs/tests/perf/subsystembenchmarks/checkpointing/pytorch/requirements-common.txt ]; then
@@ -155,25 +165,23 @@ jobs:
       - name: Run subsystem benchmark unit tests
         env:
           SHARD: ${{ matrix.shard }}
+          TARGETS: ${{ matrix.targets }}
+          IGNORE: ${{ matrix.ignore }}
+          MARKER: ${{ matrix.marker }}
         run: |
-          case "$SHARD" in
-            pytorch-torchrun)
-              pytest gcsfs/tests/perf/subsystembenchmarks/checkpointing/pytorch/tests -k torchrun --run-benchmarks-infra
-              ;;
-            pytorch-other)
-              pytest gcsfs/tests/perf/subsystembenchmarks/checkpointing/pytorch/tests -k "not torchrun" --run-benchmarks-infra
-              ;;
-            checkpointing-other)
-              pytest gcsfs/tests/perf/subsystembenchmarks/checkpointing --ignore=gcsfs/tests/perf/subsystembenchmarks/checkpointing/pytorch/tests --run-benchmarks-infra
-              ;;
-            dataloading-and-common)
-              pytest gcsfs/tests/perf/_common gcsfs/tests/perf/subsystembenchmarks --ignore=gcsfs/tests/perf/subsystembenchmarks/checkpointing --run-benchmarks-infra
-              ;;
-            *)
-              echo "Unknown shard: $SHARD" >&2
-              exit 1
-              ;;
-          esac
+          if [[ -z "$TARGETS" ]]; then
+            echo "Missing targets for shard: $SHARD" >&2
+            exit 1
+          fi
+          read -r -a args <<< "$TARGETS"
+          if [[ -n "$IGNORE" ]]; then
+            args+=("--ignore=$IGNORE")
+          fi
+          if [[ -n "$MARKER" ]]; then
+            args+=(-m "$MARKER")
+          fi
+          args+=(--run-benchmarks-infra)
+          pytest "${args[@]}"
 
   adk-macrobenchmark-unit-tests:
     name: ADK macrobenchmark unit tests

@@ -76,6 +76,7 @@ markers = [
     "requires_real_gcs: mark test as requiring real Google Cloud Storage",
     "requires_hns: mark test as requiring Hierarchical Namespace (HNS) bucket support",
     "requires_rapid: mark test as requiring zonal (Rapid) bucket support",
+    "torchrun: mark test as launching live torchrun subprocesses",
 ]
 
 [tool.isort]

@@ -57,6 +57,7 @@ def _run_standalone_torchrun(op: str, spec_file: str, result_file: str | None = 
     assert proc.returncode == 0, f"{op} failed:\n{proc.stdout}\n{proc.stderr}"
 
 
+@pytest.mark.torchrun
 def test_worker_save_and_verify_saved_roundtrip(tmp_path, tiny_models):
     params = make_params(
         tiny_models["llama"],
@@ -100,6 +101,7 @@ def test_worker_save_and_verify_saved_roundtrip(tmp_path, tiny_models):
     _run_standalone_torchrun("verify_saved", verify_spec)
 
 
+@pytest.mark.torchrun
 def test_worker_save_source_and_load_roundtrip(tmp_path, tiny_models):
     params = make_params(
         tiny_models["llama"],
