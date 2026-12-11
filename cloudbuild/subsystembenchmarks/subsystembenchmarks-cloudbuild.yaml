@@ -11,6 +11,8 @@ substitutions:
   _HF_TOKEN: ""
   _MODEL_ID: "gs://huggingface-model-weights/Llama-3.1-8B"
   _BOOT_DISK_SIZE: "200GB"
+  _MODE: "nightly"  # nightly | ci (per-PR trigger: buckets use the IAM-scoped <prefix>-ci- names)
+  _CI_MODEL_ID: ""  # _MODE=ci only: gs:// model copy the CI VM service account can read
 
 steps:
   # 1. Generate a persistent SSH key for this build run.
@@ -45,6 +47,8 @@ steps:
       - "_HF_TOKEN=${_HF_TOKEN}"
       - "_MODEL_ID=${_MODEL_ID}"
       - "_BOOT_DISK_SIZE=${_BOOT_DISK_SIZE}"
+      - "_MODE=${_MODE}"
+      - "_CI_MODEL_ID=${_CI_MODEL_ID}"
       - "PROJECT_ID=${PROJECT_ID}"
     args:
       - "-c"
@@ -66,13 +70,27 @@ steps:
           *) echo "ERROR: unknown _BUCKET_TYPE '$${_BUCKET_TYPE}'"; exit 1;;
         esac
 
+        case "$${_MODE}" in
+          nightly|ci) ;;
+          *) echo "ERROR: unknown _MODE '$${_MODE}' (expected nightly or ci)"; exit 1;;
+        esac
+
+        # The per-PR CI VM service account may only create <prefix>-ci-* buckets and
+        # read _CI_MODEL_ID, so _MODE=ci switches the bucket names and model to those.
+        BUCKET_KIND=$${_BUCKET_TYPE}
+        MODEL_ID=$${_MODEL_ID}
+        if [ "$${_MODE}" = "ci" ]; then
+          BUCKET_KIND=ci
+          MODEL_ID=$${_CI_MODEL_ID:-$${_MODEL_ID}}
+        fi
+
         ZONE="$${_ZONE}"
         REGION="$${ZONE%-*}"
 
         # The benchmark creates a bucket PER CASE (read amplification is only attributable
         # that way -- see dataloading/bucket.py), so cloudbuild hands it a name prefix
         # instead of a bucket, and sweeps anything the run leaks at the end.
-        BUCKET_PREFIX=$${_INFRA_PREFIX}-$${_BUCKET_TYPE}-$${SHORT_BUILD_ID}
+        BUCKET_PREFIX=$${_INFRA_PREFIX}-$${BUCKET_KIND}-$${SHORT_BUILD_ID}
         RESULTS_BUCKET=$${_INFRA_PREFIX}-run-results
         VM_NAME=$${_INFRA_PREFIX}-vm-$${SHORT_BUILD_ID}
         {
@@ -92,7 +110,7 @@ steps:
           printf 'export SWEEP_AXES=%q\n' "$${_SWEEP_AXES}"
           printf 'export FILTER=%q\n' "$${_FILTER}"
           printf 'export HF_TOKEN=%q\n' "$${_HF_TOKEN}"
-          printf 'export MODEL_ID=%q\n' "$${_MODEL_ID}"
+          printf 'export MODEL_ID=%q\n' "$${MODEL_ID}"
           printf 'export BOOT_DISK_SIZE=%q\n' "$${_BOOT_DISK_SIZE}"
         } > /workspace/build_vars.env
     waitFor: ["-"]
