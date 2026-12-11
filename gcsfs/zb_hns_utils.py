@@ -996,9 +996,9 @@ class MRDPool:
         # MRD still being driven by a round-robin sharer is never closed/requeued
         # out from under it.
         self._inflight = {}
-        # Idle cached MRDs skipped by scale-up because they were opened before
-        # an append (see _is_stale). close() closes them; closing them in
-        # get_mrd() would need an await, and a cancellation there leaks them.
+        # Idle cached MRDs skipped because their persisted_size is stale (see
+        # _is_stale). close() closes them; closing them in get_mrd() would need
+        # an await, and a cancellation there leaks them.
         self._stale_mrds = []
 
     def _mark_inflight(self, mrd):
@@ -1042,18 +1042,20 @@ class MRDPool:
         return mrd
 
     def _is_stale(self, mrd):
-        """True if an idle cached MRD was opened before the object grew.
+        """True if an idle cached MRD has an out-of-date persisted size.
 
         Appends keep an unfinalized object's generation, and so does finalizing
         it afterwards, so the cache can hold idle MRDs under this pool's key
-        whose persisted_size is older than the one this pool was initialized
-        with.
+        whose persisted_size differs from the pool's. Reject any size mismatch
+        once finalized, or smaller sizes while unfinalized.
         """
-        return (
-            isinstance(self.persisted_size, int)
-            and isinstance(mrd.persisted_size, int)
-            and mrd.persisted_size < self.persisted_size
-        )
+        if not (
+            isinstance(self.persisted_size, int) and isinstance(mrd.persisted_size, int)
+        ):
+            return False
+        if self.finalized:
+            return mrd.persisted_size != self.persisted_size
+        return mrd.persisted_size < self.persisted_size
 
     def _take_idle_mrd(self):
         """Pops the first idle cached MRD that is not stale, or returns None.
@@ -1076,8 +1078,8 @@ class MRDPool:
 
             if not self._initialized and self._active_count == 0:
                 if self.finalized:
-                    # Reuse an idle cached MRD unless it was opened before the
-                    # object reached its finalized size.
+                    # Reuse an idle cached MRD only when its persisted_size
+                    # matches the finalized size.
                     size = (self.details or {}).get("size")
                     if isinstance(size, int):
                         self.persisted_size = size
@@ -1100,9 +1102,10 @@ class MRDPool:
 
         If a downloader is available in the pool, it is yielded immediately. If the
         pool is empty but hasn't reached `pool_size`, a new downloader is spawned
-        on demand or fetched from the cache. Cached downloaders opened before
-        the object grew are skipped. Automatically
-        returns the downloader to the free queue upon exit.
+        on demand or fetched from the cache. Cached downloaders with a stale
+        `persisted_size` (smaller when unfinalized, or different when finalized)
+        are skipped. Automatically returns the downloader to the free queue upon
+        exit.
 
         Yields:
             AsyncMultiRangeDownloader: An active downloader ready for requests.

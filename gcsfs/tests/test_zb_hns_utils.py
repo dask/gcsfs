@@ -2583,13 +2583,20 @@ async def test_mrd_pool_unfinalized_scale_up_skips_stale_idle_mrd(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "stale_size",
+    [
+        pytest.param(100, id="smaller"),
+        pytest.param(300, id="larger"),
+    ],
+)
 @mock.patch("gcsfs.zb_hns_utils.init_mrd", new_callable=mock.AsyncMock)
 async def test_mrd_pool_finalized_scale_up_skips_stale_idle_mrd(
-    init_mrd_mock, mock_cache, mock_gcsfs
+    init_mrd_mock, mock_cache, mock_gcsfs, stale_size
 ):
-    # Finalizing after an append keeps the generation, so idle MRDs opened
-    # before the append are still cached under the finalized pool's key.
-    stale_mrd = _mrd_with_size(100)
+    # Finalized pools must reject any cached MRD whose persisted_size differs
+    # from the finalized size (whether smaller pre-append or larger/drifted).
+    stale_mrd = _mrd_with_size(stale_size)
     mock_cache.queue.append(stale_mrd)
     created_mrd = _mrd_with_size(200)
     init_mrd_mock.return_value = created_mrd
