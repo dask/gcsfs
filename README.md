@@ -25,7 +25,7 @@ pip install "gcsfs[rapid]"
 conda install -c conda-forge gcsfs
 ```
 
-> **Note:** Fresh installs of `pip install gcsfs` pull the latest `google-cloud-storage` (3.x), which enables Rapid and HNS buckets automatically. If your environment pins `google-cloud-storage<3` (for example, alongside `apache-beam[gcp]<=2.73.0`), `gcsfs` automatically falls back to standard `GCSFileSystem` for standard buckets (including Adaptive Concurrent Prefetching). To explicitly enforce Rapid/HNS dependencies, install `pip install "gcsfs[rapid]"` or upgrade `google-cloud-storage>=3.14.1`.
+> **Note:** Fresh installs of `pip install gcsfs` pull the latest `google-cloud-storage` (3.x), which enables Rapid and HNS buckets automatically. If your environment pins `google-cloud-storage<3.14.1` (for example, alongside `apache-beam[gcp]<=2.73.0`), `gcsfs` automatically falls back to standard `GCSFileSystem` for standard buckets (including Adaptive Concurrent Prefetching). To explicitly enforce Rapid/HNS dependencies, install `pip install "gcsfs[rapid]"` or upgrade `google-cloud-storage>=3.14.1`.
 
 ### Basic Usage
 

@@ -19,7 +19,7 @@ Under the Hood: The ``ExtendedFileSystem``
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 .. note::
-   ``ExtendedGcsFileSystem`` (used for both HNS and Rapid buckets) requires ``google-cloud-storage>=3.14.1``. To enforce this dependency explicitly, install ``pip install "gcsfs[rapid]"``. If ``google-cloud-storage<3`` is pinned in your environment, ``gcsfs`` logs a warning and falls back to standard flat-namespace ``GCSFileSystem``.
+   ``ExtendedGcsFileSystem`` (used for both HNS and Rapid buckets) requires ``google-cloud-storage>=3.14.1``. To enforce this dependency explicitly, install ``pip install "gcsfs[rapid]"``. If ``google-cloud-storage<3.14.1`` is pinned in your environment, ``gcsfs`` logs a warning and falls back to standard flat-namespace ``GCSFileSystem``.
 
 ``gcsfs`` utilizes the ``ExtendedFileSystem`` class under the hood (implemented in `gcsfs/extended_gcsfs.py <https://github.com/fsspec/gcsfs/blob/main/gcsfs/extended_gcsfs.py>`_).
 

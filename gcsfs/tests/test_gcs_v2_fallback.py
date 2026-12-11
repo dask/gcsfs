@@ -43,7 +43,10 @@ def test_zb_hns_utils_imports_without_google_cloud_storage_asyncio(monkeypatch):
 
 
 def test_gcsfs_init_falls_back_to_core_gcsfilesystem(monkeypatch, caplog):
+    import google.cloud.storage as gcs_sdk
+
     _block_extended_imports(monkeypatch)
+    monkeypatch.setattr(gcs_sdk, "__version__", "3.14.1")
     monkeypatch.delenv("GCSFS_EXPERIMENTAL_ZB_HNS_SUPPORT", raising=False)
     orig_modules = {
         name: mod for name, mod in sys.modules.items() if name.startswith("gcsfs")
@@ -60,6 +63,43 @@ def test_gcsfs_init_falls_back_to_core_gcsfilesystem(monkeypatch, caplog):
             if name.startswith("gcsfs"):
                 sys.modules.pop(name, None)
         sys.modules.update(orig_modules)
+
+
+@pytest.mark.parametrize(
+    "version_str", ["2.19.0", "3.11.0", "3.13.1", "3.14.0", "3.14.1.dev0"]
+)
+def test_gcsfs_init_falls_back_when_gcs_version_below_floor(
+    monkeypatch, caplog, version_str
+):
+    import google.cloud.storage as gcs_sdk
+
+    monkeypatch.setattr(gcs_sdk, "__version__", version_str)
+    monkeypatch.delenv("GCSFS_EXPERIMENTAL_ZB_HNS_SUPPORT", raising=False)
+    orig_modules = {
+        name: mod for name, mod in sys.modules.items() if name.startswith("gcsfs")
+    }
+    for name in list(orig_modules):
+        sys.modules.pop(name, None)
+    try:
+        with caplog.at_level("WARNING", logger="gcsfs"):
+            mod = importlib.import_module("gcsfs")
+            assert mod.GCSFileSystem is mod.core.GCSFileSystem
+        assert any(
+            version_str in rec.message and "gcsfs[rapid]" in rec.message
+            for rec in caplog.records
+        )
+    finally:
+        for name in list(sys.modules):
+            if name.startswith("gcsfs"):
+                sys.modules.pop(name, None)
+        sys.modules.update(orig_modules)
+
+
+@pytest.mark.parametrize("version_str", ["3.14.1", "3.18.1", "3.19.0.dev0"])
+def test_is_gcs_version_supported_accepts_floor_and_newer(version_str):
+    import gcsfs
+
+    assert gcsfs._is_gcs_version_supported(version_str) is True
 
 
 @pytest.mark.asyncio

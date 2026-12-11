@@ -23,7 +23,7 @@ objects of the type used by zarr.
    you can revert to the previous implementation by setting the environment variable
    ``GCSFS_EXPERIMENTAL_ZB_HNS_SUPPORT=false`` before importing ``gcsfs``.
    Rapid and HNS support via ``ExtendedGcsFileSystem`` requires ``google-cloud-storage>=3.14.1``
-   (install with ``pip install "gcsfs[rapid]"``); if ``google-cloud-storage<3`` is installed,
+   (install with ``pip install "gcsfs[rapid]"``); if ``google-cloud-storage<3.14.1`` is installed,
    ``gcsfs`` logs a warning and falls back to core ``GCSFileSystem`` for standard buckets.
 
 Installation
@@ -50,7 +50,7 @@ Rapid (Zonal) and Hierarchical Namespace (HNS) buckets:
 
 .. note::
    Standard buckets (including default Adaptive Concurrent Prefetching) also work in
-   environments that pin ``google-cloud-storage<3`` (for example, alongside older
+   environments that pin ``google-cloud-storage<3.14.1`` (for example, alongside older
    ``apache-beam`` releases); in that case ``gcsfs`` falls back automatically to core
    ``GCSFileSystem``.
 
