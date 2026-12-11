@@ -102,6 +102,26 @@ def test_is_gcs_version_supported_accepts_floor_and_newer(version_str):
     assert gcsfs._is_gcs_version_supported(version_str) is True
 
 
+@pytest.mark.parametrize("version_str", [None, "", "unknown", "invalid"])
+def test_is_gcs_version_supported_rejects_invalid(version_str):
+    import gcsfs
+
+    assert gcsfs._is_gcs_version_supported(version_str) is False
+
+
+def test_get_gcs_version_falls_back_to_importlib_metadata():
+    import gcsfs
+
+    with mock.patch.dict("sys.modules", {"google.cloud.storage": None}):
+        with mock.patch("importlib.metadata.version", return_value="3.14.1"):
+            assert gcsfs._get_gcs_version() == "3.14.1"
+
+        with mock.patch(
+            "importlib.metadata.version", side_effect=ImportError("not installed")
+        ):
+            assert gcsfs._get_gcs_version() is None
+
+
 @pytest.mark.asyncio
 async def test_upload_chunk_falls_back_to_http_without_extended_gcsfs(monkeypatch):
     _block_extended_imports(monkeypatch)
