@@ -588,13 +588,9 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
     async def _get_threshold_for_disk_reads(self, bucket):
         return 100 * 1024 * 1024
 
-    # Clean up the aiohttp session
-    #
-    # This can run from the main thread if invoked via the weakref callback.
-    # This can happen even if the `loop` parameter belongs to another thread
-    # (e.g. the fsspec IO worker). The control flow here is intended to attempt
-    # in-thread asynchronous cleanup first, then fallback to synchronous
-    # cleanup (which can handle cross-thread calls).
+    # Weakref cleanup is best-effort. Do not schedule against a stopped
+    # session loop. Async callers that own the loop should await aclose_session
+    # before shutting it down.
     @staticmethod
     def close_session(loop, session: aiohttp.ClientSession, asynchronous=False):
         if session is None or session.closed:
@@ -604,7 +600,10 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
             current_loop = asyncio.get_running_loop()
         except RuntimeError:
             current_loop = None
-        if loop:
+        owner = getattr(session, "_loop", None)
+        if owner is not None and not owner.is_running():
+            force_close = True
+        elif loop:
             # an explicit loop was set
             if loop.is_running():
                 loop.create_task(session.close())
@@ -622,10 +621,29 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
             force_close = True
         if force_close:
             # during shutdown, this is the fallback
+            if not session.connector_owner:
+                session.detach()
+                return
             connector = getattr(session, "_connector", None)
             if connector is not None:
                 # close after loop is dead
                 connector._close()
+
+    async def aclose_session(self):
+        """Close the HTTP session before stopping the owning event loop.
+
+        Await this on the loop that opened the session, after all requests
+        using this filesystem have finished. Do not reuse the filesystem for
+        HTTP requests after closing. Borrowed connectors remain open.
+        """
+        session = self._session
+        if session is None or session.closed:
+            return
+        if asyncio.get_running_loop() is not session._loop:
+            raise RuntimeError(
+                "aclose_session() must be awaited on the session's event loop"
+            )
+        await session.close()
 
     async def _set_session(self):
         if self._session is None:

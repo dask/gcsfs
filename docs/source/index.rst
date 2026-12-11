@@ -183,10 +183,18 @@ await the client creation before making any GCS call.
 .. code-block:: python
 
     async def run_program():
-        gcs = GCSFileSystem(asynchronous=True)
-        print(await gcs._ls(""))
+        gcs = GCSFileSystem(asynchronous=True, skip_instance_cache=True)
+        try:
+            print(await gcs._ls(""))
+        finally:
+            await gcs.aclose_session()
 
     asyncio.run(run_program())  # or call from your async code
+
+Await ``aclose_session()`` on the HTTP session's event loop after outstanding
+requests finish and before stopping the loop. Do not rely on garbage collection
+to close a session during loop shutdown. Use a new filesystem for later
+requests. This method closes only the HTTP session, not borrowed connectors.
 
 Concurrent async operations are also used internally for bulk operations
 such as ``pipe/cat``, ``get/put``, ``cp/mv/rm``. The async calls are
