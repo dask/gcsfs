@@ -76,6 +76,8 @@ for group in "${GROUP_LIST[@]}"; do
   (
     python3 -m venv "$venv"
     "$venv/bin/pip" install --quiet --upgrade pip
+    # Pre-install CPU-only torch before resolving group requirements against PyPI.
+    "$venv/bin/pip" install --quiet --index-url https://download.pytorch.org/whl/cpu -r "$SSB/requirements-cpu.txt"
     "$venv/bin/pip" install --quiet -r "$SSB/requirements-cpu.txt" -r "$SSB/$group/requirements.txt"
   ) >"$CI_DIR/install-${group//\//-}.log" 2>&1 &
   INSTALL_PIDS+=("$!")

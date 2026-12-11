@@ -1029,6 +1029,25 @@ def test_setup_and_run_ci_keep_main_install_order():
     )
 
 
+_PYTORCH_CPU_INDEX = "https://download.pytorch.org/whl/cpu"
+
+
+def test_run_ci_preinstalls_cpu_torch_without_affecting_nightly_setup():
+    ci_text = open(_RUN_CI).read()
+    cpu_preinstall = f'install --quiet --index-url {_PYTORCH_CPU_INDEX} -r "$SSB/requirements-cpu.txt"'
+    combined_install = 'install --quiet -r "$SSB/requirements-cpu.txt" -r "$SSB/$group/requirements.txt"'
+    assert cpu_preinstall in ci_text
+    assert ci_text.index(cpu_preinstall) < ci_text.index(combined_install)
+
+    # Nightly setup.sh can run on GPU VMs and must not force the CPU wheel index.
+    setup_text = open(
+        os.path.join(
+            _REPO_ROOT, "cloudbuild", "subsystembenchmarks", "scripts", "setup.sh"
+        )
+    ).read()
+    assert _PYTORCH_CPU_INDEX not in setup_text
+
+
 # --- GitHub Actions CI workflow (.github/workflows/ci.yml) ---------------------------
 
 _GITHUB_CI = os.path.join(_REPO_ROOT, ".github", "workflows", "ci.yml")
@@ -1049,6 +1068,44 @@ def _expected_ci_requirements():
     for group in run.discover_groups():
         expected.add(f"{ssb_rel}/{group}/requirements.txt")
     return expected
+
+
+def _run_ci_install_with_fake_pip(install_script, tmp_path):
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir(exist_ok=True)
+    calls_file = tmp_path / "pip_calls.jsonl"
+    calls_file.write_text("")
+
+    fake_python = bin_dir / "python"
+    fake_python.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, sys\n"
+        'with open(os.environ["PIP_CALLS"], "a") as f:\n'
+        '    f.write(json.dumps(sys.argv[1:]) + "\\n")\n'
+    )
+    fake_python.chmod(0o755)
+    fake_pip = bin_dir / "pip"
+    fake_pip.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, sys\n"
+        'with open(os.environ["PIP_CALLS"], "a") as f:\n'
+        '    f.write(json.dumps(["-m", "pip", *sys.argv[1:]]) + "\\n")\n'
+    )
+    fake_pip.chmod(0o755)
+
+    env = {
+        "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        "PIP_CALLS": str(calls_file),
+    }
+    subprocess.run(
+        ["bash", "-eo", "pipefail", "-c", install_script],
+        cwd=_REPO_ROOT,
+        env=env,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return [json.loads(line) for line in calls_file.read_text().splitlines()]
 
 
 def test_ci_installs_every_group_requirements(tmp_path):
@@ -1082,44 +1139,10 @@ def test_ci_installs_every_group_requirements(tmp_path):
     assert group_glob in install_script
     subprocess.run(["bash", "-n"], input=install_script, text=True, check=True)
 
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
-    calls_file = tmp_path / "pip_calls.jsonl"
-    calls_file.touch()
-
-    fake_python = bin_dir / "python"
-    fake_python.write_text(
-        f"#!{sys.executable}\n"
-        "import json, os, sys\n"
-        'with open(os.environ["PIP_CALLS"], "a") as f:\n'
-        '    f.write(json.dumps(sys.argv[1:]) + "\\n")\n'
-    )
-    fake_python.chmod(0o755)
-    fake_pip = bin_dir / "pip"
-    fake_pip.write_text(
-        f"#!{sys.executable}\n"
-        "import json, os, sys\n"
-        'with open(os.environ["PIP_CALLS"], "a") as f:\n'
-        '    f.write(json.dumps(["-m", "pip", *sys.argv[1:]]) + "\\n")\n'
-    )
-    fake_pip.chmod(0o755)
-
-    env = {
-        "PATH": f"{bin_dir}:{os.environ['PATH']}",
-        "PIP_CALLS": str(calls_file),
-    }
-    subprocess.run(
-        ["bash", "-eo", "pipefail", "-c", install_script],
-        cwd=_REPO_ROOT,
-        env=env,
-        check=True,
-        capture_output=True,
-        text=True,
-    )
+    pip_calls = _run_ci_install_with_fake_pip(install_script, tmp_path)
 
     install_items = []
-    for line in calls_file.read_text().splitlines():
-        argv = json.loads(line)
+    for argv in pip_calls:
         if argv[:3] != ["-m", "pip", "install"]:
             continue
         i = 3
@@ -1156,31 +1179,174 @@ def test_ci_installs_every_group_requirements(tmp_path):
     )
 
 
-def test_ci_runs_common_and_subsystem_tests():
+def test_ci_preinstalls_cpu_torch_and_guards_against_cuda(tmp_path):
     job = _github_ci_job("subsystembenchmark-unit-tests")
-    (pytest_step,) = [s for s in job["steps"] if "pytest" in str(s.get("run", ""))]
-    run_text = re.sub(r"\\\n", " ", pytest_step["run"])
-    pytest_cmds = [
-        shlex.split(line)
-        for line in run_text.splitlines()
-        if line.strip() and not line.strip().startswith("#")
-    ]
-    matching = [
-        cmd
-        for cmd in pytest_cmds
-        if cmd and (cmd[0] == "pytest" or cmd[:3] == ["python", "-m", "pytest"])
-    ]
-    assert matching, f"no pytest invocation found in step: {run_text!r}"
+    steps = job["steps"]
 
-    def _has_target(cmd, target):
-        return any(arg.rstrip("/") == target for arg in cmd)
+    (setup_py_step,) = [
+        s for s in steps if str(s.get("uses", "")).startswith("actions/setup-python@")
+    ]
+    cache_patterns = [
+        line.strip()
+        for line in setup_py_step["with"]["cache-dependency-path"].splitlines()
+        if line.strip()
+    ]
+    assert ".github/workflows/ci.yml" in cache_patterns
 
-    assert any(
-        "--run-benchmarks-infra" in cmd
-        and _has_target(cmd, "gcsfs/tests/perf/_common")
-        and _has_target(cmd, "gcsfs/tests/perf/subsystembenchmarks")
-        for cmd in matching
-    ), (
-        "pytest step must run both _common and subsystembenchmarks with "
-        f"--run-benchmarks-infra: {matching}"
+    install_idx, install_step = next(
+        (i, s) for i, s in enumerate(steps) if "pip install" in str(s.get("run", ""))
     )
+    pip_calls = [
+        argv
+        for argv in _run_ci_install_with_fake_pip(install_step["run"], tmp_path)
+        if argv[:3] == ["-m", "pip", "install"]
+    ]
+    assert len(pip_calls) >= 3, pip_calls
+
+    # First pip install pulls only requirements-cpu.txt from PyTorch's CPU index.
+    cpu_call = pip_calls[0]
+    assert "--index-url" in cpu_call
+    assert cpu_call[cpu_call.index("--index-url") + 1] == _PYTORCH_CPU_INDEX
+    assert "gcsfs/tests/perf/subsystembenchmarks/requirements-cpu.txt" in cpu_call
+
+    # Subsequent PyPI installs must not override the index so non-torch wheels stay on PyPI.
+    for later_call in pip_calls[1:]:
+        assert "--index-url" not in later_call
+        assert "--extra-index-url" not in later_call
+
+    # A post-install step fails fast if a CUDA wheel ever slips in.
+    guard_steps = [
+        s
+        for s in steps[install_idx + 1 :]
+        if "torch.version.cuda is None" in str(s.get("run", ""))
+    ]
+    assert guard_steps, "missing post-install CPU-only torch verification step"
+
+
+def _parse_pytest_shard_argv(argv):
+    targets = set()
+    ignores = set()
+    k_expr = None
+    i = 0
+    while i < len(argv):
+        tok = argv[i]
+        if tok == "--ignore":
+            ignores.add(argv[i + 1].rstrip("/"))
+            i += 2
+        elif tok.startswith("--ignore="):
+            ignores.add(tok.split("=", 1)[1].rstrip("/"))
+            i += 1
+        elif tok == "-k":
+            assert k_expr is None, f"multiple -k flags in {argv}"
+            k_expr = argv[i + 1]
+            i += 2
+        elif tok.startswith("-k="):
+            assert k_expr is None, f"multiple -k flags in {argv}"
+            k_expr = tok.split("=", 1)[1]
+            i += 1
+        elif tok.startswith("-"):
+            i += 1
+        else:
+            targets.add(tok.rstrip("/"))
+            i += 1
+    return targets, ignores, k_expr
+
+
+def test_ci_runs_common_and_subsystem_tests(tmp_path):
+    job = _github_ci_job("subsystembenchmark-unit-tests")
+    shards = job["strategy"]["matrix"]["shard"]
+    assert shards and len(shards) == len(set(shards)), f"invalid shards: {shards}"
+
+    (pytest_step,) = [s for s in job["steps"] if "pytest" in str(s.get("run", ""))]
+    assert pytest_step.get("env", {}).get("SHARD") == "${{ matrix.shard }}"
+    run_script = pytest_step["run"]
+    subprocess.run(["bash", "-n"], input=run_script, text=True, check=True)
+
+    # Static 1:1 check between matrix.shard entries and bash case labels.
+    case_labels = re.findall(r"^\s*([A-Za-z0-9_.-]+)\)\s*$", run_script, re.M)
+    assert len(case_labels) == len(set(case_labels)), case_labels
+    assert set(case_labels) == set(
+        shards
+    ), f"case labels {sorted(case_labels)} != matrix shards {sorted(shards)}"
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    calls_file = tmp_path / "pytest_calls.jsonl"
+    fake_pytest = bin_dir / "pytest"
+    fake_pytest.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, sys\n"
+        'with open(os.environ["PYTEST_CALLS"], "a") as f:\n'
+        '    f.write(json.dumps(sys.argv[1:]) + "\\n")\n'
+    )
+    fake_pytest.chmod(0o755)
+    base_env = {
+        "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        "PYTEST_CALLS": str(calls_file),
+    }
+
+    # Unknown shard must fail rather than exit 0 without running tests.
+    bad_proc = subprocess.run(
+        ["bash", "-eo", "pipefail", "-c", run_script],
+        cwd=_REPO_ROOT,
+        env={**base_env, "SHARD": "__unknown_shard__"},
+        capture_output=True,
+        text=True,
+    )
+    assert bad_proc.returncode != 0
+
+    parsed = []
+    for shard in shards:
+        calls_file.write_text("")
+        subprocess.run(
+            ["bash", "-eo", "pipefail", "-c", run_script],
+            cwd=_REPO_ROOT,
+            env={**base_env, "SHARD": shard},
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        shard_calls = [
+            json.loads(line) for line in calls_file.read_text().splitlines() if line
+        ]
+        assert shard_calls, f"shard {shard!r} did not invoke pytest"
+        for argv in shard_calls:
+            assert (
+                "--run-benchmarks-infra" in argv
+            ), f"shard {shard!r} missing --run-benchmarks-infra: {argv}"
+            targets, ignores, k_expr = _parse_pytest_shard_argv(argv)
+            assert targets, f"shard {shard!r} has no test targets: {argv}"
+            for path in targets | ignores:
+                assert os.path.exists(
+                    os.path.join(_REPO_ROOT, path)
+                ), f"shard {shard!r} references missing path: {path}"
+            assert not any(
+                t == ig or t.startswith(f"{ig}/") for t in targets for ig in ignores
+            ), f"shard {shard!r} ignores its own target: {targets} vs {ignores}"
+            parsed.append((shard, targets, ignores, k_expr))
+
+    all_targets = {t for _, targets, _, _ in parsed for t in targets}
+    all_ignores = {ig for _, _, ignores, _ in parsed for ig in ignores}
+    assert "gcsfs/tests/perf/_common" in all_targets
+    assert "gcsfs/tests/perf/subsystembenchmarks" in all_targets
+    assert (
+        all_ignores <= all_targets
+    ), f"ignored paths not covered by any shard: {sorted(all_ignores - all_targets)}"
+
+    # Every -k filtered (targets, ignores) group must have an exact `not <expr>` sibling.
+    by_scope = {}
+    for _, targets, ignores, k_expr in parsed:
+        key = (tuple(sorted(targets)), tuple(sorted(ignores)))
+        by_scope.setdefault(key, []).append(k_expr)
+    for scope, k_exprs in by_scope.items():
+        if None in k_exprs:
+            continue
+        positives = {k for k in k_exprs if not k.startswith("not ")}
+        negatives = {k[4:] for k in k_exprs if k.startswith("not ")}
+        assert (
+            positives and positives == negatives
+        ), f"incomplete -k complement for {scope}: {k_exprs}"
+        for expr in positives:
+            assert not re.search(
+                r"\b(and|or)\b", expr
+            ), f"compound -k expression needs explicit parentheses: {expr!r}"
