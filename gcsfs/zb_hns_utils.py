@@ -12,13 +12,19 @@ from io import BytesIO
 
 from fsspec.asyn import FSTimeoutError
 from google.api_core.exceptions import NotFound
-from google.cloud.storage.asyncio.async_appendable_object_writer import (
-    _DEFAULT_FLUSH_INTERVAL_BYTES,
-    AsyncAppendableObjectWriter,
-)
-from google.cloud.storage.asyncio.async_multi_range_downloader import (
-    AsyncMultiRangeDownloader,
-)
+
+try:
+    from google.cloud.storage.asyncio.async_appendable_object_writer import (
+        _DEFAULT_FLUSH_INTERVAL_BYTES,
+        AsyncAppendableObjectWriter,
+    )
+    from google.cloud.storage.asyncio.async_multi_range_downloader import (
+        AsyncMultiRangeDownloader,
+    )
+except ImportError:  # google-cloud-storage < 3.x (standard buckets only)
+    _DEFAULT_FLUSH_INTERVAL_BYTES = None
+    AsyncAppendableObjectWriter = None
+    AsyncMultiRangeDownloader = None
 
 MRD_MAX_RANGES = 1000  # MRD supports up to 1000 ranges per request
 try:

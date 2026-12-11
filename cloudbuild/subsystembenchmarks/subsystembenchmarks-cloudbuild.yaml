@@ -11,6 +11,8 @@ substitutions:
   _HF_TOKEN: ""
   _MODEL_ID: "gs://huggingface-model-weights/Llama-3.1-8B"
   _BOOT_DISK_SIZE: "200GB"
+  _MODE: "nightly"
+  _CI_MODEL_ID: ""
 
 steps:
   # 1. Generate a persistent SSH key for this build run.
@@ -45,6 +47,8 @@ steps:
       - "_HF_TOKEN=${_HF_TOKEN}"
       - "_MODEL_ID=${_MODEL_ID}"
       - "_BOOT_DISK_SIZE=${_BOOT_DISK_SIZE}"
+      - "_MODE=${_MODE}"
+      - "_CI_MODEL_ID=${_CI_MODEL_ID}"
       - "PROJECT_ID=${PROJECT_ID}"
     args:
       - "-c"
@@ -61,10 +65,20 @@ steps:
           exit 1
         fi
 
-        case "$${_BUCKET_TYPE}" in
-          regional|zonal|hns) ;;
-          *) echo "ERROR: unknown _BUCKET_TYPE '$${_BUCKET_TYPE}'"; exit 1;;
+        case "$${_MODE}" in
+          nightly|ci) ;;
+          *) echo "ERROR: unknown _MODE '$${_MODE}' (expected nightly or ci)"; exit 1;;
         esac
+
+        if [ "$${_MODE}" = "ci" ]; then
+          BUCKET_KIND=ci
+        else
+          case "$${_BUCKET_TYPE}" in
+            regional|zonal|hns) ;;
+            *) echo "ERROR: unknown _BUCKET_TYPE '$${_BUCKET_TYPE}'"; exit 1;;
+          esac
+          BUCKET_KIND=$${_BUCKET_TYPE}
+        fi
 
         ZONE="$${_ZONE}"
         REGION="$${ZONE%-*}"
@@ -72,7 +86,7 @@ steps:
         # The benchmark creates a bucket PER CASE (read amplification is only attributable
         # that way -- see dataloading/bucket.py), so cloudbuild hands it a name prefix
         # instead of a bucket, and sweeps anything the run leaks at the end.
-        BUCKET_PREFIX=$${_INFRA_PREFIX}-$${_BUCKET_TYPE}-$${SHORT_BUILD_ID}
+        BUCKET_PREFIX=$${_INFRA_PREFIX}-$${BUCKET_KIND}-$${SHORT_BUILD_ID}
         RESULTS_BUCKET=$${_INFRA_PREFIX}-run-results
         VM_NAME=$${_INFRA_PREFIX}-vm-$${SHORT_BUILD_ID}
         {
@@ -94,6 +108,8 @@ steps:
           printf 'export HF_TOKEN=%q\n' "$${_HF_TOKEN}"
           printf 'export MODEL_ID=%q\n' "$${_MODEL_ID}"
           printf 'export BOOT_DISK_SIZE=%q\n' "$${_BOOT_DISK_SIZE}"
+          printf 'export MODE=%q\n' "$${_MODE}"
+          printf 'export CI_MODEL_ID=%q\n' "$${_CI_MODEL_ID}"
         } > /workspace/build_vars.env
     waitFor: ["-"]
 

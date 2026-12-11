@@ -29,12 +29,13 @@ dependencies = [
     "fsspec>=2026.9.0",
     "google-auth>=1.2",
     "google-auth-oauthlib",
-    "google-cloud-storage>=3.14.1",
+    "google-cloud-storage",
     "google-cloud-storage-control",
     "requests",
 ]
 
 [project.optional-dependencies]
+rapid = ["google-cloud-storage>=3.14.1"]
 gcsfuse = ["fusepy"]
 crc = ["crcmod"]
 dev = [

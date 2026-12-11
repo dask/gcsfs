@@ -2948,16 +2948,23 @@ async def upload_chunk(fs, location, data, offset, size, content_type):
     Uploads a chunk of data. This function has a conditional path to support
     experimental features for Zonal buckets to append data using gRPC.
     """
-    from google.cloud.storage.asyncio.async_appendable_object_writer import (
-        AsyncAppendableObjectWriter,
-    )
+    try:
+        from google.cloud.storage.asyncio.async_appendable_object_writer import (
+            AsyncAppendableObjectWriter,
+        )
 
-    from .extended_gcsfs import ExtendedGcsFileSystem
-    from .extended_gcsfs import upload_chunk as ext_upload_chunk
+        from .extended_gcsfs import ExtendedGcsFileSystem
+        from .extended_gcsfs import upload_chunk as ext_upload_chunk
+    except ImportError:
+        ExtendedGcsFileSystem = None
+        AsyncAppendableObjectWriter = None
+        ext_upload_chunk = None
 
     # location is AsyncAppendableObjectWriter only when ExtendedGcsFileSystem is used
-    if isinstance(fs, ExtendedGcsFileSystem) and isinstance(
-        location, AsyncAppendableObjectWriter
+    if (
+        ExtendedGcsFileSystem is not None
+        and isinstance(fs, ExtendedGcsFileSystem)
+        and isinstance(location, AsyncAppendableObjectWriter)
     ):
 
         return await ext_upload_chunk(fs, location, data, offset, size, content_type)
@@ -2999,12 +3006,20 @@ async def initiate_upload(
     experimental features for Zonal buckets to append data using gRPC, returning an
     "AsyncAppendableObjectWriter" instance as location.
     """
-    from .extended_gcsfs import ExtendedGcsFileSystem
-    from .extended_gcsfs import initiate_upload as ext_initiate_upload
+    try:
+        from .extended_gcsfs import ExtendedGcsFileSystem
+        from .extended_gcsfs import initiate_upload as ext_initiate_upload
+    except ImportError:
+        ExtendedGcsFileSystem = None
+        ext_initiate_upload = None
 
     # Explicit type checking is used to ensure only the ExtendedGcsFileSystem
     # enters this path, ruling out false positives from mocks or coincidentally matching attributes.
-    if isinstance(fs, ExtendedGcsFileSystem) and await fs._is_zonal_bucket(bucket):
+    if (
+        ExtendedGcsFileSystem is not None
+        and isinstance(fs, ExtendedGcsFileSystem)
+        and await fs._is_zonal_bucket(bucket)
+    ):
 
         return await ext_initiate_upload(
             fs,
@@ -3055,12 +3070,20 @@ async def simple_upload(
     Performs a simple, single-request upload. This function has a conditional path to support
     experimental features for Zonal buckets to upload data using gRPC.
     """
-    from .extended_gcsfs import ExtendedGcsFileSystem
-    from .extended_gcsfs import simple_upload as ext_simple_upload
+    try:
+        from .extended_gcsfs import ExtendedGcsFileSystem
+        from .extended_gcsfs import simple_upload as ext_simple_upload
+    except ImportError:
+        ExtendedGcsFileSystem = None
+        ext_simple_upload = None
 
     # Explicit type checking is used to ensure only the ExtendedGcsFileSystem
     # enters this path, ruling out false positives from mocks or coincidentally matching attributes.
-    if isinstance(fs, ExtendedGcsFileSystem) and await fs._is_zonal_bucket(bucket):
+    if (
+        ExtendedGcsFileSystem is not None
+        and isinstance(fs, ExtendedGcsFileSystem)
+        and await fs._is_zonal_bucket(bucket)
+    ):
 
         return await ext_simple_upload(
             fs,

@@ -4,6 +4,21 @@ Changelog
 Note: in some releases, there are no changes, because we always guarantee
 releasing in step with fsspec.
 
+2026.10.2
+---------
+
+* **Allow standard-bucket usage with** ``google-cloud-storage<3.14.1`` **and add** ``gcsfs[rapid]`` **extra.**
+  Relaxed the base ``google-cloud-storage>=3.14.1`` floor, gated
+  ``ExtendedGcsFileSystem`` registration on ``google-cloud-storage>=3.14.1``,
+  and guarded optional ``google.cloud.storage.asyncio`` /
+  ``ExtendedGcsFileSystem`` imports in ``gcsfs.zb_hns_utils`` and ``gcsfs.core``
+  (``upload_chunk``, ``initiate_upload``, ``simple_upload``). Environments
+  pinning ``google-cloud-storage<3.14.1`` (such as ``apache-beam[gcp]<=2.73.0``)
+  now gracefully fall back to core ``GCSFileSystem`` for standard buckets with
+  default Adaptive Concurrent Prefetching. Rapid (Zonal) and HNS bucket support
+  via ``ExtendedGcsFileSystem`` continues to require ``google-cloud-storage>=3.14.1``,
+  which can now be requested explicitly with ``pip install "gcsfs[rapid]"``.
+
 2026.10.1
 ---------
 

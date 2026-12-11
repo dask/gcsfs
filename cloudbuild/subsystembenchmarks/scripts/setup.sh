@@ -15,8 +15,10 @@ pip install --upgrade pip >/dev/null
 if [[ ! -d .git ]]; then
   export SETUPTOOLS_SCM_PRETEND_VERSION="0.0.0"
 fi
-pip install -e . >/dev/null
+# Install group requirements before gcsfs so pins like datasets==5.0.0 cannot
+# downgrade fsspec below gcsfs's required floor.
 pip install -r "gcsfs/tests/perf/subsystembenchmarks/$GROUP/requirements.txt" >/dev/null
+pip install -e ".[rapid]" >/dev/null
 
 if [[ "${GROUP}" == checkpointing/* ]] && [[ "${MODEL_ID:-}" == gs://* ]]; then
   echo "MODEL_ID is a GCS path: $MODEL_ID"

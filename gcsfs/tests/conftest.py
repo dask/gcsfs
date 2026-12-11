@@ -13,12 +13,8 @@ import pytest_asyncio
 import requests
 from fsspec import asyn
 from google.cloud import storage
-from google.cloud.storage.asyncio.async_appendable_object_writer import (
-    AsyncAppendableObjectWriter,
-)
 
 from gcsfs import GCSFileSystem
-from gcsfs.extended_gcsfs import BucketType
 from gcsfs.tests.settings import (
     TEST_BUCKET,
     TEST_HNS_BUCKET,
@@ -30,6 +26,16 @@ from gcsfs.tests.settings import (
     TEST_ZONAL_BUCKET,
 )
 from gcsfs.tests.utils import is_real_gcs
+
+try:
+    from google.cloud.storage.asyncio.async_appendable_object_writer import (
+        AsyncAppendableObjectWriter,
+    )
+
+    from gcsfs.extended_gcsfs import BucketType
+except ImportError:
+    AsyncAppendableObjectWriter = None
+    BucketType = None
 
 # Bucket type helpers
 is_real_gcs_bucket = is_real_gcs()

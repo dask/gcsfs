@@ -63,7 +63,10 @@ def _patch_get_bucket_type_for_emulator():
 
     from unittest import mock
 
-    from gcsfs.extended_gcsfs import BucketType
+    try:
+        from gcsfs.extended_gcsfs import BucketType
+    except ImportError:
+        return None
 
     return mock.patch(
         "gcsfs.extended_gcsfs.ExtendedGcsFileSystem._get_bucket_type",
