@@ -24,6 +24,8 @@ pip install pandas > /dev/null \
 pip install torch --index-url https://download.pytorch.org/whl/cpu > /dev/null \
     && pip install lightning > /dev/null \
     || echo "WARN: torch/lightning not installed; telemetry e2e torch/lightning tests will be skipped"
+pip install "zarr>=3" > /dev/null \
+    || echo "WARN: zarr not installed; telemetry e2e zarr tests will be skipped"
 if [ "$INSTALL_GCSFS_FROM_PYPI" = "true" ]; then
     echo '--- Installing gcsfs from PyPI ---'
     pip install gcsfs > /dev/null

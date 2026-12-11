@@ -114,6 +114,7 @@ def test_framework_detector_known_frameworks_mapping():
     assert detector.KNOWN_FRAMEWORKS["dask"] == "dask"
     assert detector.KNOWN_FRAMEWORKS["lightning"] == "lightning"
     assert detector.KNOWN_FRAMEWORKS["pytorch_lightning"] == "lightning"
+    assert detector.KNOWN_FRAMEWORKS["zarr"] == "zarr"
 
 
 def test_framework_detector_top_to_bottom_traversal(monkeypatch):
@@ -177,6 +178,47 @@ def test_framework_detector_google_adk(monkeypatch, module_names, expected):
 
     monkeypatch.setattr(sys, "_getframe", lambda: frame)
     assert FrameworkDetector().detect() == expected
+
+
+@pytest.mark.parametrize(
+    "module_names, expected",
+    [
+        (("zarr.storage", "gcsfs.core"), "zarr"),
+        # zarr v3 awaits gcsfs coroutines on its own `zarr_io` loop thread, where the
+        # caller's frames (e.g. xarray, dask) are not on the stack.
+        (
+            (
+                "threading",
+                "asyncio.base_events",
+                "asyncio.events",
+                "zarr.core.array",
+                "zarr.storage._fsspec",
+                "fsspec.asyn",
+                "gcsfs.core",
+            ),
+            "zarr",
+        ),
+        # zarr v2 runs in the caller's thread; the outermost framework still wins.
+        (("xarray.backends.zarr", "zarr.storage", "gcsfs.core"), "xarray"),
+        (("zarrita.store", "gcsfs.core"), None),
+    ],
+)
+def test_framework_detector_zarr(monkeypatch, module_names, expected):
+    frame = None
+    for module_name in module_names:
+        frame = _create_mock_frame(module_name, frame)
+
+    monkeypatch.setattr(sys, "_getframe", lambda: frame)
+    assert FrameworkDetector().detect() == expected
+
+
+def test_zarr_framework_round_trips_through_schema():
+    encoded = telemetry_schema.encode_features(
+        {Dimension.FRAMEWORK.value: "zarr", Dimension.METHOD.value: "cat_file"}
+    )
+    decoded = GcsfsFeatures.deserialize(base64.urlsafe_b64decode(encoded))
+    assert decoded.framework == GcsfsFramework.GCSFS_FRAMEWORK_ZARR == 20
+    assert decoded.method == GcsfsMethod.GCSFS_METHOD_CAT_FILE
 
 
 def test_framework_detector_handles_empty_and_invalid_frames(monkeypatch):
