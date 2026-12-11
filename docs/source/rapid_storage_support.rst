@@ -23,6 +23,19 @@ You can find detailed documentation on zonal bucket here: https://docs.cloud.goo
 
 Using Rapid Storage with ``gcsfs``
 ----------------------------------
+
+Installation & Prerequisites
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Rapid Storage requires ``google-cloud-storage>=3.14.1`` (for its gRPC ``AsyncMultiRangeDownloader`` and ``AsyncAppendableObjectWriter`` clients). Install ``gcsfs`` with the ``rapid`` extra to ensure the required SDK version is present:
+
+.. code-block:: bash
+
+    pip install "gcsfs[rapid]"
+
+.. note::
+   Fresh installs of ``pip install gcsfs`` resolve to the latest ``google-cloud-storage`` (3.x) and support Rapid Storage automatically. However, if your environment pins ``google-cloud-storage<3`` (for example, to satisfy older ``apache-beam`` constraints), ``gcsfs`` logs a warning at import time and falls back to the standard HTTP ``GCSFileSystem``. Upgrade ``google-cloud-storage>=3.14.1`` or install ``gcsfs[rapid]`` to use Rapid buckets.
+
 Rapid Storage is fully supported by gcsfs without any code changes needed. To interact with Rapid Storage,
 the underlying filesystem operations will automatically route through
 the newly added ``ExtendedGcsFileSystem`` designed to support multiple storage types like HNS and Rapid.

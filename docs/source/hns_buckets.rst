@@ -18,6 +18,9 @@ A `Hierarchical Namespace (HNS) <https://cloud.google.com/storage/docs/hns-overv
 Under the Hood: The ``ExtendedFileSystem``
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
+.. note::
+   ``ExtendedGcsFileSystem`` (used for both HNS and Rapid buckets) requires ``google-cloud-storage>=3.14.1``. To enforce this dependency explicitly, install ``pip install "gcsfs[rapid]"``. If ``google-cloud-storage<3`` is pinned in your environment, ``gcsfs`` logs a warning and falls back to standard flat-namespace ``GCSFileSystem``.
+
 ``gcsfs`` utilizes the ``ExtendedFileSystem`` class under the hood (implemented in `gcsfs/extended_gcsfs.py <https://github.com/fsspec/gcsfs/blob/main/gcsfs/extended_gcsfs.py>`_).
 
 Importantly, ``ExtendedFileSystem`` is designed to be fully backward-compatible. Before executing directory operations, it automatically identifies the underlying bucket type. If it detects a standard flat-namespace bucket, it routes the request back to standard object-level operations, ensuring your existing buckets continue to work without issue.

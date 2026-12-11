@@ -24,7 +24,10 @@ if os.getenv("GCSFS_EXPERIMENTAL_ZB_HNS_SUPPORT", "true").lower() in ("true", "1
         )
     except ImportError as e:
         logger.warning(
-            f"GCSFS_EXPERIMENTAL_ZB_HNS_SUPPORT is set, but failed to import experimental features: {e}"
+            "GCSFS_EXPERIMENTAL_ZB_HNS_SUPPORT is set, but failed to import "
+            f"experimental features: {e}. Install 'gcsfs[rapid]' or upgrade "
+            "'google-cloud-storage>=3.14.1' for Rapid/HNS bucket support; "
+            "falling back to standard GCSFileSystem."
         )
         # Fallback to core GCSFileSystem, do not register here
 

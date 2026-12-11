@@ -18,9 +18,14 @@ Install via pip or conda:
 # Using pip
 pip install gcsfs
 
+# Using pip with Rapid / Zonal and HNS bucket support (enforces google-cloud-storage>=3.14.1)
+pip install "gcsfs[rapid]"
+
 # OR using conda
 conda install -c conda-forge gcsfs
 ```
+
+> **Note:** Fresh installs of `pip install gcsfs` pull the latest `google-cloud-storage` (3.x), which enables Rapid and HNS buckets automatically. If your environment pins `google-cloud-storage<3` (for example, alongside `apache-beam[gcp]<=2.73.0`), `gcsfs` automatically falls back to standard `GCSFileSystem` for standard buckets (including Adaptive Concurrent Prefetching). To explicitly enforce Rapid/HNS dependencies, install `pip install "gcsfs[rapid]"` or upgrade `google-cloud-storage>=3.14.1`.
 
 ### Basic Usage
 
@@ -54,7 +59,7 @@ Hierarchical Namespace (HNS) replaces the traditional "flat" GCS structure with 
 
 ### 2\. Rapid Buckets (Zonal Storage)
 
-Rapid Buckets are zonal storage resources designed for ultra-low latency and maximum throughput.
+Rapid Buckets are zonal storage resources designed for ultra-low latency and maximum throughput. Rapid (and HNS) bucket support requires `google-cloud-storage>=3.14.1` (`pip install "gcsfs[rapid]"`).
 
   * **Zonal Co-location:** Place your data in the same zone as your GPU/TPU clusters to minimize network lag.
   * **True Appends:** Unlike standard GCS objects, you can append data to existing objects in Rapid buckets without a full rewrite.
