@@ -199,6 +199,34 @@ verify_storage_class() {
   echo "All $(wc -l <<< "$listing") objects at $path are $want."
 }
 
+# Fail unless every object at PATH was written as RAPID; skip cleanly when no
+# objects exist (possible on short Ray runs). Objects still in RAPID pass
+# directly; objects that GCS later transitioned to STANDARD in the background
+# pass when storage_class_update_time is strictly later than creation_time.
+# Direct STANDARD writes have equal timestamps and fail.
+verify_written_as_rapid() {
+  local path="$1" listing
+  if ! listing=$(gcloud storage objects list "${path}**" \
+    --format="value(name,storage_class,creation_time,storage_class_update_time)"); then
+    return 1
+  fi
+  if [ -z "$listing" ]; then
+    echo "No objects at $path; skipping RAPID save check."
+    return 0
+  fi
+  if ! awk -F'\t' -v path="$path" '
+    $2 == "RAPID" { rapid++; next }
+    $2 == "STANDARD" && $3 != "" && $4 > $3 { next }
+    { print; bad = 1 }
+    END {
+      if (bad) exit 1
+      printf "All %d objects at %s were written as RAPID (%d RAPID, %d transitioned to STANDARD).\n", NR, path, rapid + 0, NR - (rapid + 0)
+    }' <<< "$listing"; then
+    echo "ERROR: the objects above at $path were not written as RAPID." >&2
+    return 1
+  fi
+}
+
 # Run ../rcu/prepare.py with the given arguments in a Job on the workload node
 # pool, which is in ${_ZONE} (the RCU cache zone), and wait for it.
 # Usage: run_rcu_job <name> <prepare.py args...>
