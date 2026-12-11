@@ -21,6 +21,9 @@ substitutions:
   _TEST_ENV_VARS: "SHORT_BUILD_ID='${_SHORT_BUILD_ID}' PROJECT_ID='${PROJECT_ID}' REGION='${_REGION}' KEY_RING='${_GCSFS_KEY_RING_NAME}' KEY_NAME='${_GCSFS_KEY_NAME}'"
   _INSTALL_FSSPEC_HEAD: "false"
   _INSTALL_GCSFS_FROM_PYPI: "false"
+  # adk-python commit for the adk suite. Use a full 40-character SHA, because
+  # git fetch --depth 1 can't fetch a short one. Bump it to test newer ADK.
+  _ADK_REF: "3a5027d8d5265a4600507834b09a46135b810e51"
   _MACHINE_TYPE: "n2-standard-16"
   # Per-suite pytest-xdist worker counts. The heavy suites (standard, hns) run nearly
   # all of gcsfs/ and are the wall-clock long poles, so they get more workers; zonal
@@ -236,6 +239,22 @@ steps:
     waitFor: ["setup-vm", "create-buckets"]
     allowFailure: true
 
+  # ADK FsspecArtifactService Tests
+  - name: "gcr.io/google.com/cloudsdktool/cloud-sdk"
+    id: "run-adk-tests"
+    entrypoint: "bash"
+    args:
+      - "-c"
+      - |
+        ${_SKIP_IF_FAILED}
+        gcloud compute ssh gcsfs-test-vm-${_SHORT_BUILD_ID} \
+          --zone=${_ZONE} \
+          --internal-ip \
+          --ssh-key-file=/workspace/.ssh/google_compute_engine \
+          --command="export TEST_SUITE='adk' PYTEST_XDIST_WORKERS='1' ADK_REF='${_ADK_REF}' INSTALL_FSSPEC_HEAD='${_INSTALL_FSSPEC_HEAD}' INSTALL_GCSFS_FROM_PYPI='${_INSTALL_GCSFS_FROM_PYPI}' ${_TEST_ENV_VARS} && bash cloudbuild/run_tests.sh" || { echo "run-adk-tests" >> /workspace/FAILED; exit 1; }
+    waitFor: ["setup-vm", "create-buckets"]
+    allowFailure: true
+
   # Test Report
   # GitHub shows only the first ~65k chars of the build log, so the test steps write their full output to
   # files on the VM. fetch-test-results copies them off the VM (gcloud image); test-report then prints a
@@ -264,6 +283,7 @@ steps:
         "run-zonal-core-tests",
         "run-rcu-tests",
         "run-hns-rcu-tests",
+        "run-adk-tests",
       ]
     allowFailure: true
 
@@ -274,11 +294,11 @@ steps:
       - "-c"
       - |
         python3 cloudbuild/summarize_test_results.py /workspace/test-results \
-          --suites standard zonal zonal-core hns rcu hns-rcu \
+          --suites standard zonal zonal-core hns rcu hns-rcu adk \
           --failed-steps /workspace/FAILED \
           --max-chars 30000 || echo "⚠️ Could not summarize test results"
 
-        for suite in standard zonal zonal-core hns rcu hns-rcu; do
+        for suite in standard zonal zonal-core hns rcu hns-rcu adk; do
           if [[ -f /workspace/test-results/$${suite}.log ]]; then
             echo "===== FULL LOG: $${suite} ====="
             cat /workspace/test-results/$${suite}.log

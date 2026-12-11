@@ -114,6 +114,7 @@ def test_framework_detector_known_frameworks_mapping():
     assert detector.KNOWN_FRAMEWORKS["dask"] == "dask"
     assert detector.KNOWN_FRAMEWORKS["lightning"] == "lightning"
     assert detector.KNOWN_FRAMEWORKS["pytorch_lightning"] == "lightning"
+    assert detector.KNOWN_FRAMEWORKS["zarr"] == "zarr"
 
 
 def test_framework_detector_top_to_bottom_traversal(monkeypatch):
@@ -177,6 +178,47 @@ def test_framework_detector_google_adk(monkeypatch, module_names, expected):
 
     monkeypatch.setattr(sys, "_getframe", lambda: frame)
     assert FrameworkDetector().detect() == expected
+
+
+@pytest.mark.parametrize(
+    "module_names, expected",
+    [
+        (("zarr.storage", "gcsfs.core"), "zarr"),
+        # zarr v3 awaits gcsfs coroutines on its own `zarr_io` loop thread, where the
+        # caller's frames (e.g. xarray, dask) are not on the stack.
+        (
+            (
+                "threading",
+                "asyncio.base_events",
+                "asyncio.events",
+                "zarr.core.array",
+                "zarr.storage._fsspec",
+                "fsspec.asyn",
+                "gcsfs.core",
+            ),
+            "zarr",
+        ),
+        # zarr v2 runs in the caller's thread; the outermost framework still wins.
+        (("xarray.backends.zarr", "zarr.storage", "gcsfs.core"), "xarray"),
+        (("zarrita.store", "gcsfs.core"), None),
+    ],
+)
+def test_framework_detector_zarr(monkeypatch, module_names, expected):
+    frame = None
+    for module_name in module_names:
+        frame = _create_mock_frame(module_name, frame)
+
+    monkeypatch.setattr(sys, "_getframe", lambda: frame)
+    assert FrameworkDetector().detect() == expected
+
+
+def test_zarr_framework_round_trips_through_schema():
+    encoded = telemetry_schema.encode_features(
+        {Dimension.FRAMEWORK.value: "zarr", Dimension.METHOD.value: "cat_file"}
+    )
+    decoded = GcsfsFeatures.deserialize(base64.urlsafe_b64decode(encoded))
+    assert decoded.framework == GcsfsFramework.GCSFS_FRAMEWORK_ZARR == 20
+    assert decoded.method == GcsfsMethod.GCSFS_METHOD_CAT_FILE
 
 
 def test_framework_detector_handles_empty_and_invalid_frames(monkeypatch):
@@ -3198,8 +3240,12 @@ def test_file_handle_methods_record_distinct_file_tokens(detector, spied_gcs_har
     assert info_methods and all(m == "file_info" for m in info_methods)
 
 
-def test_walk_generator_retains_outer_context_when_unprimed_or_primed(detector):
-    """Verify unprimed and primed walk generators capture outer context when `walk()` is called."""
+def test_walk_generator_captures_context_when_iteration_starts(detector):
+    """Verify walk generators capture telemetry at the first `next()`, like any generator.
+
+    A generator primed inside a context keeps that context for its remaining steps; one
+    created there but first iterated outside captures the context it is iterated in.
+    """
     dummy_fs = _DummyFS(skip_instance_cache=True)
 
     with _scoped_ctx(
@@ -3217,10 +3263,12 @@ def test_walk_generator_retains_outer_context_when_unprimed_or_primed(detector):
     assert len(unprimed_steps) == 4
     assert first_step == ("test-bucket/dir_0", [], ["file_0.txt"])
     assert len(remaining_steps) == 3
-    assert [tokens for _, tokens in dummy_fs.seen] == [{"fw": "jax"}] * 7
-    assert dummy_fs.seen_telemetry == ["find"] * 7
+    assert [tokens for _, tokens in dummy_fs.seen] == [{"fw": "pandas"}] * 4 + [
+        {"fw": "jax"}
+    ] * 3
+    assert dummy_fs.seen_telemetry == ["walk"] * 4 + ["find"] * 3
     assert dummy_fs.seen_params == [frozenset()] * 7
-    assert detector.calls == []
+    assert len(detector.calls) == 1
 
 
 def test_gcsfile_pickle_reopen_detects_worker_framework_and_honors_opt_out(

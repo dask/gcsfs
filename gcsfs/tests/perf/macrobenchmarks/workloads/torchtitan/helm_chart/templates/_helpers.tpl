@@ -3,6 +3,18 @@
 {{- if not (has $acc (list "gpu" "tpu")) -}}
   {{- fail (printf "accelerator must be 'gpu' or 'tpu', got %q" $acc) -}}
 {{- end -}}
+{{- $model := .Values.workload.model | default "llama3_70b" | toString -}}
+{{- if not (has $model (list "llama3_70b" "qwen3_5_397b" "deepseek_v3_671b")) -}}
+  {{- fail (printf "workload.model must be one of llama3_70b, qwen3_5_397b, deepseek_v3_671b (got %q)" $model) -}}
+{{- end -}}
+{{- $precisionDtype := .Values.workload.precisionDtype | default "" | toString -}}
+{{- if not (has $precisionDtype (list "" "float32" "bfloat16")) -}}
+  {{- fail (printf "workload.precisionDtype must be empty, 'float32', or 'bfloat16' (got %q)" $precisionDtype) -}}
+{{- end -}}
+{{- $optimMomentDtype := .Values.workload.optimMomentDtype | default "" | toString -}}
+{{- if not (has $optimMomentDtype (list "" "parameter" "bfloat16")) -}}
+  {{- fail (printf "workload.optimMomentDtype must be empty, 'parameter', or 'bfloat16' (got %q)" $optimMomentDtype) -}}
+{{- end -}}
 {{- if eq $acc "gpu" -}}
   {{- $useDra := not (empty .Values.gpu.rdmaClaimTemplate) -}}
   {{- if and $useDra (not (empty .Values.network.gibVersion)) -}}
@@ -25,6 +37,12 @@
   {{- end -}}
 {{- end -}}
 {{- if eq $acc "tpu" -}}
+  {{- if eq $model "deepseek_v3_671b" -}}
+    {{- fail "workload.model=deepseek_v3_671b is only supported when accelerator=gpu (this chart scopes DeepSeek-V3 to GPU)" -}}
+  {{- end -}}
+  {{- if $optimMomentDtype -}}
+    {{- fail "workload.optimMomentDtype is only supported when accelerator=gpu" -}}
+  {{- end -}}
   {{- if gt (len .Release.Name) 20 -}}
     {{- fail (printf "TPU JobSet release name must be <= 20 characters (got %d: %q)" (len .Release.Name) .Release.Name) -}}
   {{- end -}}
@@ -62,6 +80,15 @@
       {{- fail (printf "nodeSelector %s=%q conflicts with the chart's %q. Set it through the tpu.* values instead" $key (toString (index $nodeSelector $key)) $value) -}}
     {{- end -}}
   {{- end -}}
+{{- end -}}
+{{- $flavorsByModel := dict "llama3_70b" (list "70B" "debugmodel") "qwen3_5_397b" (list "397B-A17B_mm" "debugmodel_moe_mm") "deepseek_v3_671b" (list "671B" "debugmodel") -}}
+{{- if eq $acc "tpu" -}}
+  {{- $_ := set $flavorsByModel "qwen3_5_397b" (list "397B-A17B" "debugmodel_moe") -}}
+{{- end -}}
+{{- $flavor := .Values.workload.modelFlavor | default "" | toString -}}
+{{- $flavors := index $flavorsByModel $model -}}
+{{- if and $flavor (not (has $flavor $flavors)) -}}
+  {{- fail (printf "workload.modelFlavor=%q is not a %s flavor on accelerator=%s (supported: %s). Pass the model's values_<model>_<accelerator>.yaml preset" $flavor $model $acc (join ", " $flavors)) -}}
 {{- end -}}
 {{- end -}}
 

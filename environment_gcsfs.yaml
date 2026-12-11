@@ -5,6 +5,7 @@ dependencies:
   - python
   - aiohttp
   - python-build
+  - cloudpickle
   - decorator
   - google-api-core
   - google-api-python-client
@@ -29,5 +30,6 @@ dependencies:
   - pytorch-cpu
   - requests
   - ujson
+  - zarr>=3
   - pip:
       - git+https://github.com/fsspec/filesystem_spec

@@ -44,7 +44,9 @@ def _helm_bin() -> str:
 
 
 def _render_raw(
-    *sets: str, release: str = "tt-llama70b"
+    *sets: str,
+    release: str = "tt-llama70b",
+    values_files: tuple[str, ...] = (),
 ) -> subprocess.CompletedProcess:
     cmd = [
         _helm_bin(),
@@ -54,6 +56,8 @@ def _render_raw(
         "-f",
         str(HELM_CHART_DIR / "values_base.yaml"),
     ]
+    for filename in values_files:
+        cmd += ["-f", str(HELM_CHART_DIR / filename)]
     for value in sets:
         # "string:key=value" passes the value with --set-string.
         if value.startswith("string:"):
@@ -63,8 +67,12 @@ def _render_raw(
     return subprocess.run(cmd, capture_output=True, text=True)
 
 
-def _render(*sets: str, release: str = "tt-llama70b") -> list[dict]:
-    result = _render_raw(*sets, release=release)
+def _render(
+    *sets: str,
+    release: str = "tt-llama70b",
+    values_files: tuple[str, ...] = (),
+) -> list[dict]:
+    result = _render_raw(*sets, release=release, values_files=values_files)
     assert result.returncode == 0, result.stderr
     return [doc for doc in yaml.safe_load_all(result.stdout) if doc]
 
@@ -144,11 +152,18 @@ class TestHelmChartRendering:
 
         env = _container_env(resources)
         assert env["ACCELERATOR"] == "gpu"
+        assert env["TORCHTITAN_MODEL"] == "llama3_70b"
+        # A null model (e.g. --set workload.model=null) falls back to the default.
+        null_model_env = _container_env(_render("workload.model=null"))
+        assert null_model_env["TORCHTITAN_MODEL"] == "llama3_70b"
+        assert env["EXPERT_PARALLEL_SIZE"] == "1"
         assert env["RANKS_PER_NODE"] == "8"
         assert "GPUS_PER_NODE" not in env
         # Empty values leave the defaults to the recipe.
         assert "ATTN_BACKEND" not in env
         assert "TRAINING_STRATEGY" not in env
+        assert "PRECISION_DTYPE" not in env
+        assert "OPTIM_MOMENT_DTYPE" not in env
         assert env["TORCH_NIGHTLY_INDEX"] == (
             "https://download.pytorch.org/whl/nightly/cu132"
         )
@@ -253,6 +268,9 @@ class TestHelmChartRendering:
         [
             (("workload.nodes=2",), "2,2,2,2"),
             (("workload.nodes=4",), "2,2,4,2"),
+            (("workload.nodes=16",), "4,4,4,2"),
+            (("workload.nodes=32",), "4,4,8,2"),
+            (("workload.nodes=64",), "4,8,8,2"),
             (("workload.nodes=1", "workload.ranksPerNode=4"), "2,2,1"),
         ],
     )
@@ -265,11 +283,106 @@ class TestHelmChartRendering:
             "workload.image=example.com/custom:tag",
             "workload.attnBackend=varlen",
             "workload.trainingStrategy=fsdp_sharded",
+            "workload.precisionDtype=bfloat16",
+            "workload.optimMomentDtype=bfloat16",
+            "workload.expertParallelSize=8",
         )
         assert _container(resources)["image"] == "example.com/custom:tag"
         env = _container_env(resources)
         assert env["ATTN_BACKEND"] == "varlen"
         assert env["TRAINING_STRATEGY"] == "fsdp_sharded"
+        assert env["PRECISION_DTYPE"] == "bfloat16"
+        assert env["OPTIM_MOMENT_DTYPE"] == "bfloat16"
+        assert env["EXPERT_PARALLEL_SIZE"] == "8"
+
+    @pytest.mark.parametrize(
+        ("preset_file", "extra_sets", "expected_env", "expected_tpu_topo"),
+        [
+            (
+                "values_qwen3_5_397b_gpu.yaml",
+                (),
+                {
+                    "ACCELERATOR": "gpu",
+                    "TORCHTITAN_MODEL": "qwen3_5_397b",
+                    "TORCHTITAN_FLAVOR": "397B-A17B_mm",
+                    "WORLD_SIZE": "96",
+                    "TENSOR_PARALLEL_SIZE": "2",
+                    "DATA_PARALLEL_SIZE": "24",
+                    "PIPELINE_PARALLEL_SIZE": "2",
+                    "EXPERT_PARALLEL_SIZE": "16",
+                    "MODEL_ID": "gs://huggingface-model-weights/Qwen3.5-397B-A17B",
+                },
+                None,
+            ),
+            (
+                "values_qwen3_5_397b_tpu.yaml",
+                ("serviceAccount=bench-ksa",),
+                {
+                    "ACCELERATOR": "tpu",
+                    "TORCHTITAN_MODEL": "qwen3_5_397b",
+                    "TORCHTITAN_FLAVOR": "397B-A17B",
+                    "WORLD_SIZE": "128",
+                    "SEQ_LEN": "4096",
+                    "PER_DEVICE_TRAIN_BATCH_SIZE": "3",
+                    "TENSOR_PARALLEL_SIZE": "1",
+                    "DATA_PARALLEL_SIZE": "128",
+                    "PIPELINE_PARALLEL_SIZE": "1",
+                    "EXPERT_PARALLEL_SIZE": "8",
+                    "TPU_TOPOLOGY_HINT": "4,4,4,2",
+                    "MODEL_ID": "gs://huggingface-model-weights/Qwen3.5-397B-A17B",
+                },
+                "4x4x4",
+            ),
+            (
+                "values_deepseek_v3_671b_gpu.yaml",
+                (),
+                {
+                    "ACCELERATOR": "gpu",
+                    "TORCHTITAN_MODEL": "deepseek_v3_671b",
+                    "TORCHTITAN_FLAVOR": "671B",
+                    "WORLD_SIZE": "128",
+                    "TENSOR_PARALLEL_SIZE": "1",
+                    "DATA_PARALLEL_SIZE": "32",
+                    "PIPELINE_PARALLEL_SIZE": "4",
+                    "EXPERT_PARALLEL_SIZE": "8",
+                    "PRECISION_DTYPE": "bfloat16",
+                    "MODEL_ID": "gs://huggingface-model-weights/DeepSeek-V3.1-Base",
+                },
+                None,
+            ),
+        ],
+    )
+    def test_model_presets_render_valid_parallelism(
+        self, preset_file, extra_sets, expected_env, expected_tpu_topo
+    ):
+        resources = _render(
+            *extra_sets,
+            release="tt-preset",
+            values_files=(preset_file,),
+        )
+        env = _container_env(resources)
+        for key, value in expected_env.items():
+            assert env[key] == value, key
+        assert env["DATASET_PATH"] == ""
+        assert env["CKPT_WRITE_PATH"] == ""
+        # Presets that keep the recipes' FP32 default leave PRECISION_DTYPE unset.
+        # DeepSeek-V3 sets bfloat16 because FP32 runs out of memory on 16 nodes.
+        assert env.get("PRECISION_DTYPE") == expected_env.get("PRECISION_DTYPE")
+        # Every shipped preset must pass shared 6D parallelism validation.
+        degrees = common.compute_parallelism_degrees(
+            world_size=int(env["WORLD_SIZE"]),
+            training_strategy=env["TRAINING_STRATEGY"],
+            tp_size=int(env["TENSOR_PARALLEL_SIZE"]),
+            dp_size=int(env["DATA_PARALLEL_SIZE"]),
+            dp_replicate_size=int(env["DP_REPLICATE_SIZE"]),
+            cp_size=int(env["CONTEXT_PARALLEL_SIZE"]),
+            pp_size=int(env["PIPELINE_PARALLEL_SIZE"]),
+            ep_size=int(env["EXPERT_PARALLEL_SIZE"]),
+        )
+        assert degrees.ep == int(env["EXPERT_PARALLEL_SIZE"])
+        if expected_tpu_topo is not None:
+            selector = _pod_spec(resources)["nodeSelector"]
+            assert selector["cloud.google.com/gke-tpu-topology"] == expected_tpu_topo
 
     @pytest.mark.parametrize(
         "sets",
@@ -403,12 +516,67 @@ class TestHelmChartRendering:
                 ),
                 "conflicts with the chart's",
             ),
+            (
+                "tt-llama70b",
+                ("workload.model=unknown_model",),
+                "workload.model must be one of",
+            ),
+            (
+                "tt-llama70b",
+                ("workload.precisionDtype=float16",),
+                "workload.precisionDtype must be empty",
+            ),
+            (
+                "tt-llama70b",
+                ("workload.optimMomentDtype=float16",),
+                "workload.optimMomentDtype must be empty",
+            ),
+            (
+                "tt-llama70b",
+                ("workload.model=qwen3_5_397b",),
+                'workload.modelFlavor="70B" is not a qwen3_5_397b flavor',
+            ),
+            (
+                "tt-llama70b",
+                ("workload.modelFlavor=397B-A17B_mm",),
+                "is not a llama3_70b flavor",
+            ),
+            (
+                "tt-tpu",
+                (
+                    *TPU_REQUIRED_SETS,
+                    "workload.model=qwen3_5_397b",
+                    "workload.modelFlavor=397B-A17B_mm",
+                ),
+                "is not a qwen3_5_397b flavor on accelerator=tpu",
+            ),
+            (
+                "tt-tpu",
+                (*TPU_REQUIRED_SETS, "workload.model=deepseek_v3_671b"),
+                "workload.model=deepseek_v3_671b is only supported when accelerator=gpu",
+            ),
+            (
+                "tt-llama70b",
+                ("workload.model=deepseek_v3_671b",),
+                'workload.modelFlavor="70B" is not a deepseek_v3_671b flavor',
+            ),
+            (
+                "tt-tpu",
+                (*TPU_REQUIRED_SETS, "workload.optimMomentDtype=bfloat16"),
+                "workload.optimMomentDtype is only supported when accelerator=gpu",
+            ),
         ],
     )
     def test_validation_rejects_invalid_values(self, release, sets, message):
         result = _render_raw(*sets, release=release)
         assert result.returncode != 0
         assert message in result.stderr
+
+    def test_empty_model_flavor_uses_recipe_default(self):
+        env = _container_env(
+            _render("workload.model=qwen3_5_397b", "workload.modelFlavor=")
+        )
+        assert env["TORCHTITAN_FLAVOR"] == ""
 
     def test_run_id_is_unique_per_install(self):
         env = _container_env(_render())
@@ -466,6 +634,14 @@ class TestLauncherFailFast:
             (
                 {"ACCELERATOR": "tpu", "NNODES": "2", "TPU_TOPOLOGY_HINT": ""},
                 "TPU_TOPOLOGY_HINT is required",
+            ),
+            (
+                {"TORCHTITAN_MODEL": "unknown_model"},
+                "TORCHTITAN_MODEL must be one of",
+            ),
+            (
+                {"ACCELERATOR": "tpu", "TORCHTITAN_MODEL": "deepseek_v3_671b"},
+                "TORCHTITAN_MODEL=deepseek_v3_671b is only supported when ACCELERATOR=gpu",
             ),
         ],
     )
@@ -549,6 +725,39 @@ class TestLauncherFailFast:
         out, _ = proc.communicate(timeout=10)
         assert "rc=7" in out
         assert time.monotonic() - start < 5
+
+    @pytest.mark.parametrize(
+        ("accelerator", "model", "expected_recipe"),
+        [
+            ("gpu", "llama3_70b", "llama3_70b_gcsfs"),
+            ("gpu", "qwen3_5_397b", "qwen3_5_397b_gcsfs"),
+            ("gpu", "deepseek_v3_671b", "deepseek_v3_671b_gcsfs"),
+            ("tpu", "llama3_70b", "llama3_70b_tpu_gcsfs"),
+            ("tpu", "qwen3_5_397b", "qwen3_5_397b_tpu_gcsfs"),
+        ],
+    )
+    def test_default_torchtitan_config_routing(
+        self, accelerator, model, expected_recipe
+    ):
+        result = self._bash(f'default_torchtitan_config "{accelerator}" "{model}"')
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.strip() == expected_recipe
+
+    @pytest.mark.parametrize(
+        ("cuda_major", "expected_requirement"),
+        [
+            ("12", "flash-attn-4[cu13]>=4.0.0b38"),
+            ("10", "flash-attn-4[cu13]>=4.0.0b38"),
+            ("9", "flash-attn-3"),
+            ("8", ""),
+        ],
+    )
+    def test_flash_attn_requirement_matches_gpu_arch(
+        self, cuda_major, expected_requirement
+    ):
+        result = self._bash(f'flash_attn_requirement "{cuda_major}"')
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.strip() == expected_requirement
 
     def test_write_pip_inputs_pins_installed_and_strips_them(self, tmp_path):
         src = tmp_path / "reqs.txt"
@@ -672,12 +881,195 @@ class TestCommonHelpers:
             pp_size=2,
         )
         assert degrees.dp_shard == 16
-        assert (degrees.tp, degrees.cp, degrees.pp, degrees.dp_replicate) == (
+        assert (
+            degrees.tp,
+            degrees.cp,
+            degrees.pp,
+            degrees.dp_replicate,
+            degrees.ep,
+        ) == (
+            1,
             1,
             1,
             1,
             1,
         )
+
+    def test_compute_parallelism_degrees_6d_ep(self):
+        degrees = common.compute_parallelism_degrees(
+            world_size=96,
+            training_strategy="model_parallel_sharded",
+            tp_size=2,
+            dp_size=24,
+            pp_size=2,
+            ep_size=16,
+        )
+        assert (degrees.pp, degrees.dp_shard, degrees.tp, degrees.ep) == (2, 24, 2, 16)
+
+    @pytest.mark.parametrize(
+        ("kwargs", "message"),
+        [
+            (
+                {
+                    "world_size": 16,
+                    "training_strategy": "model_parallel_sharded",
+                    "ep_size": 0,
+                },
+                "EXPERT_PARALLEL_SIZE must be >= 1",
+            ),
+            (
+                {
+                    "world_size": 16,
+                    "training_strategy": "fsdp_sharded",
+                    "ep_size": 4,
+                },
+                "EXPERT_PARALLEL_SIZE > 1 requires TRAINING_STRATEGY=",
+            ),
+            (
+                {
+                    "world_size": 16,
+                    "training_strategy": "model_parallel_sharded",
+                    "pp_size": 2,
+                    "ep_size": 16,
+                },
+                "must be divisible by EXPERT_PARALLEL_SIZE",
+            ),
+        ],
+    )
+    def test_compute_parallelism_degrees_ep_validation(self, kwargs, message):
+        with pytest.raises(ValueError, match=message):
+            common.compute_parallelism_degrees(**kwargs)
+
+    def test_load_run_params_and_empty_defaults(self, monkeypatch):
+        env_values = {
+            "DATASET_PATH": "gs://bench-data/shards/",
+            "RUN_ID": "run-alpha-42",
+            "TORCHTITAN_FLAVOR": "",
+            "SEQ_LEN": "4096",
+            "MAX_STEPS": "12",
+            "PER_DEVICE_TRAIN_BATCH_SIZE": "3",
+            "GRADIENT_ACCUMULATION_STEPS": "5",
+            "WORLD_SIZE": "96",
+            "TRAINING_STRATEGY": "",
+            "TENSOR_PARALLEL_SIZE": "2",
+            "DATA_PARALLEL_SIZE": "24",
+            "DP_REPLICATE_SIZE": "3",
+            "CONTEXT_PARALLEL_SIZE": "5",
+            "PIPELINE_PARALLEL_SIZE": "7",
+            "EXPERT_PARALLEL_SIZE": "11",
+            "ATTN_BACKEND": "",
+            "SHUFFLE_BUFFER_SIZE": "250",
+            "TORCH_DISTRIBUTED_TIMEOUT_SECONDS": "1800",
+            "CKPT_WRITE_PATH": "gs://bench-ckpt/out/",
+            "CKPT_LOAD_PATH": "gs://bench-ckpt/seed/step-1",
+            "CHECKPOINT_WRITE_INTERVAL": "25",
+            "CKPT_TO_KEEP": "4",
+            "LOCAL_TOKENIZER_PATH": "/dev/shm/tok-llama",
+            "TORCHTITAN_DUMP_FOLDER": "",
+            "PRECISION_DTYPE": "",
+            "OPTIM_MOMENT_DTYPE": "bfloat16",
+        }
+        for key, value in env_values.items():
+            monkeypatch.setenv(key, value)
+
+        params = common.load_run_params(
+            supported_flavors=("70B", "debugmodel"),
+            default_training_strategy="model_parallel_sharded",
+            default_attn_backend="flex",
+        )
+        assert params.dataset_path == "gs://bench-data/shards"
+        assert params.run_id == "run-alpha-42"
+        assert params.flavor == "70B"
+        assert params.training_strategy == "model_parallel_sharded"
+        assert params.attn_backend == "flex"
+        assert params.precision_dtype == "float32"
+        assert params.optim_moment_dtype == "bfloat16"
+        assert params.ckpt_write_path == "gs://bench-ckpt/out"
+        assert params.ckpt_interval == 12  # clamped to MAX_STEPS
+        assert params.ckpt_to_keep == 4
+        assert params.parallelism_kwargs() == {
+            "world_size": 96,
+            "training_strategy": "model_parallel_sharded",
+            "tp_size": 2,
+            "dp_size": 24,
+            "dp_replicate_size": 3,
+            "cp_size": 5,
+            "pp_size": 7,
+            "ep_size": 11,
+        }
+        assert params.dump_folder == "/tmp/torchtitan_outputs"
+        assert params.step_token_counts(
+            max_context_length=4096, num_pp_microbatches=2, dp_degree=24
+        ) == (12288, 5 * 12288 * 2 * 24)
+        assert params.warmup_steps(200, clamp_to_base=True) == 12
+        assert params.warmup_steps(200, clamp_to_base=False) == 2
+
+    @pytest.mark.parametrize(
+        ("bad_env", "exc_type", "message"),
+        [
+            ({"DATASET_PATH": ""}, SystemExit, "DATASET_PATH"),
+            ({"RUN_ID": ""}, SystemExit, "RUN_ID"),
+            (
+                {"TORCHTITAN_FLAVOR": "bogus"},
+                ValueError,
+                "Unsupported TORCHTITAN_FLAVOR",
+            ),
+            ({"SEQ_LEN": "0"}, ValueError, "SEQ_LEN must be >= 1"),
+            ({"MAX_STEPS": "0"}, ValueError, "MAX_STEPS must be >= 1"),
+            ({"WORLD_SIZE": "0"}, ValueError, "WORLD_SIZE must be >= 1"),
+            ({"PRECISION_DTYPE": "fp8"}, ValueError, "PRECISION_DTYPE must be one of"),
+            (
+                {"OPTIM_MOMENT_DTYPE": "fp8"},
+                ValueError,
+                "OPTIM_MOMENT_DTYPE must be one of",
+            ),
+        ],
+    )
+    def test_load_run_params_validation(self, monkeypatch, bad_env, exc_type, message):
+        monkeypatch.setenv("DATASET_PATH", "gs://bench-data/shards")
+        monkeypatch.setenv("RUN_ID", "run-beta-7")
+        for key in (
+            "TORCHTITAN_FLAVOR",
+            "SEQ_LEN",
+            "MAX_STEPS",
+            "WORLD_SIZE",
+            "PRECISION_DTYPE",
+            "OPTIM_MOMENT_DTYPE",
+        ):
+            monkeypatch.delenv(key, raising=False)
+        for key, value in bad_env.items():
+            monkeypatch.setenv(key, value)
+        with pytest.raises(exc_type, match=message):
+            common.load_run_params(
+                supported_flavors=("70B", "debugmodel"),
+                default_training_strategy="model_parallel_sharded",
+                default_attn_backend="flex",
+            )
+
+    def test_checkpointer_kwargs_and_config_init_kwargs(self):
+        load_only = common.checkpointer_kwargs(
+            ckpt_write_path="",
+            run_id="run-gamma-9",
+            interval=0,
+            keep_latest_k=3,
+            ckpt_load_path="gs://bench-ckpt/seed/step-5",
+        )
+        assert load_only == {
+            "folder": "checkpoint",
+            "interval": 1,
+            "keep_latest_k": 3,
+            "last_save_model_only": False,
+            "initial_load_path": "gs://bench-ckpt/seed/step-5",
+            "initial_load_model_only": False,
+            "load_only": True,
+        }
+        degrees = common.ParallelismDegrees(
+            dp_replicate=1, dp_shard=8, tp=2, cp=1, pp=4, ep=2
+        )
+        merged = common.config_init_kwargs(degrees, {"ep": 16})
+        assert merged["ep"] == 16
+        assert merged["pp"] == 4
+        assert merged["dp_shard"] == 8
 
     def test_maybe_exclude_incompatible_dataloader(self, capsys):
         excluded: list[str] = []
@@ -722,6 +1114,14 @@ class TestCommonHelpers:
         assert "step-15 in 2.2500 seconds for global_step 15 from rank 0" in out
         assert "Fetch : 0 : Action : setup_train_dataloader" in out
         assert "Fetch : 2 : Action : [_TrainingEpochLoop].train_dataloader_next" in out
+
+    def test_step_metrics_print_nan_for_pp_loss_sentinel(self, capsys):
+        # Upstream reports -num_microbatches on ranks off the last PP stage.
+        common.print_step_metrics(3, -2.0, 0.5, 8, rank=0)
+        common.print_step_metrics(4, 12.8192, 0.25, 8, rank=0)
+        out = capsys.readouterr().out
+        assert "Global Rank: 0 | Step: 3 | Loss: nan | Step Time: 0.5000s" in out
+        assert "Global Rank: 0 | Step: 4 | Loss: 12.8192 | Step Time: 0.2500s" in out
 
     def test_benchmark_metrics_mixin(self, monkeypatch, capsys):
         monkeypatch.delenv("RANK", raising=False)

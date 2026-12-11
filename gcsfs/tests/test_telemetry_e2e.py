@@ -139,6 +139,36 @@ def test_pandas_csv_round_trip_e2e(gcs, wire):
     pd.testing.assert_frame_equal(out, df)
 
 
+def test_zarr_v3_fsspec_store_round_trip_e2e(gcs, wire):
+    """zarr v3 `FsspecStore` I/O runs on zarr's own loop thread and reports `zarr`."""
+    zarr = pytest.importorskip("zarr")
+    try:
+        major = int(getattr(zarr, "__version__", "").split(".", 1)[0])
+    except ValueError:
+        pytest.skip("requires zarr v3")
+    if major < 3:
+        pytest.skip("requires zarr v3")
+    from zarr.storage import FsspecStore
+
+    url = f"gs://{_unique_prefix()}/array.zarr"
+
+    wire.clear()
+    store = FsspecStore.from_url(url, storage_options=dict(gcs.storage_options))
+    arr = zarr.create_array(store, shape=(4,), chunks=(2,), dtype="i4")
+    arr[:] = [1, 2, 3, 4]
+    wire.assert_all_tagged("zarr")
+
+    wire.clear()
+    reopened = zarr.open_array(
+        FsspecStore.from_url(
+            url, storage_options=dict(gcs.storage_options), read_only=True
+        ),
+        mode="r",
+    )
+    assert reopened[:].tolist() == [1, 2, 3, 4]
+    wire.assert_all_tagged("zarr")
+
+
 def test_torch_dataloader_reads_e2e(gcs, wire):
     """Reads issued from a torch `Dataset` inside a `DataLoader` report `torch` in X-Goog-Storage-Gcsfs-Features."""
     torch = pytest.importorskip("torch")

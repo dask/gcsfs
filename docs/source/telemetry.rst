@@ -30,7 +30,7 @@ Recognized Frameworks
 
 The detector recognizes major ecosystem libraries, including:
 
-- **Data Processing & Analytics:** ``pandas``, ``polars``, ``dask``, ``ray``, ``pyspark`` (``spark``), ``pyarrow``, ``duckdb``, ``xarray``, ``fastparquet``.
+- **Data Processing & Analytics:** ``pandas``, ``polars``, ``dask``, ``ray``, ``pyspark`` (``spark``), ``pyarrow``, ``duckdb``, ``xarray``, ``zarr``, ``fastparquet``.
 - **Machine Learning & Deep Learning:** ``torch``, ``torchdata``, ``lightning`` / ``pytorch_lightning`` (``lightning``), ``datasets``, ``transformers``, ``orbax``, ``tensorstore``, ``tensorflow``, ``jax``.
 - **AI Agents:** Agent Development Kit, ``google.adk`` (``adk``). Other ``google`` packages, such as ``google-auth`` and ``google-cloud-storage``, are not reported as a framework.
 

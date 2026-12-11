@@ -48,7 +48,7 @@ if ! wait_for_jobset "$RUN_ID" run-workload; then
   exit 1
 fi
 echo "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "${WORKSPACE_DIR}/end_time.txt"
-# z rows measure RAPID saves; skip if no checkpoint was written (possible on short Ray runs).
-if [ "${RCU_STATE}" = "z" ] && gcloud storage objects list "gs://${CHECKPOINT_BUCKET}/checkpoints/**" --format="value(name)" 2>/dev/null | grep -q .; then
-  verify_storage_class "gs://${CHECKPOINT_BUCKET}/checkpoints/" RAPID
+# z rows measure RAPID saves; helper skips if no checkpoint was written (possible on short Ray runs).
+if [ "${RCU_STATE}" = "z" ]; then
+  verify_written_as_rapid "gs://${CHECKPOINT_BUCKET}/checkpoints/"
 fi

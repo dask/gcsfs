@@ -155,6 +155,7 @@ class FrameworkDetector(BaseDetector):
         "pyarrow": "pyarrow",
         "xarray": "xarray",
         "fastparquet": "fastparquet",
+        "zarr": "zarr",
         "polars": "polars",
         # ML & Deep Learning
         "torch": "torch",

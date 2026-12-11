@@ -16,11 +16,16 @@ pip install pytest pytest-timeout pytest-subtests pytest-asyncio pytest-xdist bu
 # Non-fatal: those tests importorskip the frameworks, so an index outage must not fail every suite.
 # lightning is only installed after CPU torch succeeds; otherwise pip would resolve its torch
 # dependency from PyPI and download the multi-GB CUDA build.
+# cloudpickle: the cloudpickle cases of the pickling tests skip if it is missing.
+pip install cloudpickle > /dev/null \
+    || echo "WARN: cloudpickle not installed; cloudpickle tests will be skipped"
 pip install pandas > /dev/null \
     || echo "WARN: pandas not installed; telemetry e2e pandas tests will be skipped"
 pip install torch --index-url https://download.pytorch.org/whl/cpu > /dev/null \
     && pip install lightning > /dev/null \
     || echo "WARN: torch/lightning not installed; telemetry e2e torch/lightning tests will be skipped"
+pip install "zarr>=3" > /dev/null \
+    || echo "WARN: zarr not installed; telemetry e2e zarr tests will be skipped"
 if [ "$INSTALL_GCSFS_FROM_PYPI" = "true" ]; then
     echo '--- Installing gcsfs from PyPI ---'
     pip install gcsfs > /dev/null

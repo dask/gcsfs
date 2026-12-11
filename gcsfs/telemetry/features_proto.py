@@ -107,6 +107,7 @@ class GcsfsFramework(proto.Enum):
     GCSFS_FRAMEWORK_TENSORFLOW = 17
     GCSFS_FRAMEWORK_JAX = 18
     GCSFS_FRAMEWORK_ADK = 19
+    GCSFS_FRAMEWORK_ZARR = 20
 
 
 class GcsfsEnvironment(proto.Enum):

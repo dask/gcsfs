@@ -223,6 +223,8 @@ spec:
               - name: HOST_CACHE_PATH
                 value: "/workload/cache"
               {{- end }}
+              - name: TORCHTITAN_MODEL
+                value: {{ .Values.workload.model | default "llama3_70b" | quote }}
               - name: TORCHTITAN_FLAVOR
                 value: {{ .Values.workload.modelFlavor | quote }}
               - name: SEQ_LEN
@@ -243,6 +245,14 @@ spec:
               - name: ATTN_BACKEND
                 value: {{ . | quote }}
               {{- end }}
+              {{- with .Values.workload.precisionDtype }}
+              - name: PRECISION_DTYPE
+                value: {{ . | quote }}
+              {{- end }}
+              {{- with .Values.workload.optimMomentDtype }}
+              - name: OPTIM_MOMENT_DTYPE
+                value: {{ . | quote }}
+              {{- end }}
               {{- with .Values.workload.trainingStrategy }}
               - name: TRAINING_STRATEGY
                 value: {{ . | quote }}
@@ -257,6 +267,8 @@ spec:
                 value: {{ .Values.workload.contextParallelSize | default 1 | toString | quote }}
               - name: PIPELINE_PARALLEL_SIZE
                 value: {{ .Values.workload.pipelineParallelSize | default 1 | toString | quote }}
+              - name: EXPERT_PARALLEL_SIZE
+                value: {{ .Values.workload.expertParallelSize | default 1 | toString | quote }}
               - name: REQUIREMENTS
                 value: {{ .Values.workload.requirements | quote }}
               {{- range $i, $env := .Values.workload.envs }}
