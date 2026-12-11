@@ -1924,7 +1924,7 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
         ):
             return await super()._mv(path1, path2, **kwargs)
 
-        bucket1, key1, _ = self.split_path(path1)
+        bucket1, key1, generation1 = self.split_path(path1)
         bucket2, key2, _ = self.split_path(path2)
 
         is_hns = await self._is_bucket_hns_enabled(bucket1)
@@ -1937,7 +1937,17 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
 
         rename_submitted = False
         try:
-            info1 = await self._info(path1)
+            info1 = None
+            if bucket1 == bucket2 and generation1 is None and key1.endswith("/"):
+                # An explicit folder path takes precedence over cached object metadata.
+                try:
+                    info1 = await self._get_directory_info(
+                        path1, bucket1, key1, generation1
+                    )
+                except FileNotFoundError:
+                    pass
+            if info1 is None:
+                info1 = await self._info(path1)
             is_folder = info1.get("type") == "directory"
 
             # We only use HNS rename if the source is a folder and the move is
@@ -1946,7 +1956,9 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
                 logger.debug(
                     f"Using HNS-aware folder rename for '{path1}' to '{path2}'."
                 )
-                source_folder_name = f"projects/_/buckets/{bucket1}/folders/{key1}"
+                source_folder_name = (
+                    f"projects/_/buckets/{bucket1}/folders/{key1.rstrip('/')}"
+                )
                 destination_folder_id = key2 or key1.rstrip("/").split("/")[-1]
 
                 request = storage_control_v2.RenameFolderRequest(
