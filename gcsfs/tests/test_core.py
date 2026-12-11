@@ -4149,6 +4149,58 @@ def test_gcsfile_prefetch_and_cache_type_rules(gcs, monkeypatch):
         assert f.cache_type == "readahead"
 
 
+def test_pickle_blockcache_file_keeps_its_cache(gcs, tmp_path):
+    """A file opened through ``blockcache::`` keeps its block cache when pickled.
+
+    CachingFileSystem opens the file with ``cache_type="none"`` and then swaps in
+    an MMapCache, so the reopened file must use the cache it actually has.
+    """
+    import pickle
+
+    from fsspec.caching import MMapCache
+
+    fn = f"{TEST_BUCKET}/blockcache_pickle.bin"
+    data = bytes(range(256)) * 64
+    gcs.pipe(fn, data)
+    blockcache = fsspec.filesystem(
+        "blockcache", fs=gcs, cache_storage=str(tmp_path), skip_instance_cache=True
+    )
+
+    with blockcache.open(fn, "rb") as f:
+        assert isinstance(f.cache, MMapCache)
+        assert f.read(10) == data[:10]
+        f2 = pickle.loads(pickle.dumps(f))
+
+    with f2:
+        assert isinstance(f2.cache, MMapCache)
+        assert f2.cache_source == "explicit"
+        assert f2.tell() == 10
+        fetches = []
+        fetcher = f2.cache.fetcher
+
+        def counting_fetcher(start, end):
+            fetches.append((start, end))
+            return fetcher(start, end)
+
+        f2.cache.fetcher = counting_fetcher
+        for offset in range(0, len(data), len(data) // 20):
+            f2.seek(offset)
+            assert f2.read(64) == data[offset : offset + 64]
+        # One block holds the whole object, so only the first read fetches.
+        assert len(fetches) == 1, fetches
+
+
+@pytest.mark.parametrize("cache_type", [None, "bytes", "none"])
+def test_pickle_file_replays_default_or_explicit_cache(gcs, cache_type):
+    """A default cache is replayed as default (None), an explicit one by name."""
+    fn = f"{TEST_BUCKET}/reduce_cache_type.bin"
+    gcs.pipe(fn, b"0123456789")
+    kwargs = {"cache_type": cache_type} if cache_type else {}
+    with gcs.open(fn, "rb", **kwargs) as f:
+        replayed_cache_type = f.__reduce__()[1][7]
+    assert replayed_cache_type == cache_type
+
+
 def test_cat_file_default_concurrency(gcs, skip_if_grpc_read):
     # Arrange
     fn = f"{TEST_BUCKET}/test_cat_default_concurrency.txt"
