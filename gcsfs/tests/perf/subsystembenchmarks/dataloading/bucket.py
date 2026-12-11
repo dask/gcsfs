@@ -115,6 +115,10 @@ def bucket_kwargs(spec):
     if spec.bucket_type == "zonal":
         body["storageClass"] = "RAPID"
         body["customPlacementConfig"] = {"dataLocations": [spec.zone]}
+    if spec.bucket_type in rcu.RCU_BUCKET_TYPES:
+        # The RCU buckets are throwaway, so soft delete is off: deleted objects
+        # free their storage right away.
+        body["softDeletePolicy"] = {"retentionDurationSeconds": 0}
     return body
 
 

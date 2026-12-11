@@ -88,7 +88,8 @@ install_helm() {
 }
 
 # Create a per-run bucket per _BUCKET_TYPE (regional | zonal-RAPID | hns |
-# regional or HNS with a Rapid Cache Ultra cache).
+# regional or HNS with a Rapid Cache Ultra cache). The RCU buckets are
+# throwaway, so soft delete is off: deleted objects free their storage right away.
 create_typed_bucket() {
   local bucket="$1"
   case "${_BUCKET_TYPE}" in
@@ -99,10 +100,10 @@ create_typed_bucket() {
     hns)
       gcloud storage buckets create "gs://$bucket" --project="${PROJECT_ID}" --location="$REGION" --enable-hierarchical-namespace --uniform-bucket-level-access ;;
     standard_rcu_*)
-      gcloud storage buckets create "gs://$bucket" --project="${PROJECT_ID}" --location="$REGION" --uniform-bucket-level-access
+      gcloud storage buckets create "gs://$bucket" --project="${PROJECT_ID}" --location="$REGION" --uniform-bucket-level-access --soft-delete-duration=0
       create_rapid_cache "$bucket" ;;
     hns_rcu_*)
-      gcloud storage buckets create "gs://$bucket" --project="${PROJECT_ID}" --location="$REGION" --enable-hierarchical-namespace --uniform-bucket-level-access
+      gcloud storage buckets create "gs://$bucket" --project="${PROJECT_ID}" --location="$REGION" --enable-hierarchical-namespace --uniform-bucket-level-access --soft-delete-duration=0
       create_rapid_cache "$bucket" ;;
     *)
       echo "ERROR: unknown _BUCKET_TYPE='${_BUCKET_TYPE}' (expected regional|zonal|hns|{standard,hns}_rcu_{z,warm,cold})" >&2

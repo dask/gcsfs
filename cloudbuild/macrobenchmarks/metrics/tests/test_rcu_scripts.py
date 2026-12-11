@@ -329,6 +329,7 @@ def test_create_buckets_adds_a_rapid_cache_in_the_run_zone(env, bucket_type, hns
         (create,) = _calls(calls, f"gcloud storage buckets create gs://{bucket} ")
         assert "--location=us-central1" in create
         assert "--uniform-bucket-level-access" in create
+        assert "--soft-delete-duration=0" in create
         assert ("--enable-hierarchical-namespace" in create) == hns
         assert "--placement" not in create and "RAPID" not in create
         (cache,) = _calls(
@@ -474,6 +475,7 @@ def test_create_buckets_adds_no_cache_for_non_rcu_types(env, bucket_type):
 
     assert proc.returncode == 0, proc.stderr
     assert _calls(calls, "gcloud alpha") == []
+    assert not any("--soft-delete-duration" in c for c in calls)
 
 
 # --- delete-buckets / cleanup-leaked-resources ------------------------------

@@ -283,6 +283,15 @@ def test_rcu_body_enables_ubla_and_only_hns_rcu_gets_hns(bucket_type, hns):
     assert "customPlacementConfig" not in body
 
 
+@pytest.mark.parametrize("bucket_type", bucket.BUCKET_TYPES)
+def test_only_rcu_bodies_turn_off_soft_delete(bucket_type):
+    body = bucket.bucket_kwargs(_spec(bucket_type=bucket_type, zone="us-central1-c"))
+    if bucket_type in bucket.rcu.RCU_BUCKET_TYPES:
+        assert body["softDeletePolicy"] == {"retentionDurationSeconds": 0}
+    else:
+        assert "softDeletePolicy" not in body
+
+
 def test_rcu_case_creates_its_cache_and_disables_it_on_the_way_out(monkeypatch):
     waits = []
     monkeypatch.setattr(bucket.rcu, "wait_for_rcu_layout", lambda *a: waits.append(a))
