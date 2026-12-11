@@ -129,7 +129,8 @@ class GoogleCredentials:
             # The cache holds live refresh tokens: create it 0600 and tighten
             # files written by earlier versions with a looser mode.
             fd = os.open(tfile, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            os.fchmod(fd, 0o600)
+            if hasattr(os, "fchmod"):
+                os.fchmod(fd, 0o600)
             with os.fdopen(fd, "wb") as f:
                 pickle.dump(GoogleCredentials.tokens, f, 2)
         except Exception as e:
