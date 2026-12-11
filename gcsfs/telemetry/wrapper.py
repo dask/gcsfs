@@ -20,9 +20,9 @@ Overview of the 6 Execution Flows
 
 2. Synchronous FileSystem Generator (e.g. `for x in fs.walk(...)`):
    [Caller Thread]
-     fs.walk() -> _gcs_sync_wrapper (gen_wrapper)
+     fs.walk() -> _gcs_sync_wrapper (gen_wrapper, a generator function)
        -> collect_tokens_map(call_scoped_only=True): captures call-scoped tokens ONCE
-          when `fs.walk()` is called and returns an inner generator
+          when iteration starts (first `next()`), as for any Python generator
        -> per yielded step: _run_sync() advances the async generator on the loop thread
           with those captured tokens, resetting ContextVar before yielding so it never
           leaks into the caller's `for` loop body
@@ -88,6 +88,7 @@ import contextlib
 import contextvars
 import functools
 import inspect
+import sys
 import types
 from collections.abc import Callable
 from typing import Any
@@ -365,6 +366,22 @@ def _snapshot_generator_tokens(
     }
 
 
+def _close_async_gen_without_loop(agen) -> None:
+    """Close `agen` without an event loop, as far as it runs without awaiting.
+
+    Used for generators collected during interpreter finalization, when the fsspec IO
+    loop can no longer run `aclose()`. Closing them here keeps asyncio's finalizer hook,
+    which fails at that point, from reporting them.
+    """
+    closer = agen.aclose()
+    try:
+        closer.send(None)
+    except Exception:
+        pass
+    finally:
+        closer.close()
+
+
 def _gcs_async_wrapper(
     func: Callable,
     super_cls: type | None = None,
@@ -384,6 +401,8 @@ def _gcs_async_wrapper(
     )
 
     if inspect.isasyncgenfunction(func):
+        # Module globals can be None when a generator is closed late in finalization.
+        close_without_loop = _close_async_gen_without_loop
 
         @functools.wraps(func)
         async def gen_wrapper(*args, **kwargs):
@@ -404,8 +423,14 @@ def _gcs_async_wrapper(
                             return
                     yield item
             finally:
-                with _telemetry_context(tokens_map):
-                    await gen.aclose()
+                # An unfinished generator collected during interpreter finalization
+                # cannot await `aclose()` on the loop.
+                sys_mod = sys
+                if sys_mod is not None and not sys_mod.is_finalizing():
+                    with _telemetry_context(tokens_map):
+                        await gen.aclose()
+                else:
+                    close_without_loop(gen)
 
         gen_wrapper._is_gcs_async_wrapped = True
         return gen_wrapper
@@ -452,6 +477,11 @@ def _gcs_sync_wrapper(
 
     if inspect.isasyncgenfunction(func):
 
+        # Module globals can be None when a generator is closed late in finalization.
+        close_without_loop = _close_async_gen_without_loop
+
+        # A generator function, like fsspec's `async_gen_wrapper`: telemetry is captured
+        # when iteration starts, not when the generator is created.
         @functools.wraps(func)
         def gen_wrapper(*args, **kwargs):
             self, actual_func, pass_args = _resolve_target_method(func, args)
@@ -461,24 +491,29 @@ def _gcs_sync_wrapper(
             tokens_map = _snapshot_generator_tokens(
                 call_spec, extract_args, kwargs, method_name
             )
-
-            def _iter():
-                gen = actual_func(*pass_args, **kwargs)
-                try:
-                    while True:
-                        try:
-                            yield _run_sync(
-                                self.loop, gen.__anext__, tokens_map=tokens_map
-                            )
-                        except StopAsyncIteration:
-                            break
-                finally:
-                    with contextlib.suppress(Exception):
+            gen = actual_func(*pass_args, **kwargs)
+            try:
+                while True:
+                    try:
+                        yield _run_sync(self.loop, gen.__anext__, tokens_map=tokens_map)
+                    except StopAsyncIteration:
+                        break
+            finally:
+                # A generator still alive at interpreter exit is closed during
+                # finalization, when the fsspec IO loop thread can no longer run the
+                # coroutine: waiting for it would hang the process. Late in
+                # finalization this module's globals may already be None.
+                sys_mod = sys
+                if sys_mod is not None and not sys_mod.is_finalizing():
+                    try:
                         _run_sync(self.loop, gen.aclose, tokens_map=tokens_map)
-
-            return _iter()
+                    except Exception:
+                        pass
+                else:
+                    close_without_loop(gen)
 
         gen_wrapper._is_gcs_sync_wrapped = True
+        gen_wrapper._is_gcs_sync_gen = True
         return gen_wrapper
 
     if inspect.iscoroutinefunction(func):
@@ -520,6 +555,18 @@ def _gcs_sync_wrapper(
 
     sync_fn_wrapper._is_gcs_sync_wrapped = True
     return sync_fn_wrapper
+
+
+def _name_as_attribute(fn: Callable, obj: type, name: str) -> None:
+    """Name a wrapper stored as `obj.<name>` after that attribute.
+
+    `functools.wraps` copies the wrapped function's names (e.g. `_cat_file` for the sync mirror
+    `cat_file`, or `AsyncFileSystem.open_async`). Pickle saves functions by
+    `__module__`/`__qualname__`, so without this the class attribute cannot be pickled.
+    """
+    fn.__name__ = name
+    fn.__qualname__ = f"{obj.__qualname__}.{name}"
+    fn.__module__ = obj.__module__
 
 
 def mirror_gcs_methods(obj: type) -> None:
@@ -593,10 +640,12 @@ def mirror_gcs_methods(obj: type) -> None:
                 async_fn = _gcs_async_wrapper(
                     async_fn, super_cls=super_cls, method_name=tracked_name
                 )
+                _name_as_attribute(async_fn, obj, method)
                 setattr(obj, method, async_fn)
             if is_public_sync and not was_already_async_wrapped:
                 mth = _gcs_sync_wrapper(async_fn, method_name=tracked_name)
                 mth.__dict__.pop("_is_gcs_async_wrapped", None)
+                _name_as_attribute(mth, obj, smethod)
                 if not getattr(mth, "__doc__", None):
                     mth.__doc__ = getattr(
                         getattr(AbstractFileSystem, smethod, None), "__doc__", ""
@@ -625,11 +674,48 @@ def mirror_gcs_methods(obj: type) -> None:
             and not getattr(sync_fn, "_is_gcs_sync_wrapped", False)
         ):
             super_cls = None if sync_name in obj.__dict__ else obj
-            setattr(
-                obj,
-                sync_name,
-                _gcs_sync_wrapper(sync_fn, super_cls=super_cls, method_name=sync_name),
+            wrapped_sync = _gcs_sync_wrapper(
+                sync_fn, super_cls=super_cls, method_name=sync_name
             )
+            _name_as_attribute(wrapped_sync, obj, sync_name)
+            setattr(obj, sync_name, wrapped_sync)
+
+    # Sync wrappers a class body creates explicitly (e.g. `_sync_x = _gcs_sync_wrapper(_x)`) still
+    # carry the coroutine's name, which resolves to the coroutine method when pickled. Renaming is
+    # a no-op for wrappers named above.
+    for name, attr in list(obj.__dict__.items()):
+        if (
+            inspect.isfunction(attr)
+            and getattr(attr, "_is_gcs_sync_wrapped", False) is True
+        ):
+            _name_as_attribute(attr, obj, name)
+
+
+def _instance_sync_method(fs: Any, method: Callable) -> Callable:
+    """Return `method` bound to `fs` as a plain function closing over `fs`.
+
+    Like the functions fsspec's `mirror_sync_methods` stores, this is a plain function rather than
+    a bound method, so `ray.remote(fs.cat_file)` accepts it. Stdlib pickle saves it by qualname and
+    raises `PicklingError` (it does not resolve to this per-instance function); cloudpickle saves
+    it by value.
+
+    For generator methods (`walk`) it is a generator function, like the class-level wrapper,
+    so `inspect.isgeneratorfunction` and Ray generator tasks see a generator.
+    """
+    if getattr(method, "_is_gcs_sync_gen", False):
+
+        def sync_method(*args, **kwargs):
+            yield from method(fs, *args, **kwargs)
+
+    else:
+
+        def sync_method(*args, **kwargs):
+            return method(fs, *args, **kwargs)
+
+    # Wrap the bound method: inspect.signature then reports the signature without `self`, as
+    # for a bound method (Ray binds arguments to it), and computes it only when asked.
+    functools.update_wrapper(sync_method, types.MethodType(method, fs))
+    return sync_method
 
 
 def bind_gcs_sync_methods(fs: Any) -> None:
@@ -637,8 +723,9 @@ def bind_gcs_sync_methods(fs: Any) -> None:
     Bind the class-level telemetry sync wrappers set by `mirror_gcs_methods` onto `fs`.
 
     This matches `fsspec.asyn.mirror_sync_methods`, which fsspec runs for every async filesystem
-    instance (and which bound GCSFileSystem's sync methods before they moved to the class). The
-    bound methods stored in `fs.__dict__` reference `fs`, so the instance is only freed by the
+    instance (and which bound GCSFileSystem's sync methods before they moved to the class): each
+    method is stored in `fs.__dict__` as a plain function that closes over `fs` (see
+    `_instance_sync_method`). These functions reference `fs`, so the instance is only freed by the
     cyclic garbage collector rather than as soon as its last outside reference is dropped. This
     matters after `fork()`: fsspec clears `cls._cache` in the child (e.g. in
     `subprocess.Popen(..., preexec_fn=...)`, used by `ray.init()`), and an instance only the cache
@@ -662,7 +749,7 @@ def bind_gcs_sync_methods(fs: Any) -> None:
             inspect.isfunction(method)
             and getattr(method, "_is_gcs_sync_wrapped", False) is True
         ):
-            setattr(fs, name, types.MethodType(method, fs))
+            setattr(fs, name, _instance_sync_method(fs, method))
 
 
 def _setup_file_telemetry(file_obj, file_method: str = "") -> contextvars.Token | None:
@@ -800,6 +887,7 @@ def wrap_file_methods(cls: type) -> None:
                 self.__dict__.pop("_initializing_telemetry", None)
 
         init_wrapper._is_telemetry_init_wrapped = True
+        _name_as_attribute(init_wrapper, cls, "__init__")
         setattr(cls, "__init__", init_wrapper)
     for name, attr in list(cls.__dict__.items()):
         if name.startswith("__") or isinstance(attr, (classmethod, staticmethod)):
@@ -809,6 +897,8 @@ def wrap_file_methods(cls: type) -> None:
         if func is not None and not getattr(func, "_is_telemetry_wrapped", False):
             wrapped = _file_telemetry_wrapper(func, _FILE_METHOD_TOKENS.get(name, ""))
             wrapped._is_telemetry_wrapped = True
+            if not is_prop:
+                _name_as_attribute(wrapped, cls, name)
             setattr(cls, name, attr.getter(wrapped) if is_prop else wrapped)
     if cls is GCSFile and "flush" not in cls.__dict__:
         base_flush = cls.flush
@@ -821,4 +911,5 @@ def wrap_file_methods(cls: type) -> None:
             return base_flush(self, force=force, *args, **kwargs)
 
         _gcs_file_flush._is_telemetry_wrapped = True
+        _name_as_attribute(_gcs_file_flush, cls, "flush")
         cls.flush = _gcs_file_flush

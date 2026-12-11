@@ -41,6 +41,9 @@ tpu:
     "2": "2x2x2"
     "4": "2x2x4"
     "8": "2x4x4"
+    "16": "4x4x4"
+    "32": "4x4x8"
+    "64": "4x8x8"
 
 network:
   # Set true only with legacy gibVersion on clusters without DRA.
@@ -58,7 +61,8 @@ network:
 nodeSelector: {}
 
 gcsfs:
-  # Required: gs:// directory of *.parquet files with a `text` column.
+  # Required: gs:// directory of *.parquet files with a `text` column
+  # (or WebDataset *.tar shards with jpg + txt for GPU qwen3_5_397b).
   datasetPath: ""
   # Required unless ckptLoadPath is set. Each install writes to
   # <ckptWritePath>/<release>-<timestamp>/step-N.
@@ -80,12 +84,18 @@ workload:
   envs: []
 
   torchDistributedTimeoutSeconds: "3600"
-  # gs:// directory holding the Llama 3.1 tokenizer files (tokenizer*.json,
+  # Model recipe key: "llama3_70b", "qwen3_5_397b", or "deepseek_v3_671b"
+  # (deepseek_v3_671b is GPU only).
+  model: "llama3_70b"
+  # gs:// directory holding the model tokenizer files (tokenizer*.json,
   # special_tokens*, config.json), staged once per node. Only gs:// is supported.
   modelId: "gs://huggingface-model-weights/Llama-3.1-8B"
 
-  # Llama 3.1 model flavor: "70B" (benchmark) or "debugmodel" (smoke/unit tests,
-  # needs a vocab-2048 tokenizer such as TorchTitan's tests/assets/tokenizer).
+  # Model flavor. Llama 3.1: "70B" or "debugmodel". Qwen3.5: "397B-A17B_mm" /
+  # "debugmodel_moe_mm" (GPU) or "397B-A17B" / "debugmodel_moe" (TPU).
+  # DeepSeek-V3 (GPU): "671B" or "debugmodel". The Llama and DeepSeek-V3
+  # "debugmodel" flavors need a vocab-2048 tokenizer such as TorchTitan's
+  # tests/assets/tokenizer, so also point modelId at a gs:// copy of it.
   modelFlavor: "70B"
   seqLen: "2048"
   # TorchTitan attention backend. Empty uses the recipe default: "flex" on GPU
@@ -119,7 +129,8 @@ workload:
   # "model_parallel_sharded" on GPU and "fsdp_sharded" (SimpleFSDP) on TPU.
   #   - "fsdp_sharded": 1D FSDP2 (GPU) or SimpleFSDP (TPU) + sharded DCP
   #   - "model_parallel_sharded": Up to 6D parallelism (PP + HSDP + CP + TP + EP) + sharded DCP.
-  #     The TPU recipe rejects contextParallelSize > 1.
+  #     The TPU recipes reject contextParallelSize > 1. TPU qwen3_5_397b also rejects
+  #     tensorParallelSize > 1 and pipelineParallelSize > 1.
   #     WORLD_SIZE = pipelineParallelSize * dpReplicateSize * dataParallelSize * contextParallelSize * tensorParallelSize
   #     (dataParallelSize * contextParallelSize * tensorParallelSize) must be divisible by expertParallelSize
   trainingStrategy: ""

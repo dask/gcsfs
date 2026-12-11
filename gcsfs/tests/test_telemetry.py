@@ -3240,8 +3240,12 @@ def test_file_handle_methods_record_distinct_file_tokens(detector, spied_gcs_har
     assert info_methods and all(m == "file_info" for m in info_methods)
 
 
-def test_walk_generator_retains_outer_context_when_unprimed_or_primed(detector):
-    """Verify unprimed and primed walk generators capture outer context when `walk()` is called."""
+def test_walk_generator_captures_context_when_iteration_starts(detector):
+    """Verify walk generators capture telemetry at the first `next()`, like any generator.
+
+    A generator primed inside a context keeps that context for its remaining steps; one
+    created there but first iterated outside captures the context it is iterated in.
+    """
     dummy_fs = _DummyFS(skip_instance_cache=True)
 
     with _scoped_ctx(
@@ -3259,10 +3263,12 @@ def test_walk_generator_retains_outer_context_when_unprimed_or_primed(detector):
     assert len(unprimed_steps) == 4
     assert first_step == ("test-bucket/dir_0", [], ["file_0.txt"])
     assert len(remaining_steps) == 3
-    assert [tokens for _, tokens in dummy_fs.seen] == [{"fw": "jax"}] * 7
-    assert dummy_fs.seen_telemetry == ["find"] * 7
+    assert [tokens for _, tokens in dummy_fs.seen] == [{"fw": "pandas"}] * 4 + [
+        {"fw": "jax"}
+    ] * 3
+    assert dummy_fs.seen_telemetry == ["walk"] * 4 + ["find"] * 3
     assert dummy_fs.seen_params == [frozenset()] * 7
-    assert detector.calls == []
+    assert len(detector.calls) == 1
 
 
 def test_gcsfile_pickle_reopen_detects_worker_framework_and_honors_opt_out(

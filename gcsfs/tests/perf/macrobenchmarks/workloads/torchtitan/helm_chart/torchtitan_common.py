@@ -232,6 +232,12 @@ class RunParams:
         )
         return tokens_per_microbatch, tokens_per_train_step
 
+    def warmup_steps(self, base_warmup_steps: int, *, clamp_to_base: bool) -> int:
+        """Clamp the base recipe's warmup to the run, or use 20% of the steps."""
+        if clamp_to_base:
+            return min(base_warmup_steps, self.max_steps)
+        return max(1, self.max_steps // 5)
+
 
 def load_run_params(
     *,

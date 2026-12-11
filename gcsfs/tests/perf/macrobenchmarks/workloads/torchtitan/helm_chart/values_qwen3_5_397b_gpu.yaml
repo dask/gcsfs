@@ -1,0 +1,22 @@
+# Qwen3.5-397B-A17B multimodal VL preset on 12x 8-GPU nodes (WORLD_SIZE=96).
+# Defaults to FP32 weights + FP32 AdamW (~4.76 TB checkpoint), verified on 12x
+# B200 (a4-highgpu-8g) at ~141 GiB allocated per GPU. That exceeds H200 memory,
+# so on H200 or smaller clusters override workload.precisionDtype=bfloat16
+# (~2.38 TB) or workload.optimMomentDtype=bfloat16 (~3.17 TB).
+# Expects gcsfs.datasetPath to hold WebDataset *.tar shards (jpg + txt).
+accelerator: gpu
+workload:
+  nodes: 12
+  ranksPerNode: 8
+  model: "qwen3_5_397b"
+  modelFlavor: "397B-A17B_mm"
+  modelId: "gs://huggingface-model-weights/Qwen3.5-397B-A17B"
+  trainingStrategy: "model_parallel_sharded"
+  # n_kv_heads=2 limits tensorParallelSize <= 2.
+  # dp_shard * cp * tp = 24 * 1 * 2 = 48 (divisible by ep=16, edp_shard=3).
+  tensorParallelSize: 2
+  dataParallelSize: 24
+  dpReplicateSize: 1
+  contextParallelSize: 1
+  pipelineParallelSize: 2
+  expertParallelSize: 16
