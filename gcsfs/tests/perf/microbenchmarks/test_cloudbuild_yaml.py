@@ -214,6 +214,7 @@ with open({str(calls_file)!r}, "a", encoding="utf-8") as f:
     assert "--uniform-bucket-level-access" in std_bucket_calls[0]
     assert "--enable-hierarchical-namespace" not in std_bucket_calls[0]
     assert "--location=us-central1" in std_bucket_calls[0]
+    assert "--soft-delete-duration=0" in std_bucket_calls[0]
 
     hns_bucket_calls = [
         c
@@ -225,6 +226,7 @@ with open({str(calls_file)!r}, "a", encoding="utf-8") as f:
     assert "--uniform-bucket-level-access" in hns_bucket_calls[0]
     assert "--enable-hierarchical-namespace" in hns_bucket_calls[0]
     assert "--location=us-central1" in hns_bucket_calls[0]
+    assert "--soft-delete-duration=0" in hns_bucket_calls[0]
 
     for bkt in (
         "gs://test-pfx-standard-rcu-abcdef12",
@@ -243,6 +245,61 @@ with open({str(calls_file)!r}, "a", encoding="utf-8") as f:
         assert "--cache-type=rapid-cache-ultra" in call
         assert "--admission-policy=admit-on-first-miss" in call
         assert "--no-async" in call
+
+
+def test_create_buckets_puts_test_buckets_in_the_region_of_the_zone(tmp_path):
+    doc = _load_cloudbuild()
+    workspace_dir = tmp_path / "workspace"
+    workspace_dir.mkdir()
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    calls_file = tmp_path / "gcloud_calls.jsonl"
+
+    _write_executable(
+        bin_dir / "gcloud",
+        f"""#!/usr/bin/env python3
+import fcntl
+import json
+import sys
+
+args = sys.argv[1:]
+with open({str(calls_file)!r}, "a", encoding="utf-8") as f:
+    fcntl.flock(f, fcntl.LOCK_EX)
+    f.write(json.dumps(args) + "\\n")
+# The results bucket does not exist yet, so create-buckets creates it too.
+sys.exit(1 if args[:3] == ["storage", "buckets", "describe"] else 0)
+""",
+    )
+
+    overrides = {
+        "_INFRA_PREFIX": "test-pfx",
+        "_ZONE": "europe-west4-b",
+        "_BENCHMARK_TYPE": "IO",
+        "_BUCKET_TYPES": "regional zonal hns standard_rcu_z hns_rcu_cold",
+    }
+    for step_id in ("init-variables", "create-buckets"):
+        res = _run_step(doc, step_id, workspace_dir, bin_dir, overrides)
+        assert res.returncode == 0, f"stdout={res.stdout}\nstderr={res.stderr}"
+
+    creates = {
+        c[3]: c
+        for c in map(json.loads, calls_file.read_text(encoding="utf-8").splitlines())
+        if c[:3] == ["storage", "buckets", "create"]
+    }
+    assert sorted(creates) == [
+        "gs://test-pfx-hns-abcdef12",
+        "gs://test-pfx-hns-rcu-abcdef12",
+        "gs://test-pfx-regional-abcdef12",
+        "gs://test-pfx-run-results",
+        "gs://test-pfx-standard-rcu-abcdef12",
+        "gs://test-pfx-zonal-abcdef12",
+    ]
+    for url, call in creates.items():
+        # The results bucket stays in LOCATION, next to the ingestion dataset.
+        location = "us-central1" if url.endswith("-run-results") else "europe-west4"
+        assert f"--location={location}" in call
+        assert ("--soft-delete-duration=0" in call) == ("-rcu-" in url)
+    assert "--placement=europe-west4-b" in creates["gs://test-pfx-zonal-abcdef12"]
 
 
 def test_create_buckets_fails_when_background_rcu_creation_fails(tmp_path):
