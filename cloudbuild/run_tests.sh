@@ -254,6 +254,17 @@ case "$TEST_SUITE" in
     if [[ "${INSTALL_GCSFS_FROM_PYPI:-false}" == "true" ]]; then
       GCSFS_SPEC=("gcsfs")
     else
+      # The build's checkout has no tags, so the editable gcsfs would report
+      # version 0.0.post1 and fail ADK's minimum gcsfs version check. Fetching
+      # upstream history and tags lets it report its real version.
+      if [[ "$(git -C "${GCSFS_DIR}" rev-parse --is-shallow-repository 2>/dev/null)" == "true" ]]; then
+        GCSFS_FETCH_DEPTH=(--unshallow)
+      else
+        GCSFS_FETCH_DEPTH=()
+      fi
+      git -C "${GCSFS_DIR}" fetch --quiet "${GCSFS_FETCH_DEPTH[@]}" --tags -- https://github.com/fsspec/gcsfs.git ||
+        echo "WARN: could not fetch gcsfs tags, so ADK may see version 0.0.post1"
+      echo "gcsfs version from git: $(git -C "${GCSFS_DIR}" describe --tags 2>/dev/null || echo unknown)"
       GCSFS_SPEC=("-e" "${GCSFS_DIR}")
     fi
     {
