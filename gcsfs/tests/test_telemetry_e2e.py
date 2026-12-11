@@ -142,7 +142,11 @@ def test_pandas_csv_round_trip_e2e(gcs, wire):
 def test_zarr_v3_fsspec_store_round_trip_e2e(gcs, wire):
     """zarr v3 `FsspecStore` I/O runs on zarr's own loop thread and reports `zarr`."""
     zarr = pytest.importorskip("zarr")
-    if int(zarr.__version__.split(".", 1)[0]) < 3:
+    try:
+        major = int(getattr(zarr, "__version__", "").split(".", 1)[0])
+    except ValueError:
+        pytest.skip("requires zarr v3")
+    if major < 3:
         pytest.skip("requires zarr v3")
     from zarr.storage import FsspecStore
 
