@@ -1351,6 +1351,7 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
             parent_cache = None
         if parent_cache:
             name = "/".join((bucket, key))
+            fallback = None
             for o in parent_cache:
                 if o["name"].rstrip("/") == name and (
                     generation is None
@@ -1359,7 +1360,17 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
                         and str(o.get("generation")) == str(generation)
                     )
                 ):
-                    return o
+                    if o.get("type") != "directory" and not (
+                        o.get("size") == 0 and o["name"].endswith("/")
+                    ):
+                        return o
+                    if fallback is None or (
+                        o.get("type") == "directory"
+                        and fallback.get("type") != "directory"
+                    ):
+                        fallback = o
+            if fallback is not None:
+                return fallback
         if generation is not None:
             return await self._get_object(path, generation=generation)
         if self._ls_from_cache(path):
@@ -2283,9 +2294,9 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
 
                 if should_update_cache:
                     listing = cache_entries.setdefault(parent, {})
-                    name = previous["name"]
-                    if name not in listing:
-                        listing[name] = previous
+                    entry_key = (previous["name"], previous.get("type"))
+                    if entry_key not in listing:
+                        listing[entry_key] = previous
                     elif parent_already_seen:
                         break
                 elif parent_already_seen:
