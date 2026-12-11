@@ -106,12 +106,11 @@ async def test_simple_upload_falls_back_to_http_without_extended_gcsfs(monkeypat
     _block_extended_imports(monkeypatch)
     fs = mock.MagicMock(spec=GCSFileSystem)
     fs._location = "https://storage.googleapis.com"
-    payload_json = json.dumps({"name": "dir/file.bin"})
-    fs._call = mock.AsyncMock(return_value=({}, payload_json))
+    fs._call = mock.AsyncMock(return_value={"name": "dir/file.bin"})
 
-    headers, txt = await simple_upload(fs, "bkt", "dir/file.bin", b"payload")
+    res = await simple_upload(fs, "bkt", "dir/file.bin", b"payload")
 
-    assert headers == {}
-    assert json.loads(txt) == {"name": "dir/file.bin"}
+    assert res == {"name": "dir/file.bin"}
     fs._call.assert_awaited_once()
     assert fs._call.await_args.kwargs["uploadType"] == "multipart"
+    assert fs._call.await_args.kwargs["json_out"] is True
