@@ -88,7 +88,8 @@ install_helm() {
 }
 
 # Create a per-run bucket per _BUCKET_TYPE (regional | zonal-RAPID | hns |
-# regional or HNS with a Rapid Cache Ultra cache).
+# regional or HNS with a Rapid Cache Ultra cache). The RCU buckets are
+# throwaway, so soft delete is off: deleted objects free their storage right away.
 create_typed_bucket() {
   local bucket="$1"
   case "${_BUCKET_TYPE}" in
@@ -99,10 +100,10 @@ create_typed_bucket() {
     hns)
       gcloud storage buckets create "gs://$bucket" --project="${PROJECT_ID}" --location="$REGION" --enable-hierarchical-namespace --uniform-bucket-level-access ;;
     standard_rcu_*)
-      gcloud storage buckets create "gs://$bucket" --project="${PROJECT_ID}" --location="$REGION" --uniform-bucket-level-access
+      gcloud storage buckets create "gs://$bucket" --project="${PROJECT_ID}" --location="$REGION" --uniform-bucket-level-access --soft-delete-duration=0
       create_rapid_cache "$bucket" ;;
     hns_rcu_*)
-      gcloud storage buckets create "gs://$bucket" --project="${PROJECT_ID}" --location="$REGION" --enable-hierarchical-namespace --uniform-bucket-level-access
+      gcloud storage buckets create "gs://$bucket" --project="${PROJECT_ID}" --location="$REGION" --enable-hierarchical-namespace --uniform-bucket-level-access --soft-delete-duration=0
       create_rapid_cache "$bucket" ;;
     *)
       echo "ERROR: unknown _BUCKET_TYPE='${_BUCKET_TYPE}' (expected regional|zonal|hns|{standard,hns}_rcu_{z,warm,cold})" >&2
@@ -196,6 +197,34 @@ verify_storage_class() {
     return 1
   fi
   echo "All $(wc -l <<< "$listing") objects at $path are $want."
+}
+
+# Fail unless every object at PATH was written as RAPID; skip cleanly when no
+# objects exist (possible on short Ray runs). Objects still in RAPID pass
+# directly; objects that GCS later transitioned to STANDARD in the background
+# pass when storage_class_update_time is strictly later than creation_time.
+# Direct STANDARD writes have equal timestamps and fail.
+verify_written_as_rapid() {
+  local path="$1" listing
+  if ! listing=$(gcloud storage objects list "${path}**" \
+    --format="value(name,storage_class,creation_time,storage_class_update_time)"); then
+    return 1
+  fi
+  if [ -z "$listing" ]; then
+    echo "No objects at $path; skipping RAPID save check."
+    return 0
+  fi
+  if ! awk -F'\t' -v path="$path" '
+    $2 == "RAPID" { rapid++; next }
+    $2 == "STANDARD" && $3 != "" && $4 > $3 { next }
+    { print; bad = 1 }
+    END {
+      if (bad) exit 1
+      printf "All %d objects at %s were written as RAPID (%d RAPID, %d transitioned to STANDARD).\n", NR, path, rapid + 0, NR - (rapid + 0)
+    }' <<< "$listing"; then
+    echo "ERROR: the objects above at $path were not written as RAPID." >&2
+    return 1
+  fi
 }
 
 # Run ../rcu/prepare.py with the given arguments in a Job on the workload node

@@ -213,6 +213,22 @@ if [[ -n "${RCU_CROSS_ZONE:-}" ]]; then
     BACKGROUND_PIDS+=("$!")
 fi
 
+# The adk suite runs ADK's FsspecArtifactService tests in one process, so it
+# gets one bucket of each type and no per-worker variants.
+echo "--- Creating ADK buckets ---"
+create_bucket_with_retry "gs://gcsfs-test-adk-standard-${SHORT_BUILD_ID}" &
+BACKGROUND_PIDS+=("$!")
+create_bucket_with_retry "gs://gcsfs-test-adk-hns-${SHORT_BUILD_ID}" \
+    --enable-hierarchical-namespace \
+    --uniform-bucket-level-access &
+BACKGROUND_PIDS+=("$!")
+create_bucket_with_retry "gs://gcsfs-test-adk-zonal-${SHORT_BUILD_ID}" \
+    --placement="${ZONE}" \
+    --default-storage-class=RAPID \
+    --enable-hierarchical-namespace \
+    --uniform-bucket-level-access &
+BACKGROUND_PIDS+=("$!")
+
 # Wait for all background bucket creation jobs to finish
 wait_for_background_jobs
 
