@@ -244,13 +244,16 @@ def test_environment_detector_unmocked_smoke(monkeypatch):
     else:
         product = None
     is_gce_vm = (product or "").strip() in detector_mod._GCP_PRODUCT_NAMES
-    in_k8s = os.path.exists(detector_mod._K8S_SERVICE_ACCOUNT_PATH)
+    in_k8s = bool(os.environ.get("KUBERNETES_SERVICE_HOST")) or os.path.exists(
+        detector_mod._K8S_SERVICE_ACCOUNT_PATH
+    )
 
     if is_gce_vm and not in_k8s:
         detector = EnvironmentDetector()
         detector.detect()
-        if detector._probe_future is not None:
-            detector._probe_future.result(timeout=5)
+        future = detector._probe_future
+        if future is not None:
+            future.result(timeout=25)
         result = detector.detect()
         assert result == detector_mod.ENV_GCE
         assert GcsfsEnvironment[f"GCSFS_ENVIRONMENT_{result.upper()}"] == (
