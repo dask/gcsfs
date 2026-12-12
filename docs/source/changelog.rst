@@ -150,6 +150,15 @@ releasing in step with fsspec.
   (``_agents/skills/security-audit/``) for coding agents working in GCSFS
   (#1209).
 
+* ``open()`` for reading now pins the object generation that is current at open
+  time, and every read through that file (including the prefetcher's concurrent
+  fetches) requests that generation, so a file that is overwritten while open
+  keeps returning the version that was opened (on a bucket without object
+  versioning, where the old generation is deleted, those reads fail instead of
+  mixing bytes from two versions). To find the current generation, ``open()``
+  looks the object up with one objects.get request instead of using the
+  listings cache, which can be stale (#601).
+
 2026.10.0
 ---------
 

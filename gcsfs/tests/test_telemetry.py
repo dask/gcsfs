@@ -2435,7 +2435,6 @@ def test_zonal_file_lifecycle_detects_framework_once(monkeypatch, zonal_fs_harne
         ("cat_file", "file_read"),
         ("cat_file", "file_read"),
         ("http_info", "file_info"),
-        ("layout", "file_info"),
         ("mrd_close", "file_close"),
     ]
 
@@ -2542,7 +2541,6 @@ def test_zonal_file_pickle_reopen_detects_worker_framework_and_honors_opt_out(
             "open",
             frozenset({"cache_options"}),
         ),
-        ("layout", {"fw": "ray", "env": "gke"}, "open", frozenset({"cache_options"})),
         ("cat_file", {"fw": "ray", "env": "gke"}, "file_read", frozenset()),
         ("mrd_close", {"fw": "ray", "env": "gke"}, "file_close", frozenset()),
     ]

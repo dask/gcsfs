@@ -418,11 +418,13 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
     own risk. Writes also accept ``if_generation_match=N`` (``0`` is equivalent to
     ``mode="create"``); a mismatch raises ``FileExistsError`` for ``0`` and
     ``gcsfs.retry.GenerationMismatchError`` for ``N > 0``. For a read-modify-write
-    loop, take the generation from ``info()`` and read that exact version, since a
-    file handle may return bytes from a newer version than its ``details`` describe::
+    loop, read one generation and write with ``if_generation_match`` set to it. A
+    file opened for reading reads only the generation in its ``details``, which is
+    the one current at open() unless ``generation=`` is given::
 
-        g = fs.info(path)["generation"]
-        data = fs.cat_file(path, generation=g)
+        with fs.open(path, "rb") as f:
+            g = f.details["generation"]
+            data = f.read()
         fs.pipe_file(path, merge(data), if_generation_match=g)
 
     Parameters
@@ -821,13 +823,13 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
 
     make_bucket_requester_pays = asyn.sync_wrapper(_make_bucket_requester_pays)
 
-    async def _get_object(self, path, generation=None):
+    async def _get_object(self, path, generation=None, refresh=False):
         """Return object information at the given path."""
         bucket, key, path_generation = self.split_path(path)
         generation = _coalesce_generation(generation, path_generation)
 
         # Check if parent dir is in listing cache
-        if generation is None:
+        if generation is None and not refresh:
             listing = self._ls_from_cache(path)
             if listing:
                 name = "/".join((bucket, key))
@@ -1324,8 +1326,12 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
         timestamp = timestamp + "0" * (6 - len(timestamp.rsplit(".", 1)[-1]))
         return datetime.fromisoformat(timestamp + "+00:00")
 
-    async def _info(self, path, generation=None, **kwargs):
-        """File information about this path."""
+    async def _info(self, path, generation=None, refresh=False, **kwargs):
+        """File information about this path.
+
+        With ``refresh=True``, an object is looked up with objects.get rather
+        than in the listings cache, which can be stale.
+        """
         path = self._strip_protocol(path).rstrip("/")
         if "/" not in path:
             try:
@@ -1341,6 +1347,18 @@ class GCSFileSystem(DirCacheUpdater, asyn.AsyncFileSystem):
             return out
         bucket, key, path_generation = self.split_path(path)
         generation = _coalesce_generation(generation, path_generation)
+        if refresh and generation is None:
+            try:
+                out = await self._get_object(path, refresh=True)
+                if not _is_directory_marker(out):
+                    return out
+            except FileNotFoundError:
+                pass
+            out = await self._info(path)
+            if out["type"] == "file":
+                # only a stale listing still has this object
+                raise FileNotFoundError(path)
+            return out
         # Check directory cache for parent dir
         parent_path = self._parent(path)
         try:
@@ -2901,13 +2919,15 @@ class GCSFile(fsspec.spec.AbstractBufferedFile):
         timeout: int
             Timeout seconds for the asynchronous callback.
         generation: str
-            Object generation.
+            Object generation. When reading, all data is fetched from this
+            generation. If not given, the generation that is current when the
+            file is opened is used.
         if_generation_match: int
             Only write if the object's current generation matches this value;
             ``0`` means the object must not exist (same as mode ``"xb"``). To
-            pair this with a read, use ``info()["generation"]`` and
-            ``cat_file(path, generation=...)`` rather than a read handle's
-            ``details``.
+            pair this with a read, use a read handle's
+            ``details["generation"]``, which is the generation it reads, or
+            ``info()["generation"]`` with ``cat_file(path, generation=...)``.
         """
         bucket, key, path_generation = gcsfs.split_path(path)
         if not key:
@@ -2965,6 +2985,18 @@ class GCSFile(fsspec.spec.AbstractBufferedFile):
         )
 
         try:
+            if "r" in mode:
+                # Pin the generation before AbstractBufferedFile.__init__, which
+                # can fetch data (cache_type="all"), so every read uses it. With
+                # no generation given, ask GCS (one objects.get) rather than the
+                # listings cache, which can be stale. ZonalFile sets _details
+                # from its MRD pool, which already reads a single generation.
+                if self._details is None:
+                    self._details = gcsfs.info(
+                        path, generation=self.generation, refresh=True
+                    )
+                if self.generation is None:
+                    self.generation = self._details.get("generation")
             super().__init__(
                 gcsfs,
                 path,
