@@ -6,7 +6,6 @@ dependencies:
   - aiohttp
   - python-build
   - cloudpickle
-  - crcmod
   - decorator
   - google-api-core
   - google-api-python-client
@@ -14,6 +13,7 @@ dependencies:
   - google-auth-oauthlib
   - google-cloud-core
   - google-cloud-storage
+  - google-crc32c
   - grpcio
   - hatchling
   - hatch-vcs
