@@ -1,5 +1,6 @@
 import datetime
 import os
+import stat
 from unittest.mock import MagicMock, Mock, patch
 
 import pytest
@@ -472,3 +473,29 @@ def test_connect_auto_cache_miss_falls_through_to_cloud(monkeypatch):
     mock_cloud.assert_called_once()
     assert creds.method == "cloud"
     assert creds.credentials is cloud_cred
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX file modes")
+def test_save_tokens_restricts_file_mode(monkeypatch, tmp_path):
+    """The token cache holds live refresh tokens, so it must be 0600 (#1264)."""
+    path = tmp_path / "gcs_tokens"
+    monkeypatch.setattr("gcsfs.credentials.tfile", str(path))
+    monkeypatch.setattr(
+        GoogleCredentials, "tokens", {("p", "full_control"): "cached-creds"}
+    )
+    GoogleCredentials._save_tokens()
+    assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX file modes")
+def test_save_tokens_tightens_existing_loose_file(monkeypatch, tmp_path):
+    """A cache file left 0644 by an older gcsfs is tightened on the next save."""
+    path = tmp_path / "gcs_tokens"
+    path.write_text("old")
+    os.chmod(path, 0o644)
+    monkeypatch.setattr("gcsfs.credentials.tfile", str(path))
+    monkeypatch.setattr(
+        GoogleCredentials, "tokens", {("p", "full_control"): "cached-creds"}
+    )
+    GoogleCredentials._save_tokens()
+    assert stat.S_IMODE(os.stat(path).st_mode) == 0o600
