@@ -1220,7 +1220,7 @@ def test_ci_installs_every_group_requirements(tmp_path):
     ), "missing pre-pytest CPU-only torch verification step"
 
 
-def test_ci_runs_common_and_subsystem_tests():
+def test_ci_runs_common_and_subsystem_tests(tmp_path):
     job = _github_ci_job("subsystembenchmark-unit-tests")
     includes = job["strategy"]["matrix"]["include"]
     assert includes
@@ -1235,11 +1235,38 @@ def test_ci_runs_common_and_subsystem_tests():
     }
     run_script = pytest_step["run"]
     subprocess.run(["bash", "-n"], input=run_script, text=True, check=True)
-    assert "--run-benchmarks-infra" in run_script
 
     with open(os.path.join(_REPO_ROOT, "pyproject.toml"), "rb") as f:
         markers = tomllib.load(f)["tool"]["pytest"]["ini_options"]["markers"]
     registered_markers = {entry.split(":", 1)[0].strip() for entry in markers}
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    calls_file = tmp_path / "pytest_calls.jsonl"
+    calls_file.touch()
+    fake_pytest = bin_dir / "pytest"
+    fake_pytest.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, sys\n"
+        'with open(os.environ["PYTEST_CALLS"], "a") as f:\n'
+        '    f.write(json.dumps(sys.argv[1:]) + "\\n")\n'
+    )
+    fake_pytest.chmod(0o755)
+    base_env = {
+        "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        "PYTEST_CALLS": str(calls_file),
+    }
+
+    # Missing TARGETS must fail fast rather than invoking pytest with no paths.
+    missing_targets = subprocess.run(
+        ["bash", "-eo", "pipefail", "-c", run_script],
+        cwd=_REPO_ROOT,
+        env={**base_env, "SHARD": "empty", "TARGETS": "", "IGNORE": "", "MARKER": ""},
+        capture_output=True,
+        text=True,
+    )
+    assert missing_targets.returncode != 0
+    assert calls_file.read_text() == ""
 
     seen_shards = set()
     all_targets = set()
@@ -1262,6 +1289,32 @@ def test_ci_runs_common_and_subsystem_tests():
         assert not any(
             t == ig or t.startswith(f"{ig}/") for t in targets for ig in ignores
         ), f"shard {shard!r} ignores its own target: {targets} vs {ignores}"
+
+        calls_file.write_text("")
+        subprocess.run(
+            ["bash", "-eo", "pipefail", "-c", run_script],
+            cwd=_REPO_ROOT,
+            env={
+                **base_env,
+                "SHARD": shard,
+                "TARGETS": entry["targets"],
+                "IGNORE": entry.get("ignore", ""),
+                "MARKER": entry.get("marker", ""),
+            },
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        shard_calls = [
+            json.loads(line) for line in calls_file.read_text().splitlines() if line
+        ]
+        expected_argv = entry["targets"].split()
+        if entry.get("ignore"):
+            expected_argv.append(f"--ignore={entry['ignore']}")
+        if entry.get("marker"):
+            expected_argv.extend(["-m", entry["marker"]])
+        expected_argv.append("--run-benchmarks-infra")
+        assert shard_calls == [expected_argv], (shard, shard_calls)
 
         all_targets |= targets
         all_ignores |= ignores

@@ -421,6 +421,7 @@ def test_ddp_cpu_saves_via_mp_spawn_complete_two_rounds(
 
 
 @pytest.mark.timeout(300)
+@pytest.mark.torchrun
 def test_ddp_timed_saves_via_torchrun_complete_two_rounds(
     monkeypatch, tmp_path, tiny_llama_dir
 ):
@@ -659,7 +660,13 @@ def test_single_worker_subprocess_roundtrip(monkeypatch, tmp_path, tiny_llama_di
 
 
 @pytest.mark.timeout(300)
-@pytest.mark.parametrize("torchrun", [False, True], ids=["mp_spawn", "torchrun"])
+@pytest.mark.parametrize(
+    "torchrun",
+    [
+        pytest.param(False, id="mp_spawn"),
+        pytest.param(True, marks=pytest.mark.torchrun, id="torchrun"),
+    ],
+)
 def test_ddp_read_completes_two_rounds(monkeypatch, tmp_path, tiny_llama_dir, torchrun):
     for key in ("RANK", "LOCAL_RANK", "WORLD_SIZE", "MASTER_ADDR", "MASTER_PORT"):
         monkeypatch.delenv(key, raising=False)
