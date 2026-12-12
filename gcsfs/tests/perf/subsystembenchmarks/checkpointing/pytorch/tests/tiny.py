@@ -1,5 +1,7 @@
 """Tiny HF models and benchmark parameters for the checkpointing/pytorch tests."""
 
+import pytest
+
 _SIZE_ALIASES = {
     "dpr": "data_parallel_replicate_size",
     "dp": "data_parallel_size",
@@ -30,12 +32,13 @@ def make_params(model_id: str = "m", **fields):
 
 # Driver code paths on this CPU host: main's mp.spawn path, or the torchrun path
 # that GPU/TPU and multi-node runs take (forced here with CPU ranks).
-PATHS = ("mp_spawn", "torchrun")
+PATHS = (
+    "mp_spawn",
+    pytest.param("torchrun", marks=pytest.mark.torchrun),
+)
 
 
 def select_path(monkeypatch, path: str) -> None:
-    import pytest
-
     from gcsfs.tests.perf.subsystembenchmarks._common import launcher
 
     if path == "torchrun":

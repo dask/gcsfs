@@ -386,7 +386,13 @@ def test_loader_yields_list_batches_for_variable_shape_samples(tmp_path):
     assert sum(len(batch) for batch in batches) == 12
 
 
-@pytest.mark.parametrize("kind, torchrun_calls", [("cpu", 0), ("cuda", 1)])
+@pytest.mark.parametrize(
+    "kind, torchrun_calls",
+    [
+        ("cpu", 0),
+        pytest.param("cuda", 1, marks=pytest.mark.torchrun),
+    ],
+)
 def test_run_split_epochs_live_e2e(tmp_path, monkeypatch, kind, torchrun_calls):
     """End to end: CPU spawns main's ranks; accelerator hosts use real torchrun.
 

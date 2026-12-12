@@ -16,6 +16,7 @@ import subprocess
 import sys
 import textwrap
 import time
+import tomllib
 
 import pytest
 import yaml
@@ -1029,6 +1030,25 @@ def test_setup_and_run_ci_keep_main_install_order():
     )
 
 
+_PYTORCH_CPU_INDEX = "https://download.pytorch.org/whl/cpu"
+
+
+def test_run_ci_preinstalls_cpu_torch_without_affecting_nightly_setup():
+    ci_text = open(_RUN_CI).read()
+    cpu_preinstall = f'install --quiet --no-deps --index-url {_PYTORCH_CPU_INDEX} -r "$SSB/requirements-cpu.txt"'
+    combined_install = 'install --quiet -r "$SSB/requirements-cpu.txt" -r "$SSB/$group/requirements.txt"'
+    assert cpu_preinstall in ci_text
+    assert ci_text.index(cpu_preinstall) < ci_text.index(combined_install)
+
+    # Nightly setup.sh can run on GPU VMs and must not force the CPU wheel index.
+    setup_text = open(
+        os.path.join(
+            _REPO_ROOT, "cloudbuild", "subsystembenchmarks", "scripts", "setup.sh"
+        )
+    ).read()
+    assert _PYTORCH_CPU_INDEX not in setup_text
+
+
 # --- GitHub Actions CI workflow (.github/workflows/ci.yml) ---------------------------
 
 _GITHUB_CI = os.path.join(_REPO_ROOT, ".github", "workflows", "ci.yml")
@@ -1057,16 +1077,22 @@ def test_ci_installs_every_group_requirements(tmp_path):
     expected = _expected_ci_requirements()
     group_glob = "gcsfs/tests/perf/subsystembenchmarks/*/*/requirements.txt"
 
-    # 1. cache-dependency-path covers every expected requirements file via the group glob.
+    # 1. Explicit actions/cache hashes every requirements file (not ci.yml) and
+    # avoids actions/setup-python's built-in cache restore-key fallback.
     (setup_py_step,) = [
         s for s in steps if str(s.get("uses", "")).startswith("actions/setup-python@")
     ]
-    cache_patterns = [
-        line.strip()
-        for line in setup_py_step["with"]["cache-dependency-path"].splitlines()
-        if line.strip()
+    assert "cache" not in setup_py_step.get("with", {})
+    (cache_step,) = [
+        s for s in steps if str(s.get("uses", "")).startswith("actions/cache@")
     ]
+    cache_key = cache_step["with"]["key"]
+    hash_match = re.search(r"hashFiles\(([^)]+)\)", cache_key)
+    assert hash_match, f"cache key missing hashFiles(...): {cache_key!r}"
+    cache_patterns = re.findall(r"'([^']+)'|\"([^\"]+)\"", hash_match.group(1))
+    cache_patterns = [a or b for a, b in cache_patterns]
     assert group_glob in cache_patterns
+    assert ".github/workflows/ci.yml" not in cache_patterns
     cached_paths = {
         os.path.relpath(match, _REPO_ROOT).replace(os.sep, "/")
         for pattern in cache_patterns
@@ -1075,9 +1101,11 @@ def test_ci_installs_every_group_requirements(tmp_path):
     }
     assert expected <= cached_paths, sorted(expected - cached_paths)
 
-    # 2. Install step uses the group glob, is valid bash, installs every requirements file,
-    # and runs `pip install -e .` after all requirements.
-    (install_step,) = [s for s in steps if "pip install" in str(s.get("run", ""))]
+    # 2. Install step pre-installs CPU-only torch without deps, resolves every
+    # group requirements file against PyPI, and runs `pip install -e .` last.
+    [(install_idx, install_step)] = [
+        (i, s) for i, s in enumerate(steps) if "pip install" in str(s.get("run", ""))
+    ]
     install_script = install_step["run"]
     assert group_glob in install_script
     subprocess.run(["bash", "-n"], input=install_script, text=True, check=True)
@@ -1117,11 +1145,38 @@ def test_ci_installs_every_group_requirements(tmp_path):
         text=True,
     )
 
+    pip_calls = [
+        argv
+        for argv in (
+            json.loads(line) for line in calls_file.read_text().splitlines() if line
+        )
+        if argv[:3] == ["-m", "pip", "install"]
+    ]
+    assert len(pip_calls) >= 3, pip_calls
+
+    assert pip_calls[0] == [
+        "-m",
+        "pip",
+        "install",
+        "--no-deps",
+        "--index-url",
+        _PYTORCH_CPU_INDEX,
+        "-r",
+        "gcsfs/tests/perf/subsystembenchmarks/requirements-cpu.txt",
+    ], pip_calls[0]
+    for later_call in pip_calls[1:]:
+        assert "--no-deps" not in later_call, later_call
+        assert not any(
+            arg.startswith(("-i", "--index-url", "--extra-index-url"))
+            for arg in later_call
+        ), later_call
+    for env_var in ("PIP_INDEX_URL", "PIP_EXTRA_INDEX_URL"):
+        assert env_var not in install_script
+        assert env_var not in install_step.get("env", {})
+        assert env_var not in job.get("env", {})
+
     install_items = []
-    for line in calls_file.read_text().splitlines():
-        argv = json.loads(line)
-        if argv[:3] != ["-m", "pip", "install"]:
-            continue
+    for argv in pip_calls[1:]:
         i = 3
         while i < len(argv):
             tok = argv[i]
@@ -1155,32 +1210,132 @@ def test_ci_installs_every_group_requirements(tmp_path):
         f"(editable idx={first_editable}, last req idx={last_req})"
     )
 
-
-def test_ci_runs_common_and_subsystem_tests():
-    job = _github_ci_job("subsystembenchmark-unit-tests")
-    (pytest_step,) = [s for s in job["steps"] if "pytest" in str(s.get("run", ""))]
-    run_text = re.sub(r"\\\n", " ", pytest_step["run"])
-    pytest_cmds = [
-        shlex.split(line)
-        for line in run_text.splitlines()
-        if line.strip() and not line.strip().startswith("#")
+    # 3. A guard step between install and pytest fails fast if CUDA torch slips in.
+    [(pytest_idx, _)] = [
+        (i, s) for i, s in enumerate(steps) if "pytest" in str(s.get("run", ""))
     ]
-    matching = [
-        cmd
-        for cmd in pytest_cmds
-        if cmd and (cmd[0] == "pytest" or cmd[:3] == ["python", "-m", "pytest"])
-    ]
-    assert matching, f"no pytest invocation found in step: {run_text!r}"
-
-    def _has_target(cmd, target):
-        return any(arg.rstrip("/") == target for arg in cmd)
-
     assert any(
-        "--run-benchmarks-infra" in cmd
-        and _has_target(cmd, "gcsfs/tests/perf/_common")
-        and _has_target(cmd, "gcsfs/tests/perf/subsystembenchmarks")
-        for cmd in matching
-    ), (
-        "pytest step must run both _common and subsystembenchmarks with "
-        f"--run-benchmarks-infra: {matching}"
+        "torch.version.cuda is None" in str(s.get("run", ""))
+        for s in steps[install_idx + 1 : pytest_idx]
+    ), "missing pre-pytest CPU-only torch verification step"
+
+
+def test_ci_runs_common_and_subsystem_tests(tmp_path):
+    job = _github_ci_job("subsystembenchmark-unit-tests")
+    includes = job["strategy"]["matrix"]["include"]
+    assert includes
+
+    (pytest_step,) = [s for s in job["steps"] if "pytest" in str(s.get("run", ""))]
+    step_env = pytest_step.get("env", {})
+    assert step_env == {
+        "SHARD": "${{ matrix.shard }}",
+        "TARGETS": "${{ matrix.targets }}",
+        "IGNORE": "${{ matrix.ignore }}",
+        "MARKER": "${{ matrix.marker }}",
+    }
+    run_script = pytest_step["run"]
+    subprocess.run(["bash", "-n"], input=run_script, text=True, check=True)
+
+    with open(os.path.join(_REPO_ROOT, "pyproject.toml"), "rb") as f:
+        markers = tomllib.load(f)["tool"]["pytest"]["ini_options"]["markers"]
+    registered_markers = {entry.split(":", 1)[0].strip() for entry in markers}
+
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    calls_file = tmp_path / "pytest_calls.jsonl"
+    calls_file.touch()
+    fake_pytest = bin_dir / "pytest"
+    fake_pytest.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, sys\n"
+        'with open(os.environ["PYTEST_CALLS"], "a") as f:\n'
+        '    f.write(json.dumps(sys.argv[1:]) + "\\n")\n'
     )
+    fake_pytest.chmod(0o755)
+    base_env = {
+        "PATH": f"{bin_dir}:{os.environ['PATH']}",
+        "PYTEST_CALLS": str(calls_file),
+    }
+
+    # Missing TARGETS must fail fast rather than invoking pytest with no paths.
+    missing_targets = subprocess.run(
+        ["bash", "-eo", "pipefail", "-c", run_script],
+        cwd=_REPO_ROOT,
+        env={**base_env, "SHARD": "empty", "TARGETS": "", "IGNORE": "", "MARKER": ""},
+        capture_output=True,
+        text=True,
+    )
+    assert missing_targets.returncode != 0
+    assert calls_file.read_text() == ""
+
+    seen_shards = set()
+    all_targets = set()
+    all_ignores = set()
+    by_scope = {}
+    for entry in includes:
+        assert set(entry) <= {"shard", "targets", "ignore", "marker"}, entry
+        shard = entry["shard"]
+        assert shard and shard not in seen_shards, f"duplicate/empty shard: {shard!r}"
+        seen_shards.add(shard)
+
+        targets = {t.rstrip("/") for t in entry["targets"].split()}
+        assert targets, f"shard {shard!r} has no targets"
+        ignore = entry.get("ignore", "").rstrip("/")
+        ignores = {ignore} if ignore else set()
+        for path in targets | ignores:
+            assert os.path.exists(
+                os.path.join(_REPO_ROOT, path)
+            ), f"shard {shard!r} references missing path: {path}"
+        assert not any(
+            t == ig or t.startswith(f"{ig}/") for t in targets for ig in ignores
+        ), f"shard {shard!r} ignores its own target: {targets} vs {ignores}"
+
+        calls_file.write_text("")
+        subprocess.run(
+            ["bash", "-eo", "pipefail", "-c", run_script],
+            cwd=_REPO_ROOT,
+            env={
+                **base_env,
+                "SHARD": shard,
+                "TARGETS": entry["targets"],
+                "IGNORE": entry.get("ignore", ""),
+                "MARKER": entry.get("marker", ""),
+            },
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        shard_calls = [
+            json.loads(line) for line in calls_file.read_text().splitlines() if line
+        ]
+        expected_argv = entry["targets"].split()
+        if entry.get("ignore"):
+            expected_argv.append(f"--ignore={entry['ignore']}")
+        if entry.get("marker"):
+            expected_argv.extend(["-m", entry["marker"]])
+        expected_argv.append("--run-benchmarks-infra")
+        assert shard_calls == [expected_argv], (shard, shard_calls)
+
+        all_targets |= targets
+        all_ignores |= ignores
+        scope = (tuple(sorted(targets)), tuple(sorted(ignores)))
+        by_scope.setdefault(scope, []).append(entry.get("marker"))
+
+    assert "gcsfs/tests/perf/_common" in all_targets
+    assert "gcsfs/tests/perf/subsystembenchmarks" in all_targets
+    assert (
+        all_ignores <= all_targets
+    ), f"ignored paths not covered by any shard: {sorted(all_ignores - all_targets)}"
+
+    for scope, marker_exprs in by_scope.items():
+        if None in marker_exprs:
+            continue
+        positives = {m for m in marker_exprs if not m.startswith("not ")}
+        negatives = {m[4:] for m in marker_exprs if m.startswith("not ")}
+        assert (
+            positives and positives == negatives
+        ), f"incomplete marker complement for {scope}: {marker_exprs}"
+        for expr in positives:
+            assert (
+                expr in registered_markers
+            ), f"unregistered pytest marker {expr!r} in pyproject.toml"

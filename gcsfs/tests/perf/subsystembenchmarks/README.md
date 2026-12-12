@@ -188,9 +188,13 @@ From the repository root, install the group's dependencies and then `gcsfs`
 itself (installing `gcsfs` last preserves its `fsspec` floor over framework
 caps).
 
-- **CPU environment** (include the CPU `torch` pin):
+- **CPU environment** (pre-install the CPU `torch` wheel without transitive deps
+  so Linux hosts skip ~3 GB of CUDA wheels and non-torch packages still resolve
+  from PyPI):
 
   ```bash
+  python -m pip install --no-deps --index-url https://download.pytorch.org/whl/cpu \
+    -r gcsfs/tests/perf/subsystembenchmarks/requirements-cpu.txt
   python -m pip install \
     -r gcsfs/tests/perf/subsystembenchmarks/requirements-cpu.txt \
     -r gcsfs/tests/perf/subsystembenchmarks/<GROUP>/requirements.txt

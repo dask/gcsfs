@@ -538,6 +538,7 @@ def test_use_torchrun_only_off_cpu_or_multi_node(monkeypatch):
 
 
 @pytest.mark.timeout(180)
+@pytest.mark.torchrun
 def test_run_torchrun_launches_real_cpu_ranks(tmp_path, monkeypatch):
     monkeypatch.setenv(accelerator.DEVICE_ENV, "cpu")
     monkeypatch.setenv("TORCH_TPU_TOPOLOGY", "stale-topo")
@@ -1279,6 +1280,7 @@ def _run_echo_node(node_rank, port, out_dir, delay_s):
 
 
 @pytest.mark.timeout(240)
+@pytest.mark.torchrun
 def test_multinode_global_rank0_runs_on_node0_even_if_node1_starts_first(tmp_path):
     """Global rank 0 (which writes results) must be on node 0, not the first joiner."""
     from gcsfs.tests.perf.subsystembenchmarks._common import ports
