@@ -4,6 +4,16 @@ Changelog
 Note: in some releases, there are no changes, because we always guarantee
 releasing in step with fsspec.
 
+Unreleased
+----------
+
+* ``get()`` / ``get_file()`` on Zonal/RCU buckets now raises ``ChecksumError``
+  before downloading when consistency checking is enabled (``consistency`` other
+  than ``"none"``) and a finalized object's metadata size disagrees with the
+  stream ``persisted_size``.
+* ``MRDPool`` now rejects any cached finalized MRD whose ``persisted_size``
+  differs from the finalized metadata size, not only smaller sizes.
+
 2026.12.0
 ---------
 

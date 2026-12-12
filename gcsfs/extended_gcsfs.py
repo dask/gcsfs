@@ -48,7 +48,11 @@ from gcsfs.core import (
     _validate_rm_concurrency,
 )
 from gcsfs.poller import poll_lro, unwrap_operation_result
-from gcsfs.retry import DEFAULT_RETRY_CONFIG, get_storage_control_retry_config
+from gcsfs.retry import (
+    DEFAULT_RETRY_CONFIG,
+    ChecksumError,
+    get_storage_control_retry_config,
+)
 from gcsfs.telemetry.grpc import ControlPlaneTelemetryInterceptor
 from gcsfs.telemetry.wrapper import (
     _gcs_sync_wrapper,
@@ -3255,10 +3259,13 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
         Raises ``NotImplementedError`` when a requested hash (``"md5"`` or
         ``"crc32c"``) is absent from ``details``. When ``size is None``
         (unfinalized stream with unknown size), logs a warning for any
-        non-``"none"`` check and returns ``"none"``. When ``details["size"]``
-        disagrees with ``size``, removes stale hashes from ``details``, warns,
-        and downgrades hash checks to ``"size"``. Updates ``details["size"]``
-        when ``size is not None`` and returns the effective consistency mode.
+        non-``"none"`` check and returns ``"none"``. When ``timeFinalized`` is
+        set in ``details`` and ``details["size"]`` disagrees with ``size``
+        while checks are enabled, raises ``ChecksumError`` before downloading.
+        Otherwise, when ``details["size"]`` disagrees with ``size``, removes
+        stale hashes from ``details``, warns, and downgrades hash checks to
+        ``"size"``. Updates ``details["size"]`` when ``size is not None`` and
+        returns the effective consistency mode.
         """
         hash_key = self._CONSISTENCY_HASH_KEYS.get(consistency)
         if hash_key and not details.get(hash_key):
@@ -3277,6 +3284,15 @@ class ExtendedGcsFileSystem(HnsDirCacheUpdater, GCSFileSystem):
             return "none"
         details_size = details.get("size")
         if details_size is None or int(details_size) != int(size):
+            if (
+                details_size is not None
+                and details.get("timeFinalized") is not None
+                and consistency not in ("none", None)
+            ):
+                raise ChecksumError(
+                    f"Finalized object {rpath} metadata size {int(details_size)} "
+                    f"does not match stream size {int(size)}."
+                )
             # Metadata hashes don't describe the bytes the MRD will serve.
             details.pop("crc32c", None)
             details.pop("md5Hash", None)
